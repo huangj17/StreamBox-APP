@@ -3,6 +3,30 @@
 本文件记录 StreamBox 各版本的主要变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，
 完整发布产物见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
+## [v0.8.0] — 2026-12-01
+
+### 内置荐片插件
+
+- TVBox 配置中的 `csp_Jianpian`（荐片）改由应用内置的 Dart 插件运行，macOS、Windows、iOS 和 Android 均可使用，不再下载 JAR；Android 上也不经过本机插件宿主。
+- 按 DNS TXT 记录自动发现荐片接口域名，并行探测镜像；当前镜像失效时自动重新发现一次再重试。
+- 只保留可直接播放的 HTTP(S) 线路，过滤需要专用 P2P 引擎的 FTP 线路；播放时附带荐片所需的请求头，不可用线路会自动切换。
+- 搜索结果带上年份，可与其他片源的同名作品合并为同一部。
+- 片源管理中荐片显示「内置插件」标签。
+
+### 官方片源
+
+- 官方目录新增「荐片」配置源，通过 jsDelivr 读取仓库中的 `deploy/streambox/jianpian.json`；旧版客户端会把它显示为暂不兼容，不影响其他分组。
+- 默认片源新增量子、如意、极速、电影天堂、非凡、360 共 6 个 CMS（合计 17 个），移除已停用的 JAR Bridge 条目。
+
+### 已知问题
+
+- 荐片封面及部分 1080P 线路使用国内 CDN 域名，部分网络环境下无法解析，封面显示为文字占位，播放会自动切换到其他线路。
+
+### 验证
+
+- 静态分析和 334 项 Flutter 测试通过，新增荐片适配器测试（镜像发现与失效重试、分类、搜索、详情、播放请求头和年份合并）。
+- macOS 客户端实测荐片分类、详情、播放与续播；Android 构建号递增为 9，尚未完成 Android 与 TV 实机验收。
+
 ## [v0.7.1] — 2026-11-12
 
 ### 搜索修复
@@ -199,6 +223,7 @@
 - 技术栈：Flutter + Riverpod + media_kit / Kotlin + Ktor + Gradle
 - 许可：MIT，仅供技术研究学习，使用者自行确保片源合法合规
 
+[v0.8.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.8.0
 [v0.7.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.7.1
 [v0.7.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.7.0
 [v0.6.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.6.0
