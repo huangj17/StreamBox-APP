@@ -120,7 +120,11 @@ class _JianpianServer implements HttpClientAdapter {
             'title': '流浪地球',
             'thumbnail': '/upload/w.jpg',
             'mask': 'BD',
+            'years': [
+              {'year': '2019'},
+            ],
           },
+          {'id': 30001, 'title': '流浪地球花絮', 'years': []},
         ],
       }),
       '/api/video/detailv2' => _json({
@@ -287,8 +291,12 @@ void main() {
   test('搜索映射为 CMS 列表', () async {
     final result = await api.search(site: site, keyword: '流浪地球');
     expect(server.lastData.queryParameters, containsPair('key', '流浪地球'));
-    expect(result.items.single.title, '流浪地球');
-    expect(result.items.single.remarks, 'BD');
+    expect(result.items.map((v) => v.title), ['流浪地球', '流浪地球花絮']);
+    expect(result.items.first.remarks, 'BD');
+    expect(result.items.map((v) => v.year), [
+      '2019',
+      null,
+    ], reason: '有年份才能与其他片源的同名结果合并');
   });
 
   test('详情只保留可直接播放的线路，播放时附带荐片请求头', () async {

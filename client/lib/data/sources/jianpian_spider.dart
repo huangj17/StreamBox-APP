@@ -152,7 +152,6 @@ class JianpianSpider implements BuiltinSpider {
       'list': [
         {
           ..._vod(item, data.origin),
-          'vod_year': _text(item['year']),
           'vod_area': _text(item['area']),
           'vod_class': _names(item['types']),
           'vod_actor': _names(item['actors']),
@@ -359,7 +358,23 @@ class JianpianSpider implements BuiltinSpider {
           : playlist is Map
           ? _text(playlist['title'])
           : '',
+      // Search aggregation only merges same-title results with a known year.
+      'vod_year': ?_year(item),
     };
+  }
+
+  /// Detail sends `year`; search sends `years: [{"year": "2023"}]` (or []).
+  static String? _year(Map<String, dynamic> item) {
+    final years = item['years'];
+    for (final value in [
+      item['year'],
+      if (years is List)
+        for (final entry in years) entry is Map ? entry['year'] : entry,
+    ]) {
+      final year = _text(value);
+      if (RegExp(r'^(19|20)\d{2}$').hasMatch(year)) return year;
+    }
+    return null;
   }
 
   static Map<String, dynamic>? _decode(String text) {
