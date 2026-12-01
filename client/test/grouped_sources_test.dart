@@ -73,8 +73,13 @@ void main() {
     final catalog = OfficialSourceCatalog.fromJson(
       jsonDecode(File('../deploy/streambox/sources.json').readAsStringSync()),
     );
-    expect(catalog.groups.map((g) => g.title), ['默认片源', '第三方片源']);
+    expect(catalog.groups.map((g) => g.title), ['默认片源', '荐片', '第三方片源']);
     expect(catalog.groups.first.config!.sites, hasLength(17));
+    expect(
+      catalog.groups[1].url,
+      'https://cdn.jsdelivr.net/gh/huangj17/StreamBox-APP@main/deploy/streambox/jianpian.json',
+    );
+    expect(catalog.groups[1].config, isNull);
     expect(catalog.groups.last.url, _remote);
     expect(catalog.groups.last.config, isNull);
     expect(catalog.config.sites.any((s) => s.retiredBridge), isFalse);
