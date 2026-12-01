@@ -1,6 +1,7 @@
 # Android 本机 Spider 宿主
 
 StreamBox 全平台保留 CMS；`csp_` JAR/DEX 站点只在 Android TV / Android 手机显示和使用。
+`Site.builtinSpiderApis` 中的入口（目前为 `csp_Jianpian`）由 Dart 内置实现，Android 上也不走本宿主。
 无需 JVM Bridge、远程插件服务器或 DEX 转 JVM class。
 
 ## 数据与播放路径

@@ -4,6 +4,7 @@ import '../../core/network/bounded_response.dart';
 import '../../core/network/url_policy.dart';
 import 'cms_xml_decoder.dart';
 import 'android_spider_client.dart';
+import 'builtin_spider.dart';
 import '../models/site.dart';
 import '../models/category.dart';
 import '../models/video_list_result.dart';
@@ -16,15 +17,28 @@ class PlayResult {
   const PlayResult({required this.url, this.headers = const {}});
 }
 
-/// Unified data facade: portable CMS HTTP or Android-local Spider calls.
+/// Unified data facade: portable CMS HTTP, built-in Dart spiders or
+/// Android-local Spider calls.
 class CmsApi {
   static const _maxCmsResponseBytes = 10 * 1024 * 1024;
   final Dio _dio;
 
   final AndroidSpiderClient _spider;
+  final BuiltinSpiderClient _builtin;
 
-  CmsApi(this._dio, {AndroidSpiderClient? spider})
-    : _spider = spider ?? AndroidSpiderClient();
+  CmsApi(this._dio, {AndroidSpiderClient? spider, BuiltinSpiderClient? builtin})
+    : _spider = spider ?? AndroidSpiderClient(),
+      _builtin = builtin ?? BuiltinSpiderClient(_dio);
+
+  /// Built-in ports run in Dart everywhere; other `csp_` sites need Android.
+  Future<Map<String, dynamic>> _invokeSpider(
+    Site site,
+    String method, {
+    Map<String, dynamic> params = const {},
+    CancelToken? cancelToken,
+  }) => site.isBuiltinSpider
+      ? _builtin.invoke(site, method, params: params, cancelToken: cancelToken)
+      : _spider.invoke(site, method, params: params, cancelToken: cancelToken);
 
   Future<Map<String, dynamic>> _getJson(
     Site site, {
@@ -61,7 +75,7 @@ class CmsApi {
         method = 'home';
         params = {'filter': true};
       }
-      return _spider.invoke(
+      return _invokeSpider(
         site,
         method,
         params: params,
@@ -152,7 +166,7 @@ class CmsApi {
     );
   }
 
-  /// Resolve every Android plugin episode, even if its ID looks like an HTTP URL.
+  /// Resolve every plugin episode, even if its ID looks like an HTTP URL.
   Future<PlayResult> resolvePlayUrl({
     required Site site,
     required String flag,
@@ -162,9 +176,9 @@ class CmsApi {
       throw const FormatException('该 JAR 片源仅支持 Android 设备');
     }
     if (!site.isJar) {
-      throw ArgumentError.value(site.api, 'site', 'Not an Android JAR source');
+      throw ArgumentError.value(site.api, 'site', 'Not a spider source');
     }
-    final data = await _spider.invoke(
+    final data = await _invokeSpider(
       site,
       'play',
       params: {'flag': flag, 'id': rawUrl},

@@ -115,7 +115,10 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
     final visible = _showProblems ? problems : sites;
     final androidOnly =
         !Site.supportsAndroidJar &&
-        (group?.config?.sites.any((site) => site.isJar) ?? false);
+        (group?.config?.sites.any(
+              (site) => site.isJar && !site.isBuiltinSpider,
+            ) ??
+            false);
     final loading = group?.loading ?? false;
 
     return Column(
@@ -522,6 +525,8 @@ class _SiteRowState extends State<_SiteRow> {
                         children: [
                           if (!site.isSupported)
                             const _InfoChip('暂不兼容', AppColors.warning)
+                          else if (site.isBuiltinSpider)
+                            const _InfoChip('内置插件', AppColors.secondaryText)
                           else if (site.isJar)
                             const _InfoChip(
                               'Android 本机插件',
@@ -631,6 +636,8 @@ class _SiteActionsDialogState extends ConsumerState<_SiteActionsDialog> {
           ? '该片源已由官方停用，后续配置恢复后可继续使用'
           : !site.isSupported
           ? '该接口格式或协议暂不支持'
+          : site.isBuiltinSpider
+          ? '由应用内置插件运行，所有设备可用'
           : site.isJar
           ? '由当前 Android 设备运行，选择内容时加载插件'
           : health?.message ?? '尚未检测，可以先检测片源是否可用',

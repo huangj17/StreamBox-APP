@@ -79,14 +79,22 @@ class Site {
     retiredBridge: UrlPolicy.isRetiredBridgeUrl(url),
   );
 
+  /// Spider entry points ported to Dart. They keep the `csp_` protocol (and
+  /// [isJar]) but run on every platform and never download the JAR, even on
+  /// Android, so one config behaves the same everywhere.
+  static const builtinSpiderApis = {'csp_Jianpian'};
+
   bool get isJar => api.startsWith('csp_');
-  bool get isVisible => !retiredBridge && (!isJar || supportsAndroidJar);
+  bool get isBuiltinSpider => builtinSpiderApis.contains(api);
+  bool get isVisible =>
+      !retiredBridge && (!isJar || isBuiltinSpider || supportsAndroidJar);
   static bool get supportsAndroidJar =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   bool get isSupported =>
       isVisible &&
       (isJar
-          ? jar != null && jar!.isNotEmpty && configUrl != null
+          ? isBuiltinSpider ||
+                jar != null && jar!.isNotEmpty && configUrl != null
           : {0, 1, 3}.contains(type) &&
                 UrlPolicy.isSafeCmsApi(api) &&
                 !_isScript(api));

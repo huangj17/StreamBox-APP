@@ -1,0 +1,11 @@
+{
+  "sites": [
+    {
+      "key": "jianpian",
+      "name": "荐片",
+      "type": 3,
+      "api": "csp_Jianpian",
+      "searchable": 1
+    }
+  ]
+}

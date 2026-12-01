@@ -59,6 +59,7 @@ Android StreamBox ──原生通道──> 本机 Spider 进程 ──> 播放�
 ```
 
 CMS 可在所有平台显示和使用。`csp_` JAR 站点只在 Android 上显示，插件按需下载、校验与加载。
+例外是已移植为 Dart 的内置插件（目前为 `csp_Jianpian` 荐片）：全平台可用，不下载 JAR。
 其他平台导入混合 TVBox 配置后仅显示其中的 CMS 站点。JS/Python 运行时尚未接入。
 Android 插件媒体代理只监听本机，目录、搜索和解析不经过外部服务器。
 

@@ -12,6 +12,7 @@
 - **TVBox 生态兼容** — 直接导入 TVBox JSON 配置源，复用已有片源生态
 - **苹果 CMS 对接** — 支持苹果 CMS V1/V3 接口，自动解析分类、视频列表与播放地址
 - **Android 本机 JAR 源** — Android TV / Android 手机按需加载 `csp_` Spider 插件；其他平台隐藏 JAR 站点，全平台保留 CMS。
+- **内置插件** — `csp_Jianpian`（荐片）已用 Dart 实现，任何平台的 TVBox 配置中出现都直接可用，不下载 JAR。
 - **流畅播放** — 基于 media_kit (libmpv) 引擎，原生支持 m3u8/HLS 视频流
 - **TV 优先的跨端交互** — Android TV、Windows 桌面、macOS（开发环境）；搜索、设置和播放页已包含窄屏与触摸布局，手机端持续完善
 - **优雅降级** — 每个内容行独立错误处理，单行失败不影响整页浏览（Netflix 降级策略）
@@ -250,6 +251,7 @@ EPG 节目单后续实现。
 | Type 1 | 苹果 CMS V1（XML） |                               |
 | Type 3 | 苹果 CMS V3（JSON）| 推荐                          |
 | Type 3 + csp_ | Android JAR / DEX Spider | Android 本机运行，其他平台隐藏 |
+| Type 3 + csp_Jianpian | 内置 Dart 插件 | 全平台可用，不下载 JAR |
 | Type 3 + JS/PY / Type 4 扩展 HTTP | 尚未接入 | 暂不支持 |
 
 苹果 CMS API 速查：
