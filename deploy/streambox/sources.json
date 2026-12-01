@@ -17,27 +17,6 @@
         "isEnabled": true
       },
       {
-        "id": "bridge_jianpian",
-        "name": "荐片视频",
-        "url": "http://1.14.171.39:9978/api/jianpian",
-        "searchable": true,
-        "isEnabled": true
-      },
-      {
-        "id": "bridge_ikanbot",
-        "name": "爱看机器人",
-        "url": "http://1.14.171.39:9978/api/ikanbot",
-        "searchable": true,
-        "isEnabled": true
-      },
-      {
-        "id": "bridge_ysj",
-        "name": "异世界动漫",
-        "url": "http://1.14.171.39:9978/api/ysj",
-        "searchable": true,
-        "isEnabled": true
-      },
-      {
         "id": "ikunzy-com",
         "name": "iKun资源",
         "url": "https://ikunzyapi.com/api.php/provide/vod",
@@ -119,6 +98,48 @@
         "name": "火狐资源",
         "url": "https://hhzyapi.com/api.php/provide/vod/",
         "detailUrl": "https://hhzyapi.com",
+        "isEnabled": true
+      },
+      {
+        "id": "cj-lziapi-com",
+        "name": "量子资源",
+        "url": "https://cj.lziapi.com/api.php/provide/vod/from/lzm3u8",
+        "detailUrl": "https://cj.lziapi.com",
+        "isEnabled": true
+      },
+      {
+        "id": "cj-rycjapi-com",
+        "name": "如意资源",
+        "url": "https://cj.rycjapi.com/api.php/provide/vod",
+        "detailUrl": "https://cj.rycjapi.com",
+        "isEnabled": true
+      },
+      {
+        "id": "jszyapi-com",
+        "name": "极速资源",
+        "url": "https://jszyapi.com/api.php/provide/vod/from/jsm3u8",
+        "detailUrl": "https://jszyapi.com",
+        "isEnabled": true
+      },
+      {
+        "id": "caiji-dyttzyapi-com",
+        "name": "电影天堂资源",
+        "url": "https://caiji.dyttzyapi.com/api.php/provide/vod/from/dyttm3u8",
+        "detailUrl": "https://caiji.dyttzyapi.com",
+        "isEnabled": true
+      },
+      {
+        "id": "api-ffzyapi-com",
+        "name": "非凡资源",
+        "url": "https://api.ffzyapi.com/api.php/provide/vod/from/ffm3u8",
+        "detailUrl": "https://api.ffzyapi.com",
+        "isEnabled": true
+      },
+      {
+        "id": "360zy-com",
+        "name": "360资源",
+        "url": "https://360zy.com/api.php/provide/vod",
+        "detailUrl": "https://360zy.com",
         "isEnabled": true
       }
     ]
