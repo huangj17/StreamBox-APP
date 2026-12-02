@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>StreamBox v3 · 液态玻璃 TV 原型</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<!-- 液态玻璃折射：位移贴图在启动时由 canvas 生成；三通道错位产生边缘色散 -->
+<svg class="svg-defs" aria-hidden="true">
+  <defs>
+    <filter id="lg-refract" x="0" y="0" width="1" height="1" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">
+      <feImage class="lg-map" x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="map"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale=".09" xChannelSelector="R" yChannelSelector="G" result="dr"/>
+      <feColorMatrix in="dr" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="r"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale=".082" xChannelSelector="R" yChannelSelector="G" result="dg"/>
+      <feColorMatrix in="dg" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="g"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale=".074" xChannelSelector="R" yChannelSelector="G" result="db"/>
+      <feColorMatrix in="db" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="b"/>
+      <feBlend in="r" in2="g" mode="screen" result="rg"/>
+      <feBlend in="rg" in2="b" mode="screen"/>
+    </filter>
+    <filter id="lg-refract-strong" x="0" y="0" width="1" height="1" primitiveUnits="objectBoundingBox" color-interpolation-filters="sRGB">
+      <feImage class="lg-map" x="0" y="0" width="1" height="1" preserveAspectRatio="none" result="map"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale=".16" xChannelSelector="R" yChannelSelector="G" result="dr"/>
+      <feColorMatrix in="dr" type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0" result="r"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale=".145" xChannelSelector="R" yChannelSelector="G" result="dg"/>
+      <feColorMatrix in="dg" type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0" result="g"/>
+      <feDisplacementMap in="SourceGraphic" in2="map" scale=".13" xChannelSelector="R" yChannelSelector="G" result="db"/>
+      <feColorMatrix in="db" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" result="b"/>
+      <feBlend in="r" in2="g" mode="screen" result="rg"/>
+      <feBlend in="rg" in2="b" mode="screen"/>
+    </filter>
+  </defs>
+</svg>
+
+<div class="stage" id="stage" data-bd="crisp" data-glass="std">
+  <div class="backdrop" id="backdrop"></div>
+  <div class="scrim scrim-l"></div>
+  <div class="scrim scrim-b"></div>
+  <div class="scrim scrim-t"></div>
+
+  <main class="view" id="view"></main>
+
+  <div class="orn-wrap" id="ornWrap">
+    <div class="orn glass lq" id="orn"></div>
+  </div>
+
+  <div class="hint glass" id="hint"><span><kbd>OK</kbd>选择</span><span><kbd>长按 OK</kbd>更多操作</span><span><kbd>返回</kbd>上一级</span></div>
+  <div class="layer" id="layer"></div>
+  <div class="toast-wrap"><div class="toast glass lq" id="toast"></div></div>
+  <div class="boot" id="boot">
+    <div class="drop"><svg viewBox="0 0 24 24"><path d="M7 4.5v15l12.5-7.5z"/></svg></div>
+    <div class="word">StreamBox</div>
+  </div>
+</div>
+
+<!-- GSAP 3.13（本地 vendor，离线可用） -->
+<script src="vendor/gsap.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
