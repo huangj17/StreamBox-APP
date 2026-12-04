@@ -21,3 +21,6 @@ docs/
 
 # Retired backend local data and build caches are not part of the application.
 /jar-bridge/
+
+# Zipped copies of the v2 design files (duplicates of the folder contents).
+design/streambox-v2/*.zip
