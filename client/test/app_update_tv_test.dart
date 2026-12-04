@@ -7,8 +7,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/core/theme/app_theme.dart';
 import 'package:streambox/features/update/app_update_controller.dart';
 import 'package:streambox/features/update/app_update_widgets.dart';
+import 'package:streambox/ui/root.dart';
 
 import 'support/fake_app_updates.dart';
+import 'support/sb_harness.dart';
 
 void main() {
   late FakeAppUpdateRepository repository;
@@ -31,14 +33,22 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [appUpdateRepositoryProvider.overrideWithValue(repository)],
+        overrides: [
+          appUpdateRepositoryProvider.overrideWithValue(repository),
+          ...sbTestOverrides(),
+        ],
         child: MaterialApp(
           theme: AppTheme.dark,
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(
               context,
             ).copyWith(textScaler: TextScaler.linear(textScale)),
-            child: child!,
+            // 手机宽度按手机画布缩放（更新面板改为上下排列的按钮）
+            child: SbRoot(
+              startHint: false,
+              mobile: size.width < 900,
+              child: child!,
+            ),
           ),
           home: const Scaffold(
             body: SingleChildScrollView(
@@ -74,7 +84,10 @@ void main() {
       await key(tester, LogicalKeyboardKey.arrowLeft);
       expect(focused(), 'app-update-primary');
       final notesScroll = tester.state<ScrollableState>(
-        find.byType(Scrollable).last,
+        find.descendant(
+          of: find.byType(AppUpdateDialog),
+          matching: find.byType(Scrollable),
+        ),
       );
       expect(notesScroll.position.pixels, greaterThan(0));
       await key(tester, LogicalKeyboardKey.escape);
@@ -104,7 +117,21 @@ void main() {
       await key(tester, LogicalKeyboardKey.select);
       repository.progress!(512 * 1024);
       await tester.pumpAndSettle();
-      expect(find.textContaining('50%'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AppUpdateDialog),
+          matching: find.textContaining('50%'),
+        ),
+        findsOneWidget,
+      );
+      // 设置里的入口行同步显示进度，关掉面板也能看到
+      expect(
+        find.descendant(
+          of: find.byType(AppUpdateCard),
+          matching: find.textContaining('50%'),
+        ),
+        findsOneWidget,
+      );
       expect(focused(), 'app-update-primary');
       await key(tester, LogicalKeyboardKey.select);
       expect(repository.downloadToken!.isCancelled, isTrue);

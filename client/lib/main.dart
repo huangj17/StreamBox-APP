@@ -23,6 +23,7 @@ import 'features/source/providers/source_provider.dart';
 import 'features/source/providers/source_library_provider.dart';
 import 'features/home/providers/categories_provider.dart';
 import 'features/update/app_update_controller.dart';
+import 'ui/root.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -155,7 +156,10 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
       title: 'StreamBox',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.dark,
+      color: const Color(0xFF05070A),
       routerConfig: appRouter,
+      builder: (context, child) =>
+          SbRoot(router: appRouter, child: child ?? const SizedBox.shrink()),
     );
   }
 }

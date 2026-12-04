@@ -1,101 +1,78 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_typography.dart';
-import 'live_widgets.dart';
 
-class LiveChoiceDialog extends StatefulWidget {
-  final String title;
-  final List<String> labels;
-  final int selected;
-  const LiveChoiceDialog({
+import '../../ui/controls.dart';
+import '../../ui/overlays.dart';
+import '../../ui/tokens.dart';
+
+/// 播放器里的单选抽屉（线路等）：右侧滑入，已选的一项带勾并先获得焦点，
+/// 返回键关闭。返回选中的下标，取消返回 null。
+Future<int?> showLiveChoice(
+  BuildContext context, {
+  required String title,
+  String? note,
+  required List<String> labels,
+  List<String?>? subtitles,
+  int selected = 0,
+  String? tip,
+}) => showSbDrawer<int>(
+  context,
+  builder: (ctx) => LiveChoiceList(
+    title: title,
+    note: note,
+    labels: labels,
+    subtitles: subtitles,
+    selected: selected,
+    tip: tip,
+  ),
+);
+
+class LiveChoiceList extends StatelessWidget {
+  const LiveChoiceList({
     super.key,
     required this.title,
     required this.labels,
+    this.note,
+    this.subtitles,
     this.selected = 0,
+    this.tip,
   });
-  @override
-  State<LiveChoiceDialog> createState() => _LiveChoiceDialogState();
-}
 
-class _LiveChoiceDialogState extends State<LiveChoiceDialog> {
-  final _cancel = FocusNode(debugLabel: 'live:choiceCancel');
-  final _list = GlobalKey<LiveFocusListState>();
-  @override
-  void dispose() {
-    _cancel.dispose();
-    super.dispose();
-  }
+  final String title;
+  final String? note;
+  final List<String> labels;
+  final List<String?>? subtitles;
+  final int selected;
+  final String? tip;
 
   @override
-  Widget build(BuildContext context) => Dialog(
-    backgroundColor: AppColors.surface,
-    child: Focus(
-      canRequestFocus: false,
-      onKeyEvent: (_, event) {
-        if (_cancel.hasFocus &&
-            event.logicalKey == LogicalKeyboardKey.arrowUp) {
-          if (event is KeyDownEvent) _list.currentState?.focusCurrent();
-          return KeyEventResult.handled;
-        }
-        if (isLiveBackKey(event.logicalKey)) {
-          if (event is KeyDownEvent) Navigator.pop(context);
-          return KeyEventResult.handled;
-        }
-        return KeyEventResult.ignored;
-      },
-      child: SizedBox(
-        width: 560,
-        height: MediaQuery.sizeOf(context).height * 0.65,
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      SbDrawerHeader(title: title, note: note),
+      Expanded(
+        child: SingleChildScrollView(
+          clipBehavior: Clip.none,
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: SbOptionList(
             children: [
-              Text(widget.title, style: AppTypography.headline2),
-              const SizedBox(height: 16),
-              Expanded(
-                child: LiveFocusList(
-                  key: _list,
-                  count: widget.labels.length,
-                  label: 'live:choice',
-                  autofocusIndex: widget.selected.clamp(
-                    0,
-                    widget.labels.length - 1,
-                  ),
-                  itemExtent: 88,
-                  onDown: () => _cancel.requestFocus(),
-                  onActivate: (index) => Navigator.pop(context, index),
-                  itemBuilder: (index, focused) => LiveFocusSurface(
-                    focused: focused,
-                    selected: index == widget.selected,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            widget.labels[index],
-                            style: AppTypography.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        if (index == widget.selected)
-                          const Icon(Icons.check, color: AppColors.netflixRed),
-                      ],
-                    ),
-                  ),
+              for (var i = 0; i < labels.length; i++)
+                SbOptionRow(
+                  title: labels[i],
+                  subtitle: subtitles?[i],
+                  selected: i == selected,
+                  autofocus: i == selected.clamp(0, labels.length - 1),
+                  debugLabel: 'live:choice:$i',
+                  onPressed: () => Navigator.of(context).pop(i),
                 ),
-              ),
-              LiveButton(
-                label: '取消',
-                focusNode: _cancel,
-                icon: Icons.close,
-                onActivate: () => Navigator.pop(context),
-              ),
             ],
           ),
         ),
       ),
-    ),
+      if (tip != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(8, 18, 8, 0),
+          child: Text(tip!, style: SbText.sub),
+        ),
+    ],
   );
 }

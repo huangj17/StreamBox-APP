@@ -1,240 +1,442 @@
 part of 'player_screen.dart';
 
-enum _PlayerPanel { episodes, sources, settings, speed, quality, volume, info }
-
-class _PanelItem {
-  final String title;
-  final String? subtitle;
-  final IconData icon;
-  final bool selected;
-  final VoidCallback onTap;
-  const _PanelItem(
-    this.title, {
-    this.subtitle,
-    this.icon = Icons.chevron_right,
-    this.selected = false,
-    required this.onTap,
-  });
-}
-
+/// 右侧抽屉（`showSbDrawer`）：播放设置、选集、播放速度、线路、画质、音量、
+/// 播放信息。从「播放设置」进入的子菜单叠在上面，返回键回到播放设置；在任何
+/// 一级选中某一项，一次关掉整组抽屉。
 extension _PlayerPanels on _PlayerScreenState {
-  Widget _buildPanel() {
-    final panel = _panel!;
-    final items = <_PanelItem>[];
-    var title = '';
-    var subtitle = '';
-    var initialIndex = 0;
-    switch (panel) {
-      case _PlayerPanel.episodes:
-        title = '选集';
-        final episodes = widget.episodeGroups[_groupIndex];
-        subtitle = '$_sourceName · 共 ${episodes.length} 集';
-        initialIndex = _episodeIndex;
-        for (var i = 0; i < episodes.length; i++) {
-          items.add(
-            _PanelItem(
-              episodes[i].name,
-              subtitle: i == _episodeIndex ? '正在播放' : null,
-              selected: i == _episodeIndex,
-              icon: Icons.play_arrow_rounded,
-              onTap: () {
-                if (i != _episodeIndex) _switchEpisode(_groupIndex, i);
-                _closePanel();
-              },
-            ),
-          );
-        }
-      case _PlayerPanel.sources:
-        title = '切换线路';
-        subtitle = '${widget.site.name} · 当前：$_sourceName';
-        for (var i = 0; i < widget.episodeGroups.length; i++) {
-          final group = widget.episodeGroups[i];
-          if (group.isEmpty) continue;
-          if (i == _groupIndex) initialIndex = items.length;
-          items.add(
-            _PanelItem(
-              widget.sourceNames.length > i
-                  ? widget.sourceNames[i]
-                  : '线路 ${i + 1}',
-              subtitle: i == _groupIndex ? '当前线路' : '${group.length} 集可播放',
-              selected: i == _groupIndex,
-              icon: Icons.swap_horiz_rounded,
-              onTap: () {
-                if (i == _groupIndex || _switchSourceGroup(i)) _closePanel();
-              },
-            ),
-          );
-        }
-      case _PlayerPanel.settings:
-        title = '播放设置';
-        subtitle = '调整本次播放';
-        void addSetting(
-          String name,
-          String value,
-          IconData icon,
-          _PlayerPanel target,
-        ) {
-          final index = items.length;
-          items.add(
-            _PanelItem(
-              name,
-              subtitle: value,
-              icon: icon,
-              onTap: () {
-                _settingsPanelIndex = index;
-                _openPanel(target);
-              },
-            ),
-          );
-        }
-        addSetting(
-          '播放速度',
-          _PlayerScreenState._speedLabel(_playbackSpeed),
-          Icons.speed,
-          _PlayerPanel.speed,
-        );
-        if (_qualities.length > 1) {
-          addSetting(
-            '画质',
-            _currentQuality.isAuto
-                ? '自动'
-                : _PlayerScreenState._qualityLabel(_currentQuality),
-            Icons.hd_outlined,
-            _PlayerPanel.quality,
-          );
-        }
-        addSetting(
-          '音量',
-          '${(_volume * 100).round()}%',
-          Icons.volume_up_outlined,
-          _PlayerPanel.volume,
-        );
-        addSetting('播放信息', '线路、画质与缓冲状态', Icons.info_outline, _PlayerPanel.info);
-        initialIndex = _settingsPanelIndex.clamp(0, items.length - 1);
-      case _PlayerPanel.speed:
-        title = '播放速度';
-        subtitle = '当前 ${_PlayerScreenState._speedLabel(_playbackSpeed)}';
-        const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-        initialIndex = speeds
-            .indexOf(_playbackSpeed)
-            .clamp(0, speeds.length - 1);
-        for (final speed in speeds) {
-          items.add(
-            _PanelItem(
-              _PlayerScreenState._speedLabel(speed),
-              subtitle: speed == 1 ? '正常速度' : null,
-              selected: speed == _playbackSpeed,
-              icon: Icons.speed,
-              onTap: () {
-                _update(() => _playbackSpeed = speed);
-                _engine.setRate(speed);
-                _closePanel();
-              },
-            ),
-          );
-        }
-      case _PlayerPanel.quality:
-        title = '画质';
-        subtitle = '选择此线路提供的画质';
-        final qualities = [
-          const VideoQuality.auto(),
-          ..._qualities.where((q) => !q.isAuto),
-        ];
-        initialIndex = qualities
-            .indexOf(_currentQuality)
-            .clamp(0, qualities.length - 1);
-        for (final quality in qualities) {
-          items.add(
-            _PanelItem(
-              quality.isAuto ? '自动' : _PlayerScreenState._qualityLabel(quality),
-              subtitle: quality.isAuto
-                  ? '根据网络状况调整'
-                  : '${quality.width ?? "—"} × ${quality.height ?? "—"}',
-              selected: quality == _currentQuality,
-              icon: Icons.hd_outlined,
-              onTap: () {
-                _selectQuality(quality);
-                _closePanel();
-              },
-            ),
-          );
-        }
-      case _PlayerPanel.volume:
-        title = '音量';
-        subtitle = '播放器音量 · 系统音量可用遥控器调节';
-        final values = {0, 25, 50, 75, 100, (_volume * 100).round()}.toList()
-          ..sort();
-        initialIndex = values.indexOf((_volume * 100).round());
-        for (final value in values) {
-          items.add(
-            _PanelItem(
-              value == 0 ? '静音' : '$value%',
-              selected: value == (_volume * 100).round(),
-              icon: value == 0
-                  ? Icons.volume_off_outlined
-                  : Icons.volume_up_outlined,
-              onTap: () {
-                _update(() => _volume = value / 100);
-                _engine.setVolume(_volume);
-                _closePanel();
-              },
-            ),
-          );
-        }
-      case _PlayerPanel.info:
-        title = '播放信息';
-        subtitle = widget.videoTitle;
-    }
-    return Stack(
+  static const _speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+  Widget _drawer({
+    required String title,
+    String? note,
+    required List<Widget> rows,
+    String? tip,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Positioned.fill(
-          child: GestureDetector(
-            onTap: _closePanel,
-            child: const ColoredBox(color: Color(0x66000000)),
+        SbDrawerHeader(title: title, note: note),
+        SbOptionList(scroll: true, children: rows),
+        if (tip != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 18, 8, 0),
+            child: Text(tip, style: SbText.sub),
           ),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: _PlayerSidePanel(
-            key: ValueKey(panel),
-            title: title,
-            subtitle: subtitle,
-            items: items,
-            initialIndex: initialIndex,
-            onClose: _closePanel,
-            content: panel == _PlayerPanel.info
-                ? ValueListenableBuilder<PlaybackProgressState>(
-                    valueListenable: _progressState,
-                    builder: (_, progress, _) => Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+      ],
+    );
+  }
+
+  /// 选中一项：先生效（勾移到这一项），0.16 秒后再关上整组抽屉
+  void _pickAndClose(BuildContext ctx, [VoidCallback? apply]) {
+    if (_drawerClosing) return;
+    _drawerClosing = true;
+    apply?.call();
+    _layerRevision.value++;
+    Future<void>.delayed(_pickCloseDelay, () {
+      if (ctx.mounted) closeSbLayers(ctx);
+    });
+  }
+
+  void _openSettings() {
+    if (_error != null || _ended) return;
+    _openDrawer((ctx) {
+      final isNative = PlatformService.isMobile || PlatformService.isTv;
+      final hw = isNative || _playerSettings.hardwareDecode;
+      var first = true;
+      Widget row(
+        String id,
+        IconData icon,
+        String title,
+        String value,
+        VoidCallback onTap,
+      ) {
+        final auto = first;
+        first = false;
+        return SbOptionRow(
+          key: ValueKey('setting-$id'),
+          debugLabel: 'playerSetting:$id',
+          autofocus: auto,
+          icon: icon,
+          title: title,
+          showCheck: false,
+          trailing: SbValueTrailing(value),
+          onPressed: onTap,
+        );
+      }
+
+      return _drawer(
+        title: '播放设置',
+        tip: '遥控器上的菜单键随时可以打开这里',
+        rows: [
+          if (_multiEpisode)
+            row(
+              'episodes',
+              Icons.format_list_bulleted_rounded,
+              '选集',
+              _current.name,
+              _openEpisodes,
+            ),
+          row(
+            'speed',
+            Icons.speed_rounded,
+            '播放速度',
+            _PlayerScreenState._speedLabel(_playbackSpeed),
+            _openSpeed,
+          ),
+          if (_canSwitchSource)
+            row(
+              'sources',
+              Icons.alt_route_rounded,
+              '线路',
+              _sourceName,
+              _openSources,
+            ),
+          if (_qualities.length > 1)
+            row(
+              'quality',
+              Icons.hd_outlined,
+              '画质',
+              _PlayerScreenState._qualityLabel(_currentQuality),
+              _openQuality,
+            ),
+          if (_subtitles.isNotEmpty)
+            row(
+              'subtitles',
+              Icons.closed_caption_outlined,
+              '字幕',
+              _subtitle?.label ?? '关闭',
+              _openSubtitles,
+            ),
+          row(
+            'volume',
+            Icons.volume_up_rounded,
+            '音量',
+            _volume == 0 ? '静音' : '${(_volume * 100).round()}%',
+            _openVolume,
+          ),
+          SbFocusRow(
+            key: const ValueKey('setting-hwdec'),
+            debugLabel: 'playerSetting:hwdec',
+            scale: 1.025,
+            onPressed: () {
+              if (isNative) {
+                SbToast.show(
+                  '电视和手机始终使用硬件解码',
+                  icon: Icons.memory_rounded,
+                  tone: SbTone.neutral,
+                );
+                return;
+              }
+              _playerSettings.hardwareDecode = !hw;
+              _layerRevision.value++;
+              SbToast.show(
+                hw ? '已关闭硬件解码，下次播放生效' : '已开启硬件解码，下次播放生效',
+                icon: Icons.memory_rounded,
+                tone: SbTone.neutral,
+              );
+            },
+            builder: (context, focused) => Row(
+              children: [
+                const SizedBox(
+                  width: 44,
+                  child: Icon(Icons.memory_rounded, size: 28),
+                ),
+                const SizedBox(width: 18),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _infoLine('片源', widget.site.name),
-                        _infoLine('线路', _sourceName),
-                        _infoLine('当前集数', _current.name),
-                        _infoLine(
-                          '播放速度',
-                          _PlayerScreenState._speedLabel(_playbackSpeed),
+                        Text(
+                          '硬件解码',
+                          style: SbText.label.copyWith(
+                            color: focused ? SbColors.ink : SbColors.text,
+                          ),
                         ),
-                        _infoLine(
-                          '画质',
-                          _currentQuality.isAuto
-                              ? '自动'
-                              : _PlayerScreenState._qualityLabel(
-                                  _currentQuality,
-                                ),
+                        const SizedBox(height: 4),
+                        Text(
+                          isNative ? '电视和手机始终开启' : '下次打开播放器时生效',
+                          maxLines: 2,
+                          style: SbText.sub.copyWith(
+                            color: focused ? SbColors.ink2 : SbColors.text3,
+                          ),
                         ),
-                        _infoLine(
-                          '播放进度',
-                          '${_fmt(progress.position)} / ${_fmt(progress.duration)}',
-                        ),
-                        _infoLine('已缓冲', '${progress.bufferAhead.inSeconds} 秒'),
                       ],
                     ),
-                  )
-                : null,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                SbSwitchFocusScope(
+                  focused: focused,
+                  child: SbSwitch(value: hw),
+                ),
+              ],
+            ),
           ),
-        ),
-      ],
+          row('info', Icons.info_outline_rounded, '播放信息', '', _openInfo),
+        ],
+      );
+    });
+  }
+
+  void _openEpisodes() {
+    _openDrawer(
+      (ctx) => _EpisodesDrawer(
+        episodes: _groups[_groupIndex],
+        current: _episodeIndex,
+        sourceName: _sourceName,
+        onPick: (i) => _pickAndClose(ctx, () {
+          if (i != _episodeIndex) _switchEpisode(_groupIndex, i);
+        }),
+      ),
+    );
+  }
+
+  void _openSpeed() {
+    _openDrawer((ctx) {
+      final current = _speeds.contains(_playbackSpeed) ? _playbackSpeed : 1.0;
+      return _drawer(
+        title: '播放速度',
+        note: '当前 ${_PlayerScreenState._speedLabel(_playbackSpeed)}',
+        rows: [
+          for (final speed in _speeds)
+            SbOptionRow(
+              key: ValueKey('speed-$speed'),
+              debugLabel:
+                  'playerSpeed:${_PlayerScreenState._speedLabel(speed)}',
+              title: _PlayerScreenState._speedLabel(speed),
+              subtitle: speed == 1 ? '正常速度' : null,
+              selected: speed == _playbackSpeed,
+              autofocus: speed == current,
+              onPressed: () => _pickAndClose(ctx, () {
+                if (speed != _playbackSpeed) _setSpeed(speed);
+              }),
+            ),
+        ],
+      );
+    });
+  }
+
+  /// 线路抽屉：本站的线路（标出有没有这一集），下面是其他站点（打开时才去找）
+  void _openSources() {
+    final cross = _cross;
+    final crossOk = cross != null && cross.mounted && cross.canSearch;
+    if (crossOk) unawaited(cross.search());
+    _openDrawer((ctx) {
+      final name = _current.name;
+      return _drawer(
+        title: '线路',
+        note: _site.name,
+        rows: [
+          for (var i = 0; i < _groups.length; i++)
+            if (_groups[i].isNotEmpty)
+              Builder(
+                key: ValueKey('source-$i'),
+                builder: (_) {
+                  final cur = i == _groupIndex;
+                  final has =
+                      cur ||
+                      matchingEpisodeIndex(
+                            _groups[i],
+                            name,
+                            playable: (e) => canPlayEpisode(_site, e),
+                          ) !=
+                          null;
+                  return DetailSheetRow(
+                    debugLabel: 'playerSource:$i',
+                    autofocus: cur,
+                    badge: DetailBadge(text: '${i + 1}', seed: _groupName(i)),
+                    title: _groupName(i),
+                    // 提前标出缺这一集的线路（红点、置灰），不用选了才知道
+                    status: cur
+                        ? '当前线路'
+                        : has
+                        ? '有这一集 · 共 ${_groups[i].length} 集'
+                        : '没有「$name」',
+                    tone: has ? SbDotTone.ok : SbDotTone.bad,
+                    selected: cur,
+                    disabled: !has,
+                    onPressed: () {
+                      if (_drawerClosing) return;
+                      if (!cur && !_switchSourceGroup(i)) {
+                        SbFocusRegistry.nudgePrimary(TraversalDirection.right);
+                        return;
+                      }
+                      _pickAndClose(ctx);
+                    },
+                  );
+                },
+              ),
+          if (crossOk) ...[
+            const DetailSheetLabel('其他片源'),
+            SourceSiteRows(
+              provider: crossSiteProvider(_query),
+              exclude: _identity,
+              debugLabelPrefix: 'playerSite:',
+              onPick: (source) => _pickOtherSite(ctx, source),
+            ),
+          ],
+        ],
+      );
+    });
+  }
+
+  /// 抽屉里选了别的站点：按集名找到这一集再换过去，对不上就留在当前站点
+  void _pickOtherSite(BuildContext ctx, ResolvedVideoSource source) {
+    if (_drawerClosing) return;
+    final at = matchingEpisodeLocation(
+      source.detail.episodeGroups,
+      _current.name,
+      preferredGroupIndex: source.recommendedGroup,
+      playable: (e) => canPlayEpisode(source.site, e),
+    );
+    if (at == null) {
+      SbFocusRegistry.nudgePrimary(TraversalDirection.right);
+      SbToast.show(
+        '「${source.site.name}」没有可匹配的「${_current.name}」，已保留当前片源',
+        icon: Icons.info_outline_rounded,
+        tone: SbTone.warn,
+      );
+      return;
+    }
+    _pickAndClose(ctx, () => _switchSite((source: source, at: at)));
+  }
+
+  void _openQuality() {
+    _openDrawer((ctx) {
+      final qualities = [
+        const VideoQuality.auto(),
+        ..._qualities.where((q) => !q.isAuto),
+      ];
+      final hasCurrent = qualities.contains(_currentQuality);
+      return _drawer(
+        title: '画质',
+        note: '这条线路提供的清晰度',
+        rows: [
+          for (final q in qualities)
+            SbOptionRow(
+              key: ValueKey('quality-${q.id}'),
+              debugLabel: 'playerQuality:${q.id}',
+              icon: Icons.hd_outlined,
+              title: _PlayerScreenState._qualityLabel(q),
+              subtitle: q.isAuto
+                  ? '根据网络状况调整'
+                  : '${q.width ?? "—"} × ${q.height ?? "—"}',
+              selected: q == _currentQuality,
+              autofocus: hasCurrent ? q == _currentQuality : q.isAuto,
+              onPressed: () => _pickAndClose(ctx, () {
+                if (q == _currentQuality) return;
+                _selectQuality(q);
+                SbToast.show(
+                  '画质 ${_PlayerScreenState._qualityLabel(q)}',
+                  icon: Icons.hd_outlined,
+                  tone: SbTone.neutral,
+                );
+              }),
+            ),
+        ],
+      );
+    });
+  }
+
+  void _openSubtitles() {
+    _openDrawer((ctx) {
+      final options = <SubtitleChoice?>[..._subtitles, null];
+      return _drawer(
+        title: '字幕',
+        note: '片源自带的字幕',
+        rows: [
+          for (final o in options)
+            SbOptionRow(
+              key: ValueKey('subtitle-${o?.id ?? 'off'}'),
+              debugLabel: 'playerSubtitle:${o?.id ?? 'off'}',
+              icon: o == null
+                  ? Icons.subtitles_off_outlined
+                  : Icons.closed_caption_outlined,
+              title: o?.label ?? '关闭',
+              selected: o == _subtitle,
+              autofocus: o == _subtitle,
+              onPressed: () => _pickAndClose(ctx, () {
+                if (o == _subtitle) return;
+                _selectSubtitle(o);
+                SbToast.show(
+                  o == null ? '字幕已关闭' : '字幕 ${o.label}',
+                  icon: Icons.closed_caption_outlined,
+                  tone: SbTone.neutral,
+                );
+              }),
+            ),
+        ],
+      );
+    });
+  }
+
+  void _openVolume() {
+    _openDrawer((ctx) {
+      final now = (_volume * 100).round();
+      final values = {0, 25, 50, 75, 100, now}.toList()..sort();
+      return _drawer(
+        title: '音量',
+        note: '系统音量可用遥控器调节',
+        rows: [
+          for (final v in values)
+            SbOptionRow(
+              key: ValueKey('volume-$v'),
+              debugLabel: 'playerVolume:$v',
+              icon: v == 0 ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+              title: v == 0 ? '静音' : '$v%',
+              selected: v == now,
+              autofocus: v == now,
+              onPressed: () => _pickAndClose(ctx, () => _setVolume(v / 100)),
+            ),
+        ],
+      );
+    });
+  }
+
+  void _openInfo() {
+    _openDrawer(
+      (ctx) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SbDrawerHeader(title: '播放信息'),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: ValueListenableBuilder<PlaybackProgressState>(
+                valueListenable: _progressState,
+                builder: (_, p, _) => Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _infoLine('影片', widget.videoTitle),
+                    _infoLine('片源', _site.name),
+                    _infoLine('线路', _sourceName),
+                    _infoLine('当前集数', _current.name),
+                    _infoLine(
+                      '播放速度',
+                      _PlayerScreenState._speedLabel(_playbackSpeed),
+                    ),
+                    _infoLine(
+                      '画质',
+                      _PlayerScreenState._qualityLabel(_currentQuality),
+                    ),
+                    _infoLine(
+                      '播放进度',
+                      p.hasKnownDuration
+                          ? '${_PlayerScreenState._fmt(p.position)} / '
+                                '${_PlayerScreenState._fmt(p.duration)}'
+                          : '时长未知',
+                    ),
+                    _infoLine('已缓冲', '${p.bufferAhead.inSeconds} 秒'),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -243,352 +445,143 @@ extension _PlayerPanels on _PlayerScreenState {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          label,
-          style: const TextStyle(color: Colors.white60, fontSize: 15),
-        ),
+        Text(label, style: SbText.sub),
         const SizedBox(height: 6),
-        Text(value, style: const TextStyle(color: Colors.white, fontSize: 20)),
+        Text(
+          value,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: SbText.label,
+        ),
       ],
     ),
   );
 }
 
-/// 独立焦点区域，长列表可直接定位当前集，并导航到尚未构建的项目。
-class _PlayerSidePanel extends StatefulWidget {
-  final String title;
-  final String subtitle;
-  final List<_PanelItem> items;
-  final int initialIndex;
-  final VoidCallback onClose;
-  final Widget? content;
-  const _PlayerSidePanel({
-    super.key,
-    required this.title,
-    required this.subtitle,
-    required this.items,
-    required this.initialIndex,
-    required this.onClose,
-    this.content,
+/// 选集抽屉：超过 30 集按 30 集一段分页，焦点停在分段标签上就切换；列表先
+/// 定位到正在播放的那一集。一段的最后一集按下键进入下一段。
+class _EpisodesDrawer extends StatefulWidget {
+  const _EpisodesDrawer({
+    required this.episodes,
+    required this.current,
+    required this.sourceName,
+    required this.onPick,
   });
+
+  static const range = 30;
+
+  final List<Episode> episodes;
+  final int current;
+  final String sourceName;
+  final ValueChanged<int> onPick;
+
   @override
-  State<_PlayerSidePanel> createState() => _PlayerSidePanelState();
+  State<_EpisodesDrawer> createState() => _EpisodesDrawerState();
 }
 
-class _PlayerSidePanelState extends State<_PlayerSidePanel> {
-  final _closeNode = FocusNode(debugLabel: 'playerPanel:close');
-  late final List<FocusNode> _nodes;
-  ScrollController? _scroll;
-  late int _index;
-  int _focusEpoch = 0;
-  double _extent = 88;
+class _EpisodesDrawerState extends State<_EpisodesDrawer> {
+  late int _range = widget.current ~/ _EpisodesDrawer.range;
+  final _nodes = <int, FocusNode>{};
+  final _scroll = ScrollController();
+
+  int get _rangeCount =>
+      (widget.episodes.length + _EpisodesDrawer.range - 1) ~/
+      _EpisodesDrawer.range;
+
+  FocusNode _node(int i) =>
+      _nodes.putIfAbsent(i, () => FocusNode(debugLabel: 'playerPanel:$i'));
 
   @override
-  void initState() {
-    super.initState();
-    _nodes = List.generate(
-      widget.items.length,
-      (i) => FocusNode(debugLabel: 'playerPanel:$i'),
-    );
-    _index = widget.items.isEmpty
-        ? -1
-        : widget.initialIndex.clamp(0, widget.items.length - 1);
+  void dispose() {
+    for (final n in _nodes.values) {
+      n.dispose();
+    }
+    _scroll.dispose();
+    super.dispose();
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _extent = 88 * MediaQuery.textScalerOf(context).scale(18) / 18;
-    if (_scroll == null) {
-      _scroll = ScrollController(
-        initialScrollOffset: (_index - 1).clamp(0, _nodes.length) * _extent,
-      );
+  String _label(int r) {
+    final a = r * _EpisodesDrawer.range + 1;
+    final b = math.min(widget.episodes.length, (r + 1) * _EpisodesDrawer.range);
+    return '$a–$b';
+  }
+
+  void _setRange(int r, {int? focus}) {
+    if (r == _range) return;
+    setState(() => _range = r);
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    if (focus != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _focusAt(_index);
+        if (mounted) _node(focus).requestFocus();
       });
     }
   }
 
   @override
-  void didUpdateWidget(covariant _PlayerSidePanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.items.length == widget.items.length) return;
-    final oldTitle = _index >= 0 && _index < oldWidget.items.length
-        ? oldWidget.items[_index].title
-        : null;
-    while (_nodes.length < widget.items.length) {
-      _nodes.add(FocusNode(debugLabel: 'playerPanel:${_nodes.length}'));
-    }
-    while (_nodes.length > widget.items.length) {
-      _nodes.removeLast().dispose();
-    }
-    final target = widget.items.indexWhere((item) => item.title == oldTitle);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focusAt(target);
-    });
-  }
-
-  @override
-  void dispose() {
-    _focusEpoch++;
-    _closeNode.dispose();
-    for (final node in _nodes) {
-      node.dispose();
-    }
-    _scroll?.dispose();
-    super.dispose();
-  }
-
-  void _focusAt(int index) {
-    _index = index.clamp(-1, _nodes.length - 1);
-    final epoch = ++_focusEpoch;
-    if (_index < 0) {
-      _closeNode.requestFocus();
-      return;
-    }
-    final scroll = _scroll!;
-    if (scroll.hasClients) {
-      final start = _index * _extent;
-      final end = start + _extent;
-      final offset = start < scroll.offset
-          ? start
-          : end > scroll.offset + scroll.position.viewportDimension
-          ? end - scroll.position.viewportDimension
-          : scroll.offset;
-      scroll.jumpTo(offset.clamp(0, scroll.position.maxScrollExtent));
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && epoch == _focusEpoch) _nodes[_index].requestFocus();
-    });
-  }
-
-  KeyEventResult _onKey(FocusNode _, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
-      return KeyEventResult.ignored;
-    }
-    final key = event.logicalKey;
-    if (_isBackKey(key)) {
-      if (event is KeyDownEvent) widget.onClose();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowDown ||
-        key == LogicalKeyboardKey.arrowUp) {
-      if (widget.content != null) {
-        final scroll = _scroll!;
-        if (scroll.hasClients) {
-          scroll.jumpTo(
-            (scroll.offset + (key == LogicalKeyboardKey.arrowDown ? 100 : -100))
-                .clamp(0, scroll.position.maxScrollExtent),
-          );
-        }
-      } else {
-        _focusAt(_index + (key == LogicalKeyboardKey.arrowDown ? 1 : -1));
-      }
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowLeft ||
-        key == LogicalKeyboardKey.arrowRight ||
-        key == LogicalKeyboardKey.space ||
-        key == LogicalKeyboardKey.mediaPlayPause ||
-        key == LogicalKeyboardKey.contextMenu ||
-        key == LogicalKeyboardKey.keyM) {
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    final width = size.width < 600
-        ? size.width
-        : (size.width * 0.36).clamp(400.0, 520.0);
-    return FocusScope(
-      onKeyEvent: _onKey,
-      child: Container(
-        width: width,
-        height: double.infinity,
-        decoration: const BoxDecoration(
-          color: Color(0xFA17171B),
-          border: Border(left: BorderSide(color: Colors.white12)),
+    final total = widget.episodes.length;
+    final start = _range * _EpisodesDrawer.range;
+    final end = math.min(total, start + _EpisodesDrawer.range);
+    final rows = <Widget>[];
+    for (var i = start; i < end; i++) {
+      final last = i == end - 1 && _range < _rangeCount - 1;
+      if (i > start) rows.add(const SizedBox(height: 8));
+      rows.add(
+        SbOptionRow(
+          key: ValueKey('episode-$i'),
+          focusNode: _node(i),
+          autofocus: i == widget.current,
+          title: widget.episodes[i].name,
+          subtitle: i == widget.current ? '正在播放' : null,
+          selected: i == widget.current,
+          onPressed: () => widget.onPick(i),
+          onKeyEvent: last
+              ? (node, event) {
+                  if (event is! KeyUpEvent &&
+                      event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                    _setRange(_range + 1, focus: end);
+                    return KeyEventResult.handled;
+                  }
+                  return KeyEventResult.ignored;
+                }
+              : null,
         ),
-        child: SafeArea(
-          child: Padding(
-            padding: EdgeInsets.all(size.height < 500 ? 16 : 28),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SbDrawerHeader(title: '选集', note: '${widget.sourceName} · 共 $total 集'),
+        if (_rangeCount > 1)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 18),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: SbSegmented<int>(
+                options: [for (var r = 0; r < _rangeCount; r++) r],
+                selected: _range,
+                onSelected: _setRange,
+                labelOf: _label,
+                height: 60,
+                fontSize: 22,
+                over: GlassOver.glass,
+                scrollable: true,
+                debugLabelPrefix: 'playerRange:',
+              ),
+            ),
+          ),
+        Flexible(
+          child: SingleChildScrollView(
+            controller: _scroll,
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        widget.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 28,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    _PlayerButton(
-                      focusNode: _closeNode,
-                      icon: Icons.close,
-                      label: '关闭',
-                      onTap: widget.onClose,
-                      onFocused: () => _index = -1,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  widget.subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white60, fontSize: 16),
-                ),
-                const SizedBox(height: 20),
-                Expanded(
-                  child: widget.content != null
-                      ? SingleChildScrollView(
-                          controller: _scroll,
-                          child: widget.content,
-                        )
-                      : ListView.builder(
-                          controller: _scroll,
-                          itemExtent: _extent,
-                          itemCount: widget.items.length,
-                          itemBuilder: (_, i) => _PanelChoice(
-                            node: _nodes[i],
-                            item: widget.items[i],
-                            onFocused: () => _index = i,
-                          ),
-                        ),
-                ),
-                if (size.width >= 700 && size.height >= 500) ...[
-                  const SizedBox(height: 20),
-                  Text(
-                    widget.content != null
-                        ? '↑ ↓ 浏览信息    返回 上一层'
-                        : '↑ ↓ 选择    OK 确认    返回 上一层',
-                    style: const TextStyle(color: Colors.white60, fontSize: 14),
-                  ),
-                ],
-              ],
+              mainAxisSize: MainAxisSize.min,
+              children: rows,
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _PanelChoice extends StatefulWidget {
-  final FocusNode node;
-  final _PanelItem item;
-  final VoidCallback onFocused;
-  const _PanelChoice({
-    required this.node,
-    required this.item,
-    required this.onFocused,
-  });
-  @override
-  State<_PanelChoice> createState() => _PanelChoiceState();
-}
-
-class _PanelChoiceState extends State<_PanelChoice> {
-  bool _focused = false;
-  @override
-  Widget build(BuildContext context) {
-    final item = widget.item;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Focus(
-        focusNode: widget.node,
-        onFocusChange: (focused) {
-          setState(() => _focused = focused);
-          if (focused) widget.onFocused();
-        },
-        onKeyEvent: (_, event) {
-          if (!_isConfirmKey(event.logicalKey)) return KeyEventResult.ignored;
-          if (event is KeyDownEvent) item.onTap();
-          return KeyEventResult.handled;
-        },
-        child: Semantics(
-          button: true,
-          selected: item.selected,
-          label: item.title,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              widget.node.requestFocus();
-              item.onTap();
-            },
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 120),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              decoration: BoxDecoration(
-                color: _focused
-                    ? const Color(0xFF36363C)
-                    : item.selected
-                    ? const Color(0xFF3B1B22)
-                    : const Color(0xFF222226),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: _focused ? Colors.white : Colors.transparent,
-                  width: 3,
-                ),
-              ),
-              child: Row(
-                children: [
-                  Icon(item.icon, color: Colors.white70, size: 24),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          item.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 20,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        if (item.subtitle != null) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            item.subtitle!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white60,
-                              fontSize: 15,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  if (item.selected) ...[
-                    const SizedBox(width: 8),
-                    const Icon(
-                      Icons.check_circle,
-                      color: Color(0xFFFF5262),
-                      size: 24,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
+      ],
     );
   }
 }

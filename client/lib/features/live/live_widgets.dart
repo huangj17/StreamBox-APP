@@ -1,311 +1,285 @@
-import 'package:cached_network_image/cached_network_image.dart';
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_typography.dart';
-import '../../data/models/live_channel.dart';
-import '../../widgets/tv_focus.dart';
 
-bool isLiveBackKey(LogicalKeyboardKey key) =>
-    key == LogicalKeyboardKey.escape ||
-    key == LogicalKeyboardKey.goBack ||
-    key == LogicalKeyboardKey.browserBack ||
-    key == LogicalKeyboardKey.gameButtonB;
+import '../../ui/appearance.dart';
+import '../../ui/backdrop.dart';
+import '../../ui/controls.dart';
+import '../../ui/focus.dart';
+import '../../ui/glass.dart';
+import '../../ui/tokens.dart';
 
-/// Matches the white focus outline used by the player and settings. The red
-/// playing/selected marker remains separate from remote focus.
-class LiveFocusSurface extends StatelessWidget {
-  final bool focused;
-  final bool selected;
-  final Widget child;
-  final EdgeInsetsGeometry? padding;
-  final Color background;
-  const LiveFocusSurface({
-    super.key,
-    required this.focused,
-    required this.selected,
-    required this.child,
-    this.padding,
-    this.background = AppColors.cardBackground,
-  });
-  @override
-  Widget build(BuildContext context) => AnimatedContainer(
-    duration: const Duration(milliseconds: 150),
-    padding: padding,
-    decoration: BoxDecoration(
-      color: (focused || selected) && background != Colors.white
-          ? AppColors.surface
-          : background,
-      borderRadius: BorderRadius.circular(8),
-      border: Border.all(
-        color: focused ? Colors.white : Colors.transparent,
-        width: 2,
-      ),
-    ),
-    child: child,
-  );
-}
+/// 这一帧结束后执行，并确保会有下一帧。
+///
+/// 下一帧再做（见 [sbAfterFrame]）
+void liveAfterFrame(void Function(Duration) callback) => sbAfterFrame(callback);
 
-class LiveButton extends StatelessWidget {
-  final String label;
-  final IconData icon;
-  final VoidCallback onActivate;
-  final FocusNode? focusNode;
-  final bool autofocus;
-  final bool primary;
-  final String? debugLabel;
-  const LiveButton({
+/// 返回键（遥控器返回、Esc、手柄 B）
+bool isLiveBackKey(LogicalKeyboardKey key) => SbKeys.isBack(key);
+
+/// 台号位数：两位起，频道超过 99 个时按位数补零（001）
+int liveNumberWidth(int stations) => math.max(2, '$stations'.length);
+
+/// 台号文字（[station] 从 0 开始）
+String liveNumber(int station, int width) =>
+    '${station + 1}'.padLeft(width, '0');
+
+/// 频道没有剧照：背景用颜色渐变，不去查封面；每个台一种颜色，换台时背景跟着变。
+BackdropSpec liveBackdropFor(int station) =>
+    BackdropSpec(title: '', seed: 'live-$station', lookup: false);
+
+/// 直播标识胶囊（`.live-tag` / `.lv-now .tag`）：红点 + 文字
+class LiveTag extends StatelessWidget {
+  const LiveTag({
     super.key,
     required this.label,
-    required this.icon,
-    required this.onActivate,
-    this.focusNode,
-    this.autofocus = false,
-    this.primary = false,
-    this.debugLabel,
+    this.pulse = false,
+    this.over = GlassOver.backdrop,
   });
 
+  final String label;
+  final bool pulse;
+  final GlassOver over;
+
   @override
-  Widget build(BuildContext context) => TvFocusable(
-    focusNode: focusNode,
-    autofocus: autofocus,
-    debugLabel: debugLabel,
-    onActivate: onActivate,
-    builder: (_, focused) => LiveFocusSurface(
-      focused: focused,
-      selected: false,
-      background: primary ? Colors.white : AppColors.cardBackground,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 28),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 24, color: primary ? Colors.black : Colors.white),
-            const SizedBox(width: 8),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppTypography.body.copyWith(
-                  color: primary ? Colors.black : Colors.white,
-                ),
+  Widget build(BuildContext context) => Glass(
+    radius: 20,
+    over: over,
+    padding: const EdgeInsets.symmetric(horizontal: 16),
+    // 高度给 Row：玻璃里的内容默认靠上
+    child: SizedBox(
+      height: 40,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SbDot(tone: SbDotTone.live, pulse: pulse),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: SbText.sub.copyWith(
+                color: SbColors.text,
+                fontWeight: FontWeight.w700,
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     ),
   );
 }
 
-class LiveChannelTile extends StatelessWidget {
-  final LiveChannel channel;
-  final int number;
-  final bool focused;
-  final bool selected;
-  const LiveChannelTile({
-    super.key,
-    required this.channel,
-    required this.number,
-    required this.focused,
-    this.selected = false,
-  });
+/// 缓冲转圈（`.spin`）
+class LiveSpinner extends StatelessWidget {
+  const LiveSpinner({super.key, this.size = 36});
+  final double size;
 
   @override
-  Widget build(BuildContext context) => LiveFocusSurface(
-    focused: focused,
-    selected: selected,
-    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-    child: Row(
-      children: [
-        SizedBox(
-          width: 42,
-          child: Text(
-            number.toString().padLeft(2, '0'),
-            style: AppTypography.body,
-          ),
-        ),
-        const SizedBox(width: 12),
-        SizedBox(
-          width: 48,
-          height: 40,
-          child: channel.logo == null
-              ? const Icon(Icons.live_tv, color: AppColors.secondaryText)
-              : CachedNetworkImage(
-                  imageUrl: channel.logo!,
-                  fit: BoxFit.contain,
-                  memCacheWidth: 128,
-                  errorWidget: (_, _, _) =>
-                      const Icon(Icons.live_tv, color: AppColors.secondaryText),
-                ),
-        ),
-        const SizedBox(width: 16),
-        Expanded(
-          child: Text(
-            channel.name,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: AppTypography.title,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Icon(
-          selected ? Icons.check_circle : Icons.play_arrow,
-          color: selected ? AppColors.netflixRed : AppColors.secondaryText,
-          size: 24,
-        ),
-      ],
+  Widget build(BuildContext context) => SizedBox(
+    width: size,
+    height: size,
+    child: const CircularProgressIndicator(
+      strokeWidth: 4,
+      color: Colors.white,
+      backgroundColor: Color(0x38FFFFFF),
     ),
   );
 }
 
-/// Explicit vertical navigation keeps long lazy lists operable with a D-pad.
-/// Scroll before attaching the target focus node, including offscreen items.
-class LiveFocusList extends StatefulWidget {
-  final int count;
-  final double itemExtent;
-  final String label;
-  final Widget Function(int index, bool focused) itemBuilder;
-  final ValueChanged<int> onActivate;
-  final ValueChanged<int>? onFocused;
-  final VoidCallback? onLeft;
-  final VoidCallback? onRight;
-  final VoidCallback? onUp;
-  final VoidCallback? onDown;
-  final int? autofocusIndex;
-  const LiveFocusList({
+/// 淡入淡出（可带一点位移）。隐藏后不再构建子树：子树里的焦点节点不会和
+/// 别处重复挂载，隐藏期间也不能被方向键选中。
+class LiveFade extends StatefulWidget {
+  const LiveFade({
     super.key,
-    required this.count,
-    required this.itemBuilder,
-    required this.onActivate,
-    required this.label,
-    this.itemExtent = 88,
-    this.onFocused,
-    this.onLeft,
-    this.onRight,
-    this.onUp,
-    this.onDown,
-    this.autofocusIndex,
+    required this.visible,
+    required this.child,
+    this.offset = Offset.zero,
+    this.duration = const Duration(milliseconds: 260),
   });
 
+  final bool visible;
+  final Widget child;
+
+  /// 隐藏时的位移（设计像素）
+  final Offset offset;
+  final Duration duration;
+
   @override
-  State<LiveFocusList> createState() => LiveFocusListState();
+  State<LiveFade> createState() => _LiveFadeState();
 }
 
-class LiveFocusListState extends State<LiveFocusList> {
-  final _scroll = ScrollController();
-  final _nodes = <int, FocusNode>{};
-  int _index = 0;
+class _LiveFadeState extends State<LiveFade>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: widget.duration,
+    value: widget.visible ? 1 : 0,
+  );
 
   @override
-  void initState() {
-    super.initState();
-    if (widget.autofocusIndex case final int index) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) focusAt(index);
-      });
+  void didUpdateWidget(LiveFade oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.visible == widget.visible) return;
+    if (context.sbReduceMotion) {
+      _c.value = widget.visible ? 1 : 0;
+    } else if (widget.visible) {
+      _c.forward();
+    } else {
+      _c.reverse();
     }
-  }
-
-  void focusCurrent() => focusAt(_index);
-
-  void focusAt(int index) {
-    if (!mounted || widget.count == 0) return;
-    final target = index.clamp(0, widget.count - 1);
-    _index = target;
-    if (_scroll.hasClients) {
-      final position = _scroll.position;
-      final top = _index * widget.itemExtent;
-      final bottom = top + widget.itemExtent;
-      if (top < position.pixels ||
-          bottom > position.pixels + position.viewportDimension) {
-        _scroll.jumpTo(
-          (top - (position.viewportDimension - widget.itemExtent) / 2).clamp(
-            0.0,
-            position.maxScrollExtent,
-          ),
-        );
-      }
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      // Route focus restoration may focus the previous item during this frame.
-      // Keep the requested target independent of that listener's _index update.
-      if (mounted) _nodes[target]?.requestFocus();
-    });
-    // A focus request alone cannot schedule a frame for a detached lazy child.
-    setState(() {});
-  }
-
-  KeyEventResult _key(FocusNode node, KeyEvent event) {
-    final key = event.logicalKey;
-    if (![
-      LogicalKeyboardKey.arrowUp,
-      LogicalKeyboardKey.arrowDown,
-      LogicalKeyboardKey.arrowLeft,
-      LogicalKeyboardKey.arrowRight,
-    ].contains(key)) {
-      return KeyEventResult.ignored;
-    }
-    if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      if (key == LogicalKeyboardKey.arrowUp) {
-        if (_index == 0) {
-          widget.onUp?.call();
-        } else {
-          focusAt(_index - 1);
-        }
-      } else if (key == LogicalKeyboardKey.arrowDown) {
-        if (_index == widget.count - 1 && widget.onDown != null) {
-          widget.onDown!();
-        } else {
-          focusAt(_index + 1);
-        }
-      } else if (key == LogicalKeyboardKey.arrowLeft) {
-        widget.onLeft?.call();
-      } else {
-        widget.onRight?.call();
-      }
-    }
-    return KeyEventResult.handled;
   }
 
   @override
   void dispose() {
-    _scroll.dispose();
-    for (final node in _nodes.values) {
-      node.dispose();
-    }
+    _c.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => Focus(
-    canRequestFocus: false,
-    onKeyEvent: _key,
-    child: ListView.builder(
-      controller: _scroll,
-      padding: const EdgeInsets.all(8),
-      itemCount: widget.count,
-      itemExtent: widget.itemExtent,
-      itemBuilder: (_, index) => Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: TvFocusable(
-          focusNode: _nodes.putIfAbsent(
-            index,
-            () => FocusNode(debugLabel: '${widget.label}:$index'),
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _c,
+    builder: (context, child) {
+      final v = _c.value;
+      if (v == 0 && !widget.visible) return const SizedBox.shrink();
+      final t = SbMotion.expoOut.transform(v);
+      return IgnorePointer(
+        ignoring: !widget.visible,
+        child: ExcludeFocus(
+          excluding: !widget.visible,
+          child: Opacity(
+            opacity: v.clamp(0.0, 1.0),
+            child: Transform.translate(
+              offset: widget.offset * (1 - t),
+              child: child,
+            ),
           ),
-          ensureVisibleOnFocus: false,
-          onFocusChange: (focused) {
-            if (focused) {
-              _index = index;
-              widget.onFocused?.call(index);
-            }
-          },
-          onActivate: () => widget.onActivate(index),
-          builder: (_, focused) => widget.itemBuilder(index, focused),
         ),
-      ),
-    ),
+      );
+    },
+    child: widget.child,
+  );
+}
+
+/// 数字键选台（原型 `chNum`）：按下的数字显示在右上角，1.5 秒内可以再按一位；
+/// 按满位数稍停后、或按 OK，立即换台；返回键取消输入。
+class LiveNumberInput extends ChangeNotifier {
+  LiveNumberInput({required this.onCommit});
+
+  /// 输入完成：台号（从 1 开始）
+  final void Function(int number) onCommit;
+
+  /// 台号位数（[liveNumberWidth]）
+  int width = 2;
+  String _buffer = '';
+  Timer? _timer;
+
+  String get buffer => _buffer;
+  bool get active => _buffer.isNotEmpty;
+
+  void type(int digit) {
+    _buffer = '$_buffer$digit';
+    if (_buffer.length > width) {
+      _buffer = _buffer.substring(_buffer.length - width);
+    }
+    _timer?.cancel();
+    _timer = Timer(
+      Duration(milliseconds: _buffer.length >= width ? 450 : 1500),
+      commit,
+    );
+    notifyListeners();
+  }
+
+  void commit() {
+    if (_buffer.isEmpty) return;
+    final number = int.parse(_buffer);
+    _reset();
+    onCommit(number);
+  }
+
+  void cancel() {
+    if (_buffer.isEmpty) return;
+    _reset();
+  }
+
+  void _reset() {
+    _timer?.cancel();
+    _timer = null;
+    _buffer = '';
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+}
+
+/// 右上角的台号输入（`.ch-num`）
+class LiveNumberBadge extends StatelessWidget {
+  const LiveNumberBadge({
+    super.key,
+    required this.input,
+    required this.nameOf,
+    this.over = GlassOver.backdrop,
+  });
+
+  final LiveNumberInput input;
+
+  /// 台号（从 1 开始）对应的台名；没有这个台返回 null
+  final String? Function(int number) nameOf;
+  final GlassOver over;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: input,
+    builder: (context, _) {
+      final buffer = input.buffer;
+      final name = buffer.isEmpty ? null : nameOf(int.parse(buffer));
+      return LiveFade(
+        visible: buffer.isNotEmpty,
+        offset: const Offset(0, -12),
+        duration: const Duration(milliseconds: 180),
+        child: Glass(
+          dark: true,
+          radius: 34,
+          over: over,
+          padding: const EdgeInsets.fromLTRB(32, 20, 32, 22),
+          child: ConstrainedBox(
+            // 加上左右内边距最窄 240（`.ch-num`）
+            constraints: const BoxConstraints(minWidth: 176),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  buffer.padRight(input.width, '–'),
+                  style: const TextStyle(
+                    fontSize: 92,
+                    fontWeight: FontWeight.w800,
+                    height: 1,
+                    letterSpacing: 5.5,
+                    color: SbColors.text,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  name ??
+                      (buffer.length < input.width ? '再按一位，或按 OK' : '没有这个台'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: SbText.label.copyWith(color: SbColors.text2),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
   );
 }

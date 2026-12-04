@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -7,38 +9,37 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:window_manager/window_manager.dart';
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_spacing.dart';
-import '../../core/theme/app_typography.dart';
-import '../../core/platform/platform_service.dart';
-import '../../core/platform/network_speed_monitor.dart';
 import '../../core/network/url_policy.dart';
+import '../../core/platform/network_speed_monitor.dart';
+import '../../core/platform/platform_service.dart';
+import '../../data/local/history_storage.dart';
+import '../../data/local/player_settings_storage.dart';
 import '../../data/models/episode.dart';
 import '../../data/models/playback_resume.dart';
 import '../../data/models/site.dart';
 import '../../data/models/watch_history.dart';
-import '../../data/local/history_storage.dart';
-import '../../data/local/player_settings_storage.dart';
+import '../../ui/appearance.dart';
+import '../../ui/controls.dart';
+import '../../ui/design_canvas.dart';
+import '../../ui/focus.dart';
+import '../../ui/glass.dart';
+import '../../ui/overlays.dart';
+import '../../ui/tokens.dart';
+import '../../widgets/resolvable_cover.dart';
+import '../../widgets/tv_focus.dart';
+import '../detail/providers/aggregate_detail_provider.dart';
+import '../detail/providers/cross_site_provider.dart';
+import '../detail/widgets/detail_widgets.dart';
+import '../detail/widgets/source_sheet.dart';
 import '../home/providers/categories_provider.dart';
 import '../source/providers/source_playback_provider.dart';
 import 'engine/video_engine.dart';
 import 'engine/video_engine_factory.dart';
 import 'player_buffering.dart';
+import 'playback_error.dart';
 part 'player_widgets.dart';
 part 'player_controls.dart';
 part 'player_panels.dart';
-
-bool _isConfirmKey(LogicalKeyboardKey key) =>
-    key == LogicalKeyboardKey.select ||
-    key == LogicalKeyboardKey.enter ||
-    key == LogicalKeyboardKey.numpadEnter ||
-    key == LogicalKeyboardKey.gameButtonA;
-
-bool _isBackKey(LogicalKeyboardKey key) =>
-    key == LogicalKeyboardKey.escape ||
-    key == LogicalKeyboardKey.goBack ||
-    key == LogicalKeyboardKey.browserBack ||
-    key == LogicalKeyboardKey.gameButtonB;
 
 @immutable
 class _LoadingUiState {
@@ -48,12 +49,16 @@ class _LoadingUiState {
   final int waitingSeconds;
   final int? appRxBytesPerSecond;
 
+  /// 本次缓冲的原因（「正在切换到 线路 2」「正在跳过片头」），没有时按状态显示
+  final String? note;
+
   const _LoadingUiState({
     this.buffering = true,
     this.recovering = true,
     this.position = Duration.zero,
     this.waitingSeconds = 0,
     this.appRxBytesPerSecond,
+    this.note,
   });
 
   bool get isInitialLoading =>
@@ -68,7 +73,8 @@ class _LoadingUiState {
       other.recovering == recovering &&
       other.position == position &&
       other.waitingSeconds == waitingSeconds &&
-      other.appRxBytesPerSecond == appRxBytesPerSecond;
+      other.appRxBytesPerSecond == appRxBytesPerSecond &&
+      other.note == note;
 
   @override
   int get hashCode => Object.hash(
@@ -77,10 +83,39 @@ class _LoadingUiState {
     position,
     waitingSeconds,
     appRxBytesPerSecond,
+    note,
   );
 }
 
-/// 全屏播放页
+/// 片头提示只在前 85 秒出现，跳过后落在 90 秒
+const _introEnd = Duration(seconds: 85);
+const _introSkipTo = Duration(seconds: 90);
+
+/// 片尾最后 15 秒显示下一集倒计时
+const _outroCountdown = Duration(seconds: 15);
+
+/// 预览式快进松手后多久才真正跳转
+const _seekCommitDelay = Duration(milliseconds: 650);
+
+/// 控件闲置多久自动隐藏
+const _autoHideDelay = Duration(seconds: 5);
+
+/// 抽屉里选中一项后先打勾，过这么久再关上（原型 `pickRoute` 的 160ms）
+const _pickCloseDelay = Duration(milliseconds: 160);
+
+/// 失败面板的「换个片源」：本站没有别的线路时去别的站点找同一集
+enum _OtherSite { idle, searching, found, none }
+
+/// 全屏播放页（点播）。
+///
+/// 遥控器（设计稿 design/streambox-v3 README「点播播放器」）：
+/// - 控件隐藏时：OK / 上下只唤出控件（焦点回到时间轴），左右是预览式快进。
+/// - 时间轴上：左右预览（10 → 30 → 60 秒逐级加速），松手 0.65 秒后或按 OK
+///   才真正跳转；上下离开时间轴取消预览；OK 播放 / 暂停。
+/// - 「跳过片头」「下一集」卡片出现时接过焦点；焦点在时间轴或卡片上（或控件
+///   隐藏）时 OK 执行卡片。
+/// - 返回：关闭抽屉 → 取消预览 → 取消自动下一集 → 收起控件 → 退出（保存进度）。
+/// - 播放键、上一集 / 下一集键（键盘 `[` `]`）、菜单键（播放设置）随时可用。
 class PlayerScreen extends ConsumerStatefulWidget {
   final String videoId;
   final Site site;
@@ -92,6 +127,9 @@ class PlayerScreen extends ConsumerStatefulWidget {
   final int initialEpisodeIndex;
   final int initialPositionMs;
   final String? category;
+
+  /// 跨站找同一集用的查找（详情页传过来，和详情页共用结果；不传时按片名自己找）
+  final CrossSiteQuery? crossSite;
 
   const PlayerScreen({
     super.key,
@@ -105,6 +143,7 @@ class PlayerScreen extends ConsumerStatefulWidget {
     this.initialEpisodeIndex = 0,
     this.initialPositionMs = 0,
     this.category,
+    this.crossSite,
   });
 
   @override
@@ -120,6 +159,28 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   late int _groupIndex;
   late int _episodeIndex;
+
+  // 正在播的站点和剧集（播放中可以换到别的站点）
+  late Site _site;
+  late String _videoId;
+  late List<List<Episode>> _groups;
+  late List<String> _sourceNames;
+  String? _category;
+
+  /// 播放中换到的其他站点（返回详情页时带回去）
+  ResolvedVideoSource? _switchedTo;
+
+  // 跨站换源
+  late final CrossSiteQuery _query;
+  CrossSiteNotifier? _cross;
+  final _failedSources = <String>{};
+  _OtherSite _other = _OtherSite.idle;
+  CrossSitePick? _otherPick;
+  bool _otherWanted = false;
+  int _otherSerial = 0;
+
+  /// 抽屉选中后正在等着关上（这期间不再响应别的选项）
+  bool _drawerClosing = false;
   DateTime? _sourceAttemptStarted;
   bool _sourceOutcomeRecorded = false;
 
@@ -127,22 +188,51 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _isFullscreen = false;
   Timer? _hideTimer;
 
+  /// 打开着的抽屉层数（抽屉是盖在播放器上面的路由）
+  int _layers = 0;
+
+  /// 抽屉内容跟着播放器状态刷新（抽屉是独立路由，不随播放页重建）
+  final _layerRevision = ValueNotifier<int>(0);
+
   final _rootFocusNode = FocusNode(debugLabel: 'playerRoot');
   final _progressFocusNode = FocusNode(debugLabel: 'playerProgress');
   final _backFocusNode = FocusNode(debugLabel: 'playerBack');
+  final _skipFocusNode = FocusNode(debugLabel: 'playerSkip');
+  final _nextFocusNode = FocusNode(debugLabel: 'playerNext');
   final Map<String, FocusNode> _actionNodes = {};
   final Map<String, FocusNode> _errorNodes = {};
+  final Map<String, FocusNode> _endNodes = {};
   String _lastAction = 'playPause';
+
+  // 预览式快进
   Duration? _seekPreview;
   LogicalKeyboardKey? _seekKey;
+  bool _seekForward = true;
   int _seekRepeatCount = 0;
-  _PlayerPanel? _panel;
-  _PlayerPanel? _panelParent;
-  FocusNode? _panelOrigin;
-  bool _allowExit = false;
-  int _settingsPanelIndex = 0;
+  Timer? _commitTimer;
 
-  void _update(VoidCallback update) => setState(update);
+  bool _allowExit = false;
+
+  // 片头 / 片尾
+  bool _started = false; // 本次打开已经确认出画面
+  bool _skipDone = false;
+  bool _skipOn = false;
+  bool _nextOn = false;
+  bool _nextCancelled = false;
+  bool _ended = false;
+  bool _autoAdvancing = false;
+  bool _userPaused = false;
+
+  // 中央播放 / 暂停提示、音量提示
+  int _flashSerial = 0;
+  bool _flashPlaying = true;
+  bool _volumeShown = false;
+  Timer? _volumeTimer;
+
+  /// 线路切换成功（出画面）后再提示，避免切过去又失败
+  String? _pendingSwitchToast;
+
+  void _update(VoidCallback fn) => setState(fn);
 
   FocusNode _actionNode(String id) =>
       _actionNodes.putIfAbsent(id, () => FocusNode(debugLabel: 'player:$id'));
@@ -150,14 +240,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     id,
     () => FocusNode(debugLabel: 'playerError:$id'),
   );
+  FocusNode _endNode(String id) =>
+      _endNodes.putIfAbsent(id, () => FocusNode(debugLabel: 'playerEnded:$id'));
 
+  bool get _multiEpisode => _groups[_groupIndex].length > 1;
+  bool get _multiSource =>
+      _groups.where((group) => group.isNotEmpty).length > 1;
+
+  /// 「线路」入口：本站有多条线路，或者能去别的站点找
+  bool get _canSwitchSource => _multiSource || (_cross?.canSearch ?? false);
+
+  String get _identity => '${_site.key}:$_videoId';
+
+  /// 控件行从左到右的按钮
   List<String> get _actionIds => [
     'playPause',
+    'rewind',
+    'forward',
     if (_hasPrev) 'previous',
     if (_hasNext) 'next',
-    if (widget.episodeGroups[_groupIndex].length > 1) 'episodes',
-    if (widget.episodeGroups.where((group) => group.isNotEmpty).length > 1)
-      'sources',
+    if (_multiEpisode) 'episodes',
+    'speed',
+    if (_canSwitchSource) 'sources',
+    if (_qualities.length > 1) 'quality',
+    if (_subtitles.isNotEmpty) 'subtitles',
     'settings',
     if (!PlatformService.isTv) 'fullscreen',
   ];
@@ -172,10 +278,17 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   final _progressState = ValueNotifier(const PlaybackProgressState());
   final _loadingState = ValueNotifier(const _LoadingUiState());
   final _bufferMetrics = PlaybackBufferMetrics();
+  String? _bufferNote;
 
   // 视频画质（HLS 多码率切换）
   List<VideoQuality> _qualities = [];
   VideoQuality _currentQuality = const VideoQuality.auto();
+
+  // 片源内嵌字幕（只有 media_kit 能选轨；没有字幕时不显示入口）
+  List<SubtitleChoice> _subtitles = const [];
+  SubtitleChoice? _subtitle;
+  StreamSubscription<List<SubtitleChoice>>? _subtitlesSub;
+  StreamSubscription<SubtitleChoice?>? _currentSubtitleSub;
 
   // 流订阅
   StreamSubscription<Duration>? _posSub;
@@ -187,7 +300,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   StreamSubscription<List<VideoQuality>>? _qualitiesSub;
   StreamSubscription<VideoQuality>? _currentQualitySub;
 
-  // 播放失败信息（非空时显示错误遮罩）
+  // 播放失败信息（非空时显示失败面板）
   String? _error;
   Timer? _errorTimer; // 延迟显示错误，避免瞬态错误闪烁
   Timer? _stuckTimer; // 卡死超时：没有观察到播放时钟推进 → 自动报错可重试
@@ -214,15 +327,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   // ── 计算属性 ──
 
-  Episode get _current => widget.episodeGroups[_groupIndex][_episodeIndex];
+  Episode get _current => _groups[_groupIndex][_episodeIndex];
 
   bool get _hasPrev => _episodeIndex > 0;
-  bool get _hasNext =>
-      _episodeIndex < widget.episodeGroups[_groupIndex].length - 1;
+  bool get _hasNext => _episodeIndex < _groups[_groupIndex].length - 1;
 
-  String get _sourceName => widget.sourceNames.length > _groupIndex
-      ? widget.sourceNames[_groupIndex]
-      : '线路 ${_groupIndex + 1}';
+  String _groupName(int i) =>
+      _sourceNames.length > i ? _sourceNames[i] : '线路 ${i + 1}';
+
+  String get _sourceName => _groupName(_groupIndex);
 
   // ── 生命周期 ──
 
@@ -231,6 +344,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     super.initState();
     _groupIndex = widget.initialGroupIndex;
     _episodeIndex = widget.initialEpisodeIndex;
+    _site = widget.site;
+    _videoId = widget.videoId;
+    _groups = widget.episodeGroups;
+    _sourceNames = widget.sourceNames;
+    _category = widget.category;
+    _query =
+        widget.crossSite ??
+        CrossSiteQuery(
+          siteKey: widget.site.key,
+          videoId: widget.videoId,
+          title: widget.videoTitle,
+          category: widget.category,
+          site: widget.site,
+        );
+    try {
+      // 详情页在下面时和它共用一份；只是保持住，失败或打开线路抽屉时才去找
+      ref.listenManual(crossSiteProvider(_query), (_, _) {});
+      _cross = ref.read(crossSiteProvider(_query).notifier);
+    } catch (error) {
+      debugPrint('跨站换源不可用: $error');
+    }
     _historyStorage = ref.read(historyStorageProvider);
     _playerSettings = ref.read(playerSettingsStorageProvider);
 
@@ -278,48 +412,50 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted) return;
       setState(() => _playing = p);
       if (p) {
+        _userPaused = false;
         _scheduleHide();
       } else {
         _showControls();
       }
+      _checkAutoAdvance();
       // playing=true 可能早于首帧，首帧确认统一由 position 连续推进完成。
     });
     _qualitiesSub = _engine.qualitiesStream.listen((list) {
       if (!mounted) return;
       final isFirstDiscovery = _qualities.isEmpty && list.length > 1;
       setState(() => _qualities = list);
+      _layerRevision.value++;
       if (isFirstDiscovery) {
-        final best = list.first;
-        final h = best.height ?? 0;
-        final label = h >= 2160
-            ? '4K'
-            : h >= 1080
-            ? '1080P'
-            : h >= 720
-            ? '720P'
-            : '${h}P';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('当前源支持多画质切换（最高 $label）'),
-            behavior: SnackBarBehavior.floating,
-            duration: const Duration(seconds: 3),
-            backgroundColor: const Color(0xDD333333),
-            margin: const EdgeInsets.only(bottom: 80, left: 20, right: 20),
-          ),
+        SbToast.show(
+          '这条线路支持多画质切换（最高 ${_qualityLabel(list.first)}）',
+          icon: Icons.hd_outlined,
+          tone: SbTone.neutral,
         );
       }
     });
     _currentQualitySub = _engine.currentQualityStream.listen((q) {
-      if (mounted) setState(() => _currentQuality = q);
+      if (!mounted) return;
+      setState(() => _currentQuality = q);
+      _layerRevision.value++;
+    });
+    _subtitlesSub = _engine.subtitlesStream.listen((list) {
+      if (!mounted) return;
+      setState(() => _subtitles = list);
+      _layerRevision.value++;
+    });
+    _currentSubtitleSub = _engine.currentSubtitleStream.listen((s) {
+      if (!mounted) return;
+      setState(() => _subtitle = s);
+      _layerRevision.value++;
     });
 
     _errSub = _engine.errorStream.listen((err) {
       if (!mounted || err.isEmpty) return;
       // 自动尝试下一线路（仅多线路时触发）
-      if (widget.episodeGroups.length > 1) {
+      if (_groups.length > 1) {
         for (
           var nextGroup = _groupIndex + 1;
-          nextGroup < widget.episodeGroups.length;
+          nextGroup < _groups.length;
           nextGroup++
         ) {
           if (_switchSourceGroup(nextGroup, automatic: true)) return;
@@ -355,7 +491,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _playCurrentEpisode();
     _scheduleHide();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _error == null) _actionNode('playPause').requestFocus();
+      if (mounted && _error == null) _progressFocusNode.requestFocus();
     });
 
     // 播放期间保持屏幕常亮：酷开等 Android TV ROM 屏保触发后会杀掉前台 App
@@ -391,6 +527,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     WakelockPlus.disable();
     unawaited(PlatformService.setKeepScreenOn(false));
     _hideTimer?.cancel();
+    _commitTimer?.cancel();
+    _volumeTimer?.cancel();
     _errorTimer?.cancel();
     _stuckTimer?.cancel();
     _buffTickTimer?.cancel();
@@ -402,15 +540,24 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _errSub?.cancel();
     _qualitiesSub?.cancel();
     _currentQualitySub?.cancel();
+    _subtitlesSub?.cancel();
+    _currentSubtitleSub?.cancel();
     _speedSub?.cancel();
     _speedMonitor.dispose();
     _engine.dispose();
     _progressState.dispose();
     _loadingState.dispose();
+    _layerRevision.dispose();
     _rootFocusNode.dispose();
     _progressFocusNode.dispose();
     _backFocusNode.dispose();
-    for (final node in [..._actionNodes.values, ..._errorNodes.values]) {
+    _skipFocusNode.dispose();
+    _nextFocusNode.dispose();
+    for (final node in [
+      ..._actionNodes.values,
+      ..._errorNodes.values,
+      ..._endNodes.values,
+    ]) {
       node.dispose();
     }
     if (_isDesktopPlatform) windowManager.removeListener(this);
@@ -486,6 +633,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     } else {
       _publishLoadingState();
     }
+    _updateCues();
   }
 
   void _publishLoadingState() {
@@ -495,6 +643,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       position: _position,
       waitingSeconds: _bufferingSeconds(),
       appRxBytesPerSecond: _speedBps,
+      note: _bufferNote,
     );
     if (next != _loadingState.value) _loadingState.value = next;
   }
@@ -525,9 +674,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _buffTickTimer?.cancel();
       _buffTickTimer = null;
       _speedMonitor.stop();
+      if (!_progressEvidence.isArmed) _bufferNote = null;
     }
     _publishLoadingState();
-    if (!value) _scheduleHide();
+    if (!value) {
+      _scheduleHide();
+      _checkAutoAdvance();
+    }
   }
 
   /// position 首次到达预期位置只作为基线；随后播放时钟继续推进，才算首帧
@@ -541,13 +694,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _progressEvidence.disarm();
     _stuckTimer?.cancel();
     _stuckTimer = null;
+    _bufferNote = null;
     _publishLoadingState();
     _bufferMetrics.markFirstFrame(DateTime.now());
     _errorTimer?.cancel();
+    if (!_started) _started = true;
     if (_error != null && mounted) {
       setState(() => _error = null);
-      _restoreControlsFocus();
+      _showControls(focusTimeline: true);
     }
+    final toast = _pendingSwitchToast;
+    if (toast != null) {
+      _pendingSwitchToast = null;
+      SbToast.show(toast, icon: Icons.alt_route_rounded);
+    }
+    _updateCues();
     _scheduleHide();
   }
 
@@ -583,8 +744,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _playCurrentEpisode() async {
     final requestId = ++_playRequestId;
-    _seekPreview = null;
-    _seekKey = null;
+    _clearSeekState();
     _seeking = false;
     final episode = _current;
     var url = episode.url;
@@ -594,27 +754,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _resumeSeekRequested = false;
     _sourceAttemptStarted = DateTime.now();
     _sourceOutcomeRecorded = false;
+    _started = false;
+    _autoAdvancing = false;
     _logBufferMetrics();
     _bufferMetrics.reset(DateTime.now());
     _errorTimer?.cancel();
+    _otherSerial++;
     setState(() {
       _position = Duration.zero;
       _duration = Duration.zero;
       _buffered = Duration.zero;
       _buffering = true;
       _error = null;
+      _other = _OtherSite.idle;
+      _otherPick = null;
+      _otherWanted = false;
+      _ended = false;
       _qualities = [];
       _currentQuality = const VideoQuality.auto();
+      _subtitles = const [];
+      _subtitle = null;
     });
+    _layerRevision.value++;
     _publishProgressState();
     _setBuffering(true, restartIndicators: true);
     _armStuckTimer();
     try {
-      if (widget.site.isJar) {
+      if (_site.isJar) {
         final result = await ref
             .read(cmsApiProvider)
             .resolvePlayUrl(
-              site: widget.site,
+              site: _site,
               flag: episode.sourceFlag,
               rawUrl: episode.url,
             );
@@ -656,36 +826,78 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _switchEpisode(int groupIndex, int episodeIndex) {
+    final hadFocus = _focusedActionId();
     _saveHistory();
     _resumePositionMs = 0;
     _resumeSeekRequested = false;
     setState(() {
       _groupIndex = groupIndex;
       _episodeIndex = episodeIndex;
+      _skipDone = false;
+      _nextCancelled = false;
+      _userPaused = false;
     });
+    _layerRevision.value++;
     _playCurrentEpisode();
     _showControls();
+    // 换到第一集 / 最后一集后「上一集」「下一集」按钮会消失，焦点不能跟着丢
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _layers > 0 || _error != null || _ended) return;
+      final lost =
+          (hadFocus != null && !_actionIds.contains(hadFocus)) ||
+          !_focusOnPlayerControl;
+      if (lost && _controlsVisible) _progressFocusNode.requestFocus();
+    });
   }
 
-  PlaybackResume get _playbackResume => PlaybackResume(
-    episodeName: _current.name,
-    groupIndex: _groupIndex,
-    episodeIndex: _episodeIndex,
-    positionMs: _resumePositionMs > 0
+  /// 焦点在播放器自己的某个控件（时间轴、按钮、卡片）上
+  bool get _focusOnPlayerControl {
+    final p = FocusManager.instance.primaryFocus;
+    if (p == null || p.context == null) return false;
+    if (p == _progressFocusNode ||
+        p == _backFocusNode ||
+        (p == _skipFocusNode && _skipOn) ||
+        (p == _nextFocusNode && _nextOn)) {
+      return true;
+    }
+    return _actionIds.any((id) => _actionNodes[id] == p);
+  }
+
+  PlaybackResume get _playbackResume {
+    final positionMs = _resumePositionMs > 0
         ? _resumePositionMs
-        : _position.inMilliseconds,
-  );
+        : _position.inMilliseconds;
+    final switched = _switchedTo;
+    // 换到了别的站点：详情页要跟着换过去，带上站点
+    if (switched != null) {
+      return SourceSwitchResume(
+        source: switched,
+        episodeName: _current.name,
+        groupIndex: _groupIndex,
+        episodeIndex: _episodeIndex,
+        positionMs: positionMs,
+      );
+    }
+    return PlaybackResume(
+      episodeName: _current.name,
+      groupIndex: _groupIndex,
+      episodeIndex: _episodeIndex,
+      positionMs: positionMs,
+    );
+  }
 
   bool _switchSourceGroup(int groupIndex, {bool automatic = false}) {
     final episodeIndex = matchingEpisodeIndex(
-      widget.episodeGroups[groupIndex],
+      _groups[groupIndex],
       _current.name,
-      playable: (ep) => canPlayEpisode(widget.site, ep),
+      playable: (ep) => canPlayEpisode(_site, ep),
     );
     if (episodeIndex == null) {
       if (!automatic) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('该线路没有可匹配的「${_current.name}」，已保留当前线路')),
+        SbToast.show(
+          '该线路没有可匹配的「${_current.name}」，已保留当前线路',
+          icon: Icons.info_outline_rounded,
+          tone: SbTone.warn,
         );
       }
       return false;
@@ -700,6 +912,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _episodeIndex = episodeIndex;
       _error = null;
     });
+    _bufferNote = '正在切换到 ${_groupName(groupIndex)}';
+    _pendingSwitchToast = automatic
+        ? '已自动换到 ${_groupName(groupIndex)}，进度已保留'
+        : '已切换到 ${_groupName(groupIndex)}，进度已保留';
     _playCurrentEpisode();
     if (!automatic) _showControls();
     return true;
@@ -732,6 +948,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       );
     }
     setState(() => _currentQuality = quality);
+    _layerRevision.value++;
     try {
       await _engine.setQuality(quality);
     } catch (error) {
@@ -741,37 +958,215 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
-  // ── 控件、进度预览与面板 ──
+  void _setSpeed(double speed) {
+    setState(() => _playbackSpeed = speed);
+    _layerRevision.value++;
+    _engine.setRate(speed);
+    SbToast.show(
+      '播放速度 ${_speedLabel(speed)}',
+      icon: Icons.speed_rounded,
+      tone: SbTone.neutral,
+    );
+  }
 
-  void _restoreControlsFocus([FocusNode? node]) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _panel != null) return;
-      if (_error != null) {
-        _errorNode('retry').requestFocus();
-      } else if (_controlsVisible) {
-        final target = node;
-        if (target != null &&
-            target.context != null &&
-            target.canRequestFocus) {
-          target.requestFocus();
-        } else {
-          _actionNode('playPause').requestFocus();
-        }
-      }
+  void _setVolume(double value, {bool indicator = false}) {
+    setState(() => _volume = value.clamp(0.0, 1.0));
+    _layerRevision.value++;
+    _engine.setVolume(_volume);
+    if (!indicator) return;
+    _volumeTimer?.cancel();
+    if (!_volumeShown) setState(() => _volumeShown = true);
+    _volumeTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) setState(() => _volumeShown = false);
     });
   }
 
+  // ── 失败 / 播完 ──
+
   void _setError(String message) {
+    // 原始错误只进日志，面板上换成人话（playbackErrorReason）
+    debugPrint('播放失败（${_site.name} · $_sourceName）: $message');
     _recordSourceOutcome(false);
+    _failedSources.add(_identity);
     _hideTimer?.cancel();
+    _commitTimer?.cancel();
     setState(() {
       _error = message;
-      _seekPreview = null;
-      _seekKey = null;
+      _clearSeekState();
       _seeking = false;
-      _controlsVisible = true;
+      _controlsVisible = false;
     });
-    _restoreControlsFocus();
+    _updateCues();
+    // 本站没有别的线路有这一集：去别的站点找（按需，失败时才找）
+    if (_alternativeGroup == null) _lookForOtherSite();
+    _focusPanelSoon();
+  }
+
+  /// 失败后去别的站点找同一集。找到后主按钮变成「换到 某站」；用户已经按了
+  /// 主按钮（[_otherWanted]）就直接换过去；找不到退回「重试 / 返回」。
+  Future<void> _lookForOtherSite() async {
+    final cross = _cross;
+    if (cross == null || !cross.mounted || !cross.canSearch) return;
+    final serial = ++_otherSerial;
+    setState(() {
+      _other = _OtherSite.searching;
+      _otherPick = null;
+    });
+    CrossSitePick? pick;
+    try {
+      pick = await cross.findEpisode(
+        _current.name,
+        exclude: {..._failedSources, _identity},
+      );
+    } catch (error) {
+      debugPrint('跨站查找失败: $error');
+    }
+    if (!mounted || serial != _otherSerial || _error == null) return;
+    if (pick == null) {
+      final hadFocus = _errorNode('sources').hasFocus;
+      final wanted = _otherWanted;
+      setState(() {
+        _other = _OtherSite.none;
+        _otherWanted = false;
+      });
+      if (hadFocus) _focusSoon(_errorNode('retry'));
+      if (wanted) {
+        SbToast.show(
+          '其他片源里也没找到「${_current.name}」',
+          icon: Icons.info_outline_rounded,
+          tone: SbTone.warn,
+        );
+      }
+      return;
+    }
+    setState(() {
+      _other = _OtherSite.found;
+      _otherPick = pick;
+    });
+    if (_otherWanted) _switchSite(pick);
+  }
+
+  /// 失败面板主按钮：换到找到的站点；还在找时记下，找到后自动换
+  void _pressOtherSite() {
+    final pick = _otherPick;
+    if (_other == _OtherSite.found && pick != null) {
+      _switchSite(pick);
+    } else if (_other == _OtherSite.searching) {
+      setState(() => _otherWanted = true);
+      SbToast.show(
+        '正在其他片源里找「${_current.name}」，找到后自动换过去',
+        icon: Icons.manage_search_rounded,
+        tone: SbTone.neutral,
+      );
+    }
+  }
+
+  /// 换到别的站点的同一集，进度保留
+  void _switchSite(CrossSitePick pick) {
+    final source = pick.source;
+    final at = pick.at;
+    final positionMs = _playbackResume.positionMs;
+    _saveHistory();
+    _resumePositionMs = positionMs;
+    _resumeSeekRequested = false;
+    setState(() {
+      _site = source.site;
+      _videoId = source.detail.vodId;
+      _groups = source.detail.episodeGroups;
+      _sourceNames = source.detail.sourceNames;
+      _category = source.detail.vodClass;
+      _groupIndex = at.groupIndex;
+      _episodeIndex = at.episodeIndex;
+      // 换回打开播放器时的站点就不用让详情页跟着换
+      _switchedTo = source.identity == '${widget.site.key}:${widget.videoId}'
+          ? null
+          : source;
+      _error = null;
+    });
+    _bufferNote = '正在切换到 ${source.site.name}';
+    _pendingSwitchToast = '已换到 ${source.site.name}，进度已保留';
+    _playCurrentEpisode();
+    _showControls(focusTimeline: true);
+  }
+
+  /// 失败面板里可以换到的线路：当前线路之后（再从头）第一个有这一集的
+  int? get _alternativeGroup {
+    final n = _groups.length;
+    for (var step = 1; step < n; step++) {
+      final g = (_groupIndex + step) % n;
+      if (_groups[g].isEmpty) continue;
+      final ep = matchingEpisodeIndex(
+        _groups[g],
+        _current.name,
+        playable: (e) => canPlayEpisode(_site, e),
+      );
+      if (ep != null) return g;
+    }
+    return null;
+  }
+
+  /// 失败面板的主按钮能不能换源：本站另一条线路，或者别的站点（正在找 / 找到了）
+  bool get _errorCanSwitch =>
+      _alternativeGroup != null ||
+      _other == _OtherSite.searching ||
+      _other == _OtherSite.found;
+
+  List<String> get _errorIds => [
+    if (_errorCanSwitch) 'sources',
+    'retry',
+    'back',
+  ];
+
+  List<String> get _endIds => [if (_hasNext) 'next', 'replay', 'back'];
+
+  void _retry() {
+    // 重试从刚才的位置接着放
+    final positionMs = _playbackResume.positionMs;
+    if (positionMs > 0) {
+      _resumePositionMs = positionMs;
+      _resumeSeekRequested = false;
+    }
+    _bufferNote = '正在重新连接 $_sourceName';
+    _playCurrentEpisode();
+    _showControls(focusTimeline: true);
+  }
+
+  void _setEnded() {
+    if (_ended) return;
+    _hideTimer?.cancel();
+    setState(() {
+      _ended = true;
+      _controlsVisible = false;
+      _clearSeekState();
+    });
+    _updateCues();
+    _focusPanelSoon();
+  }
+
+  void _replay() {
+    setState(() {
+      _ended = false;
+      _skipDone = false;
+      _nextCancelled = false;
+      _autoAdvancing = false;
+      _userPaused = false;
+    });
+    _position = Duration.zero;
+    _publishProgressState();
+    _seekTo(Duration.zero);
+    _engine.play();
+    _showControls(focusTimeline: true);
+  }
+
+  void _focusPanelSoon() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _layers > 0) return;
+      if (_error != null) {
+        _errorNode(_errorIds.first).requestFocus();
+      } else if (_ended) {
+        _endNode(_endIds.first).requestFocus();
+      }
+    });
   }
 
   void _recordSourceOutcome(bool succeeded) {
@@ -780,7 +1175,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     ref
         .read(sourcePlaybackProvider.notifier)
         .record(
-          widget.site,
+          _site,
           succeeded: succeeded,
           startupMs: succeeded
               ? DateTime.now().difference(_sourceAttemptStarted!).inMilliseconds
@@ -788,15 +1183,192 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
   }
 
-  void _showControls({bool focus = false}) {
+  void _selectSubtitle(SubtitleChoice? s) {
+    setState(() => _subtitle = s);
+    _layerRevision.value++;
+    unawaited(_engine.setSubtitle(s));
+  }
+
+  // ── 跳过片头 / 下一集 ──
+
+  bool get _skipWanted {
+    // 设置 › 播放 › 跳过片头
+    if (!_playerSettings.skipIntro) return false;
+    if (_skipDone || !_started || _error != null || _ended) return false;
+    // 太短的视频（预告、花絮）没有片头
+    if (_duration < const Duration(minutes: 5)) return false;
+    return _position < _introEnd;
+  }
+
+  bool get _nextWanted {
+    // 设置 › 播放 › 自动播放下一集：关掉后不出倒计时卡片，播完显示播完面板
+    if (!_playerSettings.autoNext) return false;
+    if (!_hasNext || _nextCancelled || !_started) return false;
+    if (_error != null || _ended) return false;
+    if (_duration < const Duration(minutes: 1)) return false;
+    return _duration - _position <= _outroCountdown;
+  }
+
+  void _updateCues() {
+    if (!mounted) return;
+    final skip = _skipWanted;
+    final next = _nextWanted;
+    if (skip != _skipOn || next != _nextOn) {
+      final hadSkip = _skipOn;
+      final hadNext = _nextOn;
+      setState(() {
+        _skipOn = skip;
+        _nextOn = next;
+      });
+      if (hadSkip && !skip) _releaseCueFocus(_skipFocusNode);
+      if (hadNext && !next) _releaseCueFocus(_nextFocusNode);
+      if (next && !hadNext) {
+        _cueTakeFocus(_nextFocusNode);
+      } else if (skip && !hadSkip) {
+        _cueTakeFocus(_skipFocusNode);
+      }
+    }
+    _checkAutoAdvance();
+  }
+
+  /// 卡片出现时接过焦点（焦点在时间轴或控件隐藏时），让人一眼看出 OK 会做
+  /// 什么；正在预览快进、开着抽屉或用户已经移到下面的按钮时不抢。
+  void _cueTakeFocus(FocusNode node) {
+    if (_layers > 0 || _seekPreview != null) return;
+    if (_error != null || _ended) return;
+    final take =
+        !_controlsVisible ||
+        _progressFocusNode.hasFocus ||
+        _skipFocusNode.hasFocus ||
+        _nextFocusNode.hasFocus ||
+        _rootFocusNode.hasPrimaryFocus;
+    if (!take) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _layers > 0 || _seekPreview != null) return;
+      if (node == _skipFocusNode ? _skipOn : _nextOn) node.requestFocus();
+    });
+  }
+
+  void _releaseCueFocus(FocusNode node) {
+    if (!node.hasFocus) return;
+    if (_controlsVisible) {
+      _progressFocusNode.requestFocus();
+    } else {
+      _rootFocusNode.requestFocus();
+    }
+  }
+
+  void _runCue() {
+    if (_nextOn) {
+      _playNext();
+    } else if (_skipOn) {
+      _skipIntro();
+    }
+  }
+
+  void _skipIntro() {
+    setState(() => _skipDone = true);
+    _updateCues();
+    if (_duration <= _introSkipTo) return;
+    _bufferNote = '正在跳过片头';
+    _position = _introSkipTo;
+    _publishProgressState();
+    _seekTo(_introSkipTo);
+  }
+
+  void _cancelAutoNext() {
+    setState(() => _nextCancelled = true);
+    _updateCues();
+    SbToast.show(
+      '已取消自动播放下一集',
+      icon: Icons.playlist_remove_rounded,
+      tone: SbTone.neutral,
+    );
+  }
+
+  /// 播到头：倒计时在就自动下一集；没有下一集（或取消了）显示播完面板
+  void _checkAutoAdvance() {
+    if (!mounted || _autoAdvancing || _ended || _error != null) return;
+    if (!_started || _duration <= Duration.zero) return;
+    final left = _duration - _position;
+    final completed =
+        left <= const Duration(milliseconds: 400) ||
+        (!_playing &&
+            !_userPaused &&
+            !_buffering &&
+            left <= const Duration(seconds: 3));
+    if (!completed) return;
+    if (_nextOn) {
+      _autoAdvancing = true;
+      _playNext();
+    } else {
+      // 播到头没有倒计时（没有下一集、取消了、关了自动下一集，或者片子太短
+      // 不出倒计时）：一定出播完面板，不会停在最后一帧
+      _setEnded();
+    }
+  }
+
+  void _playNext() {
+    if (!_hasNext) return;
+    _switchEpisode(_groupIndex, _episodeIndex + 1);
+    SbToast.show(
+      _current.name,
+      icon: Icons.playlist_play_rounded,
+      tone: SbTone.neutral,
+    );
+  }
+
+  void _stepEpisode(int delta) {
+    final target = _episodeIndex + delta;
+    final count = _groups[_groupIndex].length;
+    if (target < 0 || target >= count) {
+      _showControls();
+      SbToast.show(
+        count <= 1
+            ? '这部影片没有其他集'
+            : delta > 0
+            ? '已经是最后一集'
+            : '已经是第一集',
+        icon: Icons.format_list_bulleted_rounded,
+        tone: SbTone.neutral,
+      );
+      return;
+    }
+    _switchEpisode(_groupIndex, target);
+    SbToast.show(
+      _current.name,
+      icon: Icons.playlist_play_rounded,
+      tone: SbTone.neutral,
+    );
+  }
+
+  // ── 控件显隐 ──
+
+  void _focusSoon(FocusNode node) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _layers > 0) return;
+      if (node.context != null && node.canRequestFocus) node.requestFocus();
+    });
+  }
+
+  /// 唤出控件。从隐藏状态唤出、且 [focusTimeline] 时焦点回到时间轴。
+  void _showControls({bool focusTimeline = false}) {
+    if (_error != null || _ended) return;
     final wasHidden = !_controlsVisible;
     if (wasHidden) setState(() => _controlsVisible = true);
-    if (wasHidden || focus) _restoreControlsFocus();
+    if (focusTimeline &&
+        (wasHidden ||
+            _rootFocusNode.hasPrimaryFocus ||
+            FocusManager.instance.primaryFocus == null)) {
+      _focusSoon(_progressFocusNode);
+    }
     _scheduleHide();
   }
 
   void _toggleControls() {
-    if (_panel != null || _error != null || _seekPreview != null) return;
+    if (_layers > 0 || _error != null || _ended || _seekPreview != null) {
+      return;
+    }
     if (_controlsVisible) {
       _hideControls();
     } else {
@@ -804,11 +1376,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  bool get _focusInControls {
+    if (_progressFocusNode.hasFocus || _backFocusNode.hasFocus) return true;
+    return _actionNodes.values.any((n) => n.hasFocus);
+  }
+
   void _hideControls() {
-    if (_panel != null || _seekPreview != null || _error != null) return;
+    if (_layers > 0 || _seekPreview != null || _error != null || _ended) {
+      return;
+    }
     _hideTimer?.cancel();
+    final moveFocus = _focusInControls;
     if (_controlsVisible) setState(() => _controlsVisible = false);
-    _rootFocusNode.requestFocus();
+    // 卡片上的焦点保留（隐藏控件时卡片仍在）
+    if (moveFocus || FocusManager.instance.primaryFocus == null) {
+      _rootFocusNode.requestFocus();
+    }
   }
 
   void _scheduleHide() {
@@ -816,12 +1399,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!_playing ||
         _buffering ||
         _progressEvidence.isArmed ||
-        _panel != null ||
+        _layers > 0 ||
         _seekPreview != null ||
-        _error != null) {
+        _error != null ||
+        _ended) {
       return;
     }
-    _hideTimer = Timer(const Duration(seconds: 5), () {
+    _hideTimer = Timer(_autoHideDelay, () {
       if (mounted) _hideControls();
     });
   }
@@ -829,24 +1413,48 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _onMouseExit(PointerExitEvent _) => _scheduleHide();
 
   void _onPointerSignal(PointerSignalEvent event) {
-    if (_panel != null) return;
+    if (_layers > 0) return;
     if (event is PointerScrollEvent) {
       final delta = event.scrollDelta.dy > 0 ? -0.05 : 0.05;
-      setState(() => _volume = (_volume + delta).clamp(0.0, 1.0));
-      _engine.setVolume(_volume);
+      _setVolume(_volume + delta, indicator: true);
       _showControls();
     }
   }
 
-  void _previewSeek(bool forward, {bool repeat = false}) {
-    if (_duration <= Duration.zero) return;
-    final key = forward
-        ? LogicalKeyboardKey.arrowRight
-        : LogicalKeyboardKey.arrowLeft;
+  void _togglePlay() {
+    if (_error != null || _ended) return;
+    final willPlay = !_playing;
+    _userPaused = !willPlay;
+    _engine.playOrPause();
+    setState(() {
+      _flashPlaying = willPlay;
+      _flashSerial++;
+    });
+    _showControls();
+  }
+
+  // ── 预览式快进 ──
+
+  void _clearSeekState() {
+    _commitTimer?.cancel();
+    _seekPreview = null;
+    _seekKey = null;
+    _seekRepeatCount = 0;
+  }
+
+  /// 按住时只移动预览点和气泡，步长 10 → 30 → 60 秒逐级加速；松手 0.65 秒
+  /// 后或按 OK 才真正跳转。
+  void _previewSeek(
+    bool forward,
+    LogicalKeyboardKey key, {
+    bool repeat = false,
+  }) {
+    if (_duration <= Duration.zero || _error != null || _ended) return;
     // 取消预览后忽略仍然按住的方向键重复事件，直到下一次重新按下。
     if (repeat && _seekKey != key) return;
+    if (!repeat || forward != _seekForward) _seekRepeatCount = 0;
     _seekKey = key;
-    if (!repeat) _seekRepeatCount = 0;
+    _seekForward = forward;
     final step = _seekRepeatCount < 8
         ? 10
         : _seekRepeatCount < 20
@@ -856,50 +1464,95 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     final target =
         ((_seekPreview ?? _position).inMilliseconds +
                 (forward ? step : -step) * 1000)
-            .clamp(0, _duration.inMilliseconds);
+            .clamp(0, math.max(0, _duration.inMilliseconds - 1000))
+            .toInt();
+    _commitTimer?.cancel();
     _hideTimer?.cancel();
+    final wasHidden = !_controlsVisible;
     setState(() {
       _controlsVisible = true;
       _seekPreview = Duration(milliseconds: target);
     });
-    _restoreControlsFocus(_progressFocusNode);
+    final inRow = _focusedActionId() != null;
+    if (!_progressFocusNode.hasFocus && (!inRow || wasHidden)) {
+      _progressFocusNode.requestFocus();
+      _focusSoon(_progressFocusNode);
+    }
   }
 
-  void _finishSeek({required bool commit}) {
+  void _scheduleCommit() {
+    _commitTimer?.cancel();
+    if (_seekPreview == null) return;
+    _commitTimer = Timer(_seekCommitDelay, _commitSeek);
+  }
+
+  void _commitSeek() {
     final target = _seekPreview;
     setState(() {
-      _seekPreview = null;
-      _seekKey = null;
-      _seekRepeatCount = 0;
+      _clearSeekState();
       _seeking = false;
     });
-    if (commit && target != null) {
+    if (target != null && (target - _position).abs() > Duration.zero) {
+      // 往回跳出片尾倒计时范围时，重新允许自动下一集
+      if (_duration - target > _outroCountdown) _nextCancelled = false;
       _position = target;
+      _bufferNote = '正在缓冲';
       _publishProgressState();
       _seekTo(target);
     }
     _scheduleHide();
   }
 
-  void _openPanel(_PlayerPanel panel) {
-    if (_seekPreview != null) _finishSeek(commit: false);
-    _hideTimer?.cancel();
-    if (_panel == null) _panelOrigin = FocusManager.instance.primaryFocus;
+  void _cancelSeek() {
+    if (_seekPreview == null && _seekKey == null) return;
     setState(() {
-      _panelParent = _panel == _PlayerPanel.settings ? _panel : null;
-      _panel = panel;
-      _controlsVisible = true;
+      _clearSeekState();
+      _seeking = false;
     });
+    _scheduleHide();
   }
 
-  void _closePanel() {
+  // ── 抽屉 ──
+
+  /// 打开右侧抽屉（抽屉是盖在播放器上面的路由，返回键关闭）。
+  Future<void> _openDrawer(WidgetBuilder builder) async {
+    if (!mounted) return;
+    _cancelSeek();
+    _hideTimer?.cancel();
     setState(() {
-      _panel = _panelParent;
-      _panelParent = null;
+      _layers++;
+      if (_error == null && !_ended) _controlsVisible = true;
     });
-    if (_panel == null) {
-      _restoreControlsFocus(_panelOrigin);
-      _scheduleHide();
+    try {
+      await showSbDrawer<void>(
+        context,
+        builder: (ctx) => ValueListenableBuilder<int>(
+          valueListenable: _layerRevision,
+          builder: (ctx, _, _) => mounted ? builder(ctx) : const SizedBox(),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _layers--);
+        if (_layers == 0) {
+          _drawerClosing = false;
+          _scheduleHide();
+          // 抽屉关上后焦点回到打开它的按钮；控件隐藏时打开的回到时间轴
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || _layers > 0) return;
+            final primary = FocusManager.instance.primaryFocus;
+            if (_error != null || _ended) {
+              if (primary == null || primary.context == null) {
+                _focusPanelSoon();
+              }
+              return;
+            }
+            if (!_focusOnPlayerControl && _controlsVisible) {
+              _progressFocusNode.requestFocus();
+            }
+          });
+        }
+      }
     }
   }
 
@@ -911,12 +1564,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
   }
 
+  /// 返回键：取消预览 → 取消自动下一集 → 收起控件 → 退出
   void _handleBack() {
-    if (_panel != null) {
-      _closePanel();
-    } else if (_seekPreview != null) {
-      _finishSeek(commit: false);
-    } else if (_error != null) {
+    if (_seekPreview != null) {
+      _cancelSeek();
+    } else if (_nextOn) {
+      _cancelAutoNext();
+    } else if (_error != null || _ended) {
       _exitPlayer();
     } else if (_controlsVisible) {
       _hideControls();
@@ -928,6 +1582,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   static String _qualityLabel(VideoQuality q) {
+    if (q.isAuto) return '自动';
     final h = q.height ?? 0;
     if (h >= 2160) return '4K';
     if (h >= 1080) return '1080P';
@@ -937,9 +1592,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     return '${h}P';
   }
 
+  /// 1.0×、1.25×（设计稿 speedLabel）
   static String _speedLabel(double s) {
-    if (s == s.truncateToDouble()) return '${s.toInt()}x';
-    return '${s}x';
+    if (s == s.truncateToDouble()) return '${s.toStringAsFixed(1)}×';
+    return '$s×';
   }
 
   // ── 历史记录 ──
@@ -948,8 +1604,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_duration == Duration.zero) return;
     _historyStorage.save(
       WatchHistory(
-        videoId: widget.videoId,
-        siteKey: widget.site.key,
+        videoId: _videoId,
+        siteKey: _site.key,
         title: widget.videoTitle,
         cover: widget.cover,
         episodeName: _current.name,
@@ -958,18 +1614,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         positionMs: _playbackResume.positionMs,
         durationMs: _duration.inMilliseconds,
         updatedAt: DateTime.now(),
-        category: widget.category,
+        category: _category,
       ),
     );
   }
 
   // ── 键盘 / 遥控器事件 ──
 
+  String? _focusedActionId() {
+    for (final id in _actionIds) {
+      if (_actionNode(id).hasFocus) return id;
+    }
+    return null;
+  }
+
+  void _nudge(TraversalDirection direction) =>
+      SbFocusRegistry.nudgePrimary(direction);
+
+  bool _isPlayKey(LogicalKeyboardKey key) =>
+      SbKeys.isPlayPause(key) ||
+      key == LogicalKeyboardKey.space ||
+      key == LogicalKeyboardKey.keyP;
+
+  bool _isMenuKey(LogicalKeyboardKey key) =>
+      SbKeys.isMenu(key) || key == LogicalKeyboardKey.keyM;
+
+  bool _isSeekKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.mediaFastForward ||
+      key == LogicalKeyboardKey.mediaRewind;
+
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
     final key = event.logicalKey;
     if (event is KeyUpEvent) {
       if (key == _seekKey) {
-        _finishSeek(commit: _panel == null && _error == null);
+        // 松手 0.65 秒后才跳转，期间再按继续累加
+        _seekKey = null;
+        _scheduleCommit();
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
@@ -977,228 +1657,269 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
-    if (_isBackKey(key)) {
-      if (event is KeyDownEvent) _handleBack();
+    final repeat = event is KeyRepeatEvent;
+    if (SbKeys.isBack(key) || SbKeys.isBackspace(key)) {
+      if (!repeat) _handleBack();
       return KeyEventResult.handled;
     }
-    // 面板内部拥有自己的方向键与确认键；父级不得触发播放快捷键。
-    if (_panel != null) return KeyEventResult.ignored;
-    if (_error != null) {
-      final ids = [
-        'retry',
-        if (_actionIds.contains('sources')) 'sources',
-        'back',
-      ];
-      final current = ids.indexWhere((id) => _errorNode(id).hasFocus);
-      if (key == LogicalKeyboardKey.arrowLeft ||
-          key == LogicalKeyboardKey.arrowUp) {
-        _errorNode(ids[(current - 1).clamp(0, ids.length - 1)]).requestFocus();
-      } else if (key == LogicalKeyboardKey.arrowRight ||
-          key == LogicalKeyboardKey.arrowDown) {
-        _errorNode(ids[(current + 1).clamp(0, ids.length - 1)]).requestFocus();
-      }
+    if (_error != null || _ended) return _handlePanelKey(key, repeat);
+    if (_isPlayKey(key)) {
+      if (!repeat) _togglePlay();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.space ||
-        key == LogicalKeyboardKey.mediaPlayPause) {
-      if (event is KeyDownEvent) {
-        _engine.playOrPause();
-        _showControls();
-      }
+    if (_isMenuKey(key)) {
+      if (!repeat) _openSettings();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.mediaTrackNext ||
-        key == LogicalKeyboardKey.mediaTrackPrevious) {
-      if (event is KeyDownEvent) {
-        if (key == LogicalKeyboardKey.mediaTrackNext && _hasNext) {
-          _switchEpisode(_groupIndex, _episodeIndex + 1);
-        }
-        if (key == LogicalKeyboardKey.mediaTrackPrevious && _hasPrev) {
-          _switchEpisode(_groupIndex, _episodeIndex - 1);
-        }
-        _restoreControlsFocus();
-      }
+    if (SbKeys.isNextTrack(key) || SbKeys.isPrevTrack(key)) {
+      if (!repeat) _stepEpisode(SbKeys.isNextTrack(key) ? 1 : -1);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.contextMenu ||
-        key == LogicalKeyboardKey.keyM) {
-      if (event is KeyDownEvent) _openPanel(_PlayerPanel.settings);
+    if (_isSeekKey(key)) {
+      _previewSeek(
+        key == LogicalKeyboardKey.mediaFastForward,
+        key,
+        repeat: repeat,
+      );
       return KeyEventResult.handled;
     }
+
+    final dir = SbKeys.direction(key);
+    final ok = SbKeys.isOk(key);
+    if (dir == null && !ok) return KeyEventResult.ignored;
     final horizontal =
-        key == LogicalKeyboardKey.arrowLeft ||
-        key == LogicalKeyboardKey.arrowRight;
-    final vertical =
-        key == LogicalKeyboardKey.arrowUp ||
-        key == LogicalKeyboardKey.arrowDown;
+        dir == TraversalDirection.left || dir == TraversalDirection.right;
+    final forward = dir == TraversalDirection.right;
+    final onTimeline = _progressFocusNode.hasFocus;
+    final onCue = _skipFocusNode.hasFocus || _nextFocusNode.hasFocus;
+    final cueShown = _skipOn || _nextOn;
+
+    // 卡片出现时，焦点在时间轴上或控件隐藏，OK 执行卡片（不会变成暂停）
+    if (ok &&
+        cueShown &&
+        _seekPreview == null &&
+        !onCue &&
+        (onTimeline || !_controlsVisible)) {
+      if (!repeat) _runCue();
+      return KeyEventResult.handled;
+    }
+
     if (!_controlsVisible) {
       if (horizontal) {
-        _previewSeek(
-          key == LogicalKeyboardKey.arrowRight,
-          repeat: event is KeyRepeatEvent,
-        );
-      } else if (vertical || _isConfirmKey(key)) {
-        _showControls(focus: true);
+        _previewSeek(forward, key, repeat: repeat);
+      } else if (!repeat && !onCue) {
+        // OK 和上下只唤出控件，不触发任何按钮
+        _showControls(focusTimeline: true);
+      } else if (!repeat &&
+          onCue &&
+          (dir == TraversalDirection.down || dir == TraversalDirection.up)) {
+        // 焦点在卡片上时上下键也只唤出控件，焦点回到时间轴
+        _showControls(focusTimeline: true);
       }
-      return horizontal || vertical || _isConfirmKey(key)
-          ? KeyEventResult.handled
-          : KeyEventResult.ignored;
-    }
-    if (_progressFocusNode.hasFocus) {
-      if (horizontal) {
-        _previewSeek(
-          key == LogicalKeyboardKey.arrowRight,
-          repeat: event is KeyRepeatEvent,
-        );
-      } else if (_isConfirmKey(key)) {
-        if (event is KeyDownEvent && _seekPreview == null) {
-          _actionNode(
-            _actionIds.contains(_lastAction) ? _lastAction : 'playPause',
-          ).requestFocus();
-        }
-      } else if (vertical) {
-        // 离开时间轴取消预览，避免随后松开方向键时误跳转。
-        if (_seekPreview != null) _finishSeek(commit: false);
-        if (key == LogicalKeyboardKey.arrowUp) {
-          _backFocusNode.requestFocus();
-        } else {
-          _actionNode(
-            _actionIds.contains(_lastAction) ? _lastAction : 'playPause',
-          ).requestFocus();
-        }
-      }
-    } else if (_backFocusNode.hasFocus) {
-      if (vertical) _progressFocusNode.requestFocus();
-    } else {
-      final ids = _actionIds;
-      final index = ids.indexWhere((id) => _actionNode(id).hasFocus);
-      if (horizontal) {
-        final next = (index + (key == LogicalKeyboardKey.arrowRight ? 1 : -1))
-            .clamp(0, ids.length - 1);
-        _actionNode(ids[next]).requestFocus();
-      } else if (key == LogicalKeyboardKey.arrowUp) {
-        _progressFocusNode.requestFocus();
-      } else if (_isConfirmKey(key) && event is KeyDownEvent) {
-        _actionNode('playPause').requestFocus();
-      }
+      return KeyEventResult.handled;
     }
     _scheduleHide();
-    return horizontal || vertical || _isConfirmKey(key)
-        ? KeyEventResult.handled
-        : KeyEventResult.ignored;
+
+    if (onCue) {
+      if (horizontal) {
+        _previewSeek(forward, key, repeat: repeat);
+      } else if (dir == TraversalDirection.down) {
+        _progressFocusNode.requestFocus();
+      } else if (dir == TraversalDirection.up) {
+        _nudge(TraversalDirection.up);
+      }
+      // OK 交给卡片自己（松键时执行）
+      return ok ? KeyEventResult.ignored : KeyEventResult.handled;
+    }
+
+    if (onTimeline) {
+      if (horizontal) {
+        _previewSeek(forward, key, repeat: repeat);
+      } else if (ok) {
+        if (!repeat) {
+          if (_seekPreview != null) {
+            _commitSeek();
+          } else {
+            _togglePlay();
+          }
+        }
+      } else if (dir == TraversalDirection.up) {
+        // 离开时间轴取消预览，避免随后松开方向键时误跳转
+        _cancelSeek();
+        // 上键只走到「跳过片头 / 下一集」卡片；返回按钮留给鼠标和触屏
+        final cue = _nextOn
+            ? _nextFocusNode
+            : _skipOn
+            ? _skipFocusNode
+            : null;
+        if (cue != null) {
+          cue.requestFocus();
+        } else {
+          _nudge(TraversalDirection.up);
+        }
+      } else if (dir == TraversalDirection.down) {
+        _cancelSeek();
+        final ids = _actionIds;
+        _actionNode(
+          ids.contains(_lastAction) ? _lastAction : ids.first,
+        ).requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+
+    final actionId = _focusedActionId();
+    if (actionId != null) {
+      if (_seekPreview != null && !horizontal) _cancelSeek();
+      final ids = _actionIds;
+      final index = ids.indexOf(actionId);
+      if (horizontal) {
+        final next = index + (forward ? 1 : -1);
+        if (next < 0 || next >= ids.length) {
+          _nudge(dir!);
+        } else {
+          _actionNode(ids[next]).requestFocus();
+        }
+        return KeyEventResult.handled;
+      }
+      if (dir == TraversalDirection.up) {
+        _progressFocusNode.requestFocus();
+        return KeyEventResult.handled;
+      }
+      if (dir == TraversalDirection.down) {
+        _nudge(TraversalDirection.down);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    // 焦点在别处（返回按钮、控件刚唤出）：先回到时间轴
+    if (_backFocusNode.hasFocus && ok) return KeyEventResult.ignored;
+    if (!repeat) _progressFocusNode.requestFocus();
+    return KeyEventResult.handled;
+  }
+
+  /// 失败 / 播完面板：左右在按钮之间移动，OK 由按钮自己处理
+  KeyEventResult _handlePanelKey(LogicalKeyboardKey key, bool repeat) {
+    if (_isPlayKey(key) || _isMenuKey(key)) return KeyEventResult.handled;
+    final dir = SbKeys.direction(key);
+    final ok = SbKeys.isOk(key);
+    if (dir == null && !ok) return KeyEventResult.ignored;
+    final ids = _error != null ? _errorIds : _endIds;
+    FocusNode nodeOf(String id) =>
+        _error != null ? _errorNode(id) : _endNode(id);
+    final index = ids.indexWhere((id) => nodeOf(id).hasFocus);
+    if (index < 0) {
+      if (!repeat) nodeOf(ids.first).requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (ok) return KeyEventResult.ignored;
+    if (dir == TraversalDirection.left || dir == TraversalDirection.right) {
+      final next = index + (dir == TraversalDirection.right ? 1 : -1);
+      if (next < 0 || next >= ids.length) {
+        _nudge(dir!);
+      } else {
+        nodeOf(ids[next]).requestFocus();
+      }
+    } else {
+      _nudge(dir!);
+    }
+    return KeyEventResult.handled;
   }
 
   // ── Build ──
 
   @override
   Widget build(BuildContext context) {
-    final showControls = _controlsVisible && _error == null && _panel == null;
-    return PopScope(
-      canPop:
-          _allowExit ||
-          (_panel == null &&
-              _seekPreview == null &&
-              !_controlsVisible &&
-              !_isFullscreen),
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _handleBack();
-      },
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: Focus(
-          focusNode: _rootFocusNode,
-          autofocus: true,
-          onKeyEvent: _handleKey,
-          child: Listener(
-            onPointerSignal: _onPointerSignal,
-            child: MouseRegion(
-              onEnter: (_) => _showControls(),
-              onHover: (_) => _showControls(),
-              onExit: _onMouseExit,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _toggleControls,
-                onSecondaryTapUp: _isDesktopPlatform
-                    ? (_) => _openPanel(_PlayerPanel.settings)
-                    : null,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    Positioned.fill(child: _videoSurface),
-                    IgnorePointer(
-                      child: ValueListenableBuilder<_LoadingUiState>(
-                        valueListenable: _loadingState,
-                        builder: (context, loading, _) {
-                          if (loading.isInitialLoading) {
-                            return _LoadingOverlay(
-                              title: widget.videoTitle,
-                              episodeName: _current.name,
-                              sourceName: '${widget.site.name} · $_sourceName',
-                              bufferingSeconds: loading.waitingSeconds,
-                              speedBps: loading.appRxBytesPerSecond,
-                            );
-                          }
-                          if (loading.isRebuffering) {
-                            return _RebufferIndicator(
-                              bufferingSeconds: loading.waitingSeconds,
-                              speedBps: loading.appRxBytesPerSecond,
-                            );
-                          }
-                          return const SizedBox.shrink();
-                        },
+    final metrics = _PlayerMetrics.of(context);
+    final showControls = _controlsVisible && _error == null && !_ended;
+    final paused = !_playing && _started && _error == null && !_ended;
+    final fade = context.sbDur(const Duration(milliseconds: 450));
+    // 播放器里空格是播放 / 暂停，不当 OK
+    return SbSpacePlays(
+      child: PopScope(
+        // 所有返回都走 _handleBack，退出时带上续播位置
+        canPop: _allowExit,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _handleBack();
+        },
+        child: Material(
+          color: Colors.black,
+          child: Focus(
+            focusNode: _rootFocusNode,
+            autofocus: true,
+            onKeyEvent: _handleKey,
+            child: Listener(
+              onPointerSignal: _onPointerSignal,
+              child: MouseRegion(
+                onEnter: (_) => _showControls(),
+                onHover: (_) => _showControls(),
+                onExit: _onMouseExit,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _toggleControls,
+                  onSecondaryTapUp: _isDesktopPlatform
+                      ? (_) => _openSettings()
+                      : null,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Positioned.fill(child: _videoSurface),
+                      // 暂停时画面压暗一点
+                      IgnorePointer(
+                        child: AnimatedOpacity(
+                          opacity: paused ? 1 : 0,
+                          duration: fade,
+                          child: const ColoredBox(color: Color(0x4D000000)),
+                        ),
                       ),
-                    ),
-                    ExcludeFocus(
-                      excluding: !showControls,
-                      child: IgnorePointer(
-                        ignoring: !showControls,
+                      // 上下渐变压暗，控件收起时一起淡出
+                      IgnorePointer(
                         child: AnimatedOpacity(
                           opacity: showControls ? 1 : 0,
-                          duration: const Duration(milliseconds: 180),
-                          child: Stack(
-                            children: [
-                              Positioned(
-                                top: 0,
-                                left: 0,
-                                child: SafeArea(
-                                  child: Padding(
-                                    padding: EdgeInsets.all(
-                                      MediaQuery.sizeOf(context).width >= 1000
-                                          ? 40
-                                          : 16,
-                                    ),
-                                    child: _PlayerButton(
-                                      focusNode: _backFocusNode,
-                                      icon: Icons.arrow_back,
-                                      label: '退出播放',
-                                      onTap: _exitPlayer,
-                                      onFocused: _scheduleHide,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                bottom: 0,
-                                left: 0,
-                                right: 0,
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: _scheduleHide,
-                                  child: _buildControlBar(),
-                                ),
-                              ),
-                            ],
+                          duration: context.sbDur(
+                            const Duration(milliseconds: 600),
+                          ),
+                          child: const _PlayerShade(),
+                        ),
+                      ),
+                      ExcludeFocus(
+                        excluding: !showControls,
+                        child: IgnorePointer(
+                          ignoring: !showControls,
+                          child: _buildControls(metrics, showControls),
+                        ),
+                      ),
+                      ..._buildCues(metrics),
+                      Center(
+                        child: _CenterFlash(
+                          serial: _flashSerial,
+                          playing: _flashPlaying,
+                        ),
+                      ),
+                      if (_error == null && !_ended)
+                        IgnorePointer(
+                          child: ValueListenableBuilder<_LoadingUiState>(
+                            valueListenable: _loadingState,
+                            builder: (context, loading, _) => _BufferPill(
+                              loading: loading,
+                              sourceName: _sourceName,
+                            ),
+                          ),
+                        ),
+                      Positioned(
+                        top: metrics.top + 80,
+                        right: metrics.padRight,
+                        child: IgnorePointer(
+                          child: _VolumePill(
+                            visible: _volumeShown,
+                            volume: _volume,
                           ),
                         ),
                       ),
-                    ),
-                    if (_error != null)
-                      ExcludeFocus(
-                        excluding: _panel != null,
-                        child: _buildError(),
-                      ),
-                    if (_panel != null) _buildPanel(),
-                  ],
+                      if (_error != null) _buildError(metrics),
+                      if (_ended) _buildEnded(metrics),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1216,17 +1937,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     return DateTime.now().difference(start).inSeconds;
   }
 
-  String _fmt(Duration d) {
+  static String _fmt(Duration d) {
+    if (d.isNegative) d = Duration.zero;
     final h = d.inHours;
     final m = d.inMinutes.remainder(60);
     final s = d.inSeconds.remainder(60);
     if (h > 0) {
-      return '${h.toString().padLeft(2, '0')}:'
+      return '$h:'
           '${m.toString().padLeft(2, '0')}:'
           '${s.toString().padLeft(2, '0')}';
     }
     return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
   }
 }
-
-// ── 子组件 ──

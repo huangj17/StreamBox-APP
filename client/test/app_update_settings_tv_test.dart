@@ -6,8 +6,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
-import 'package:streambox/core/theme/app_theme.dart';
+import 'package:streambox/data/cover/providers.dart';
+import 'package:streambox/data/local/app_settings_storage.dart';
+import 'package:streambox/data/local/player_settings_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
+import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/source/providers/source_provider.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/data/sources/source_parser.dart';
@@ -16,10 +19,13 @@ import 'package:streambox/features/update/app_update_controller.dart';
 import 'package:streambox/features/update/app_update_widgets.dart';
 
 import 'support/fake_app_updates.dart';
+import 'support/sb_harness.dart';
 
 void main() {
   late Directory directory;
   late SourceStorage storage;
+  late AppSettingsStorage appSettings;
+  late PlayerSettingsStorage playerSettings;
   late FakeAppUpdateRepository repository;
   late Dio dio;
   late SourceLibraryNotifier library;
@@ -29,6 +35,10 @@ void main() {
     Hive.init(directory.path);
     storage = SourceStorage();
     await storage.init();
+    appSettings = AppSettingsStorage();
+    await appSettings.init();
+    playerSettings = PlayerSettingsStorage();
+    await playerSettings.init();
     repository = FakeAppUpdateRepository();
     dio = Dio();
     library = _Library(storage, SourceParser(dio));
@@ -43,24 +53,22 @@ void main() {
   testWidgets(
     'settings sidebar reaches update entry by remote and restores both navigation levels',
     (tester) async {
-      tester.view.physicalSize = const Size(1280, 720);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
+      useTvScreen(tester, size: const Size(1280, 720));
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
             sourceStorageProvider.overrideWithValue(storage),
             sourceLibraryProvider.overrideWith((ref) => library),
             appUpdateRepositoryProvider.overrideWithValue(repository),
+            appSettingsStorageProvider.overrideWithValue(appSettings),
+            playerSettingsStorageProvider.overrideWithValue(playerSettings),
+            ...sbTestOverrides(),
           ],
-          child: MaterialApp(
-            theme: AppTheme.dark,
-            home: const SettingsScreen(),
-          ),
+          child: sbTestApp(home: const SettingsScreen()),
         ),
       );
       await tester.pumpAndSettle();
+      // 配置源 → 播放 → 外观 → 封面补全 → 关于；最后一下在底部原地回弹
       for (var i = 0; i < 5; i++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pumpAndSettle();

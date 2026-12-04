@@ -9,6 +9,7 @@ String _sourceSyncTime(DateTime? time, {bool compact = false}) {
       '${two(local.hour)}:${two(local.minute)}';
 }
 
+/// 官方配置的同步状态（一行弱化说明，失败时变成警告色）
 class _SourceSyncSummary extends StatelessWidget {
   final SourceGroup group;
   const _SourceSyncSummary({required this.group});
@@ -30,26 +31,24 @@ class _SourceSyncSummary extends StatelessWidget {
       TextSpan(
         children: [
           TextSpan(text: status),
-          if (!_sourceCompact(context) && Uri.parse(group.url).scheme == 'http')
+          if (!context.design.compact && Uri.parse(group.url).scheme == 'http')
             const TextSpan(
               text: ' · HTTP 未加密',
-              style: TextStyle(color: AppColors.warning),
+              style: TextStyle(color: SbColors.warn),
             ),
         ],
       ),
       key: const ValueKey('source-sync-summary'),
       maxLines: 2,
       overflow: TextOverflow.ellipsis,
-      style: _sourceBody(context).copyWith(
-        color: group.error == null
-            ? AppColors.secondaryText
-            : AppColors.warning,
+      style: SbText.sub.copyWith(
+        color: group.error == null ? SbColors.text2 : SbColors.warn,
       ),
     );
   }
 }
 
-/// Long diagnostics stay off the source list, but are fully scrollable by D-pad.
+/// 同步 / 错误详情：长诊断信息不放在列表里，在面板里用方向键滚动阅读。
 class _SourceSyncDetails extends ConsumerStatefulWidget {
   final String url;
   const _SourceSyncDetails({required this.url});
@@ -76,7 +75,10 @@ class _SourceSyncDetailsState extends ConsumerState<_SourceSyncDetails> {
     final down = event.logicalKey == LogicalKeyboardKey.arrowDown;
     final up = event.logicalKey == LogicalKeyboardKey.arrowUp;
     if (!down && !up) return KeyEventResult.ignored;
-    if (!_scroll.hasClients) return KeyEventResult.handled;
+    if (!_scroll.hasClients) {
+      if (down) _closeFocus.requestFocus();
+      return KeyEventResult.handled;
+    }
     final position = _scroll.position;
     final next = (position.pixels + (down ? 120 : -120))
         .clamp(position.minScrollExtent, position.maxScrollExtent)
@@ -109,37 +111,63 @@ class _SourceSyncDetailsState extends ConsumerState<_SourceSyncDetails> {
         'HTTP 明文传输，存在被篡改风险，建议服务器启用 HTTPS。',
       if (group?.error != null) '错误详情：\n${group!.errorDetails ?? group.error}',
     ].join('\n\n');
-    return _SourceDialog(
-      title: official ? '同步详情' : '错误详情',
-      subtitle: _sourceCompact(context) ? '配置状态与错误信息' : '↑↓ 滚动 · 确认或返回关闭',
-      scrollController: _scroll,
+    final maxHeight = math.min(
+      560.0,
+      math.max(160.0, context.design.size.height - 520),
+    );
+    return Column(
+      key: const ValueKey('source-sync-sheet'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        SbSheetHeader(
+          title: official ? '同步详情' : '错误详情',
+          lead: context.design.compact ? '配置状态与错误信息' : '↑↓ 滚动 · 确认或返回关闭',
+        ),
         Focus(
           canRequestFocus: false,
+          skipTraversal: true,
           onKeyEvent: _readWithRemote,
           child: TvFocusable(
             debugLabel: 'source-sync-reader',
             autofocus: true,
             ensureVisibleOnFocus: false,
             onActivate: () => Navigator.pop(context),
-            builder: (_, focused) => Container(
-              padding: const EdgeInsets.all(12),
+            builder: (_, focused) => AnimatedContainer(
+              duration: SbMotion.fast,
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(10),
+                color: const Color(0x0FFFFFFF),
+                borderRadius: BorderRadius.circular(24),
                 border: Border.all(
-                  color: focused ? Colors.white : Colors.transparent,
-                  width: 2,
+                  color: focused ? Colors.white : const Color(0x14FFFFFF),
+                  width: focused ? 3 : 1,
                 ),
               ),
-              child: Text(info, style: _sourceBody(context)),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: maxHeight),
+                child: SingleChildScrollView(
+                  key: const ValueKey('source-sync-scroll'),
+                  controller: _scroll,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 26,
+                    vertical: 22,
+                  ),
+                  child: Text(info, style: SbText.body.copyWith(height: 1.5)),
+                ),
+              ),
             ),
           ),
         ),
-        const SizedBox(height: 20),
-        _SourceButton(
-          label: '关闭',
-          focusNode: _closeFocus,
-          onActivate: () => Navigator.pop(context),
+        const SizedBox(height: 24),
+        Align(
+          alignment: Alignment.centerRight,
+          child: SbButton(
+            label: '关闭',
+            focusNode: _closeFocus,
+            over: GlassOver.content,
+            expand: context.design.compact,
+            onPressed: () => Navigator.pop(context),
+          ),
         ),
       ],
     );

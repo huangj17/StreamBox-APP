@@ -18,6 +18,22 @@ import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/features/source/providers/source_provider.dart';
 import 'package:streambox/features/source/source_manage_page.dart';
+import 'package:streambox/ui/root.dart';
+
+import 'support/sb_harness.dart';
+
+/// v3 根组件包一层；手机宽度按手机画布缩放（单列布局）
+Widget _app({double textScale = 1, bool mobile = false}) => MaterialApp(
+  theme: AppTheme.dark,
+  debugShowCheckedModeBanner: false,
+  builder: (context, child) => MediaQuery(
+    data: MediaQuery.of(
+      context,
+    ).copyWith(textScaler: TextScaler.linear(textScale)),
+    child: SbRoot(startHint: false, mobile: mobile, child: child!),
+  ),
+  home: const SourceManagePage(),
+);
 
 const collection = 'https://config.example/OuonnkiTV/lite.json';
 const extraApi = 'https://light.example/api.php/provide/vod';
@@ -204,17 +220,9 @@ void main() {
         overrides: [
           sourceLibraryProvider.overrideWith((ref) => view),
           sourceHealthProvider.overrideWith((ref) => _Health()),
+          ...sbTestOverrides(),
         ],
-        child: MaterialApp(
-          theme: AppTheme.dark,
-          builder: (context, child) => MediaQuery(
-            data: MediaQuery.of(
-              context,
-            ).copyWith(textScaler: TextScaler.linear(1.3)),
-            child: child!,
-          ),
-          home: const SourceManagePage(),
-        ),
+        child: _app(textScale: 1.3, mobile: true),
       ),
     );
     await tester.pumpAndSettle();
@@ -227,7 +235,7 @@ void main() {
     expect(find.textContaining('加载失败：无法解析域名'), findsOneWidget);
     expect(find.textContaining('DioException'), findsNothing);
     expect(find.text('这里还没有片源'), findsNothing);
-    final details = find.byTooltip('错误详情');
+    final details = find.text('错误详情');
     await tester.ensureVisible(details);
     await tester.tap(details);
     await tester.pumpAndSettle();
@@ -318,11 +326,9 @@ void main() {
               (ref) => _LibraryView(initial, storage, SourceParser(dio)),
             ),
             sourceHealthProvider.overrideWith((ref) => health),
+            ...sbTestOverrides(),
           ],
-          child: MaterialApp(
-            theme: AppTheme.dark,
-            home: const SourceManagePage(),
-          ),
+          child: _app(),
         ),
       );
       await tester.pumpAndSettle();
@@ -343,7 +349,8 @@ void main() {
         tester.binding.focusManager.primaryFocus?.debugLabel,
         'source-row-desktop',
       );
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      // 片源行 OK 是启用 / 停用，菜单键打开管理面板
+      await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
       await tester.pumpAndSettle();
       expect(find.text('完成'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
@@ -375,11 +382,9 @@ void main() {
             (ref) => _LibraryView(library.state, storage, SourceParser(dio)),
           ),
           sourceHealthProvider.overrideWith((ref) => health),
+          ...sbTestOverrides(),
         ],
-        child: MaterialApp(
-          theme: AppTheme.dark,
-          home: const SourceManagePage(),
-        ),
+        child: _app(mobile: true),
       ),
     );
     await tester.pumpAndSettle();
@@ -422,17 +427,9 @@ void main() {
                 (ref) => _LibraryView(initial, storage, SourceParser(dio)),
               ),
               sourceHealthProvider.overrideWith((ref) => _Health()),
+              ...sbTestOverrides(),
             ],
-            child: MaterialApp(
-              theme: AppTheme.dark,
-              builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(
-                  context,
-                ).copyWith(textScaler: TextScaler.linear(scale)),
-                child: child!,
-              ),
-              home: const SourceManagePage(),
-            ),
+            child: _app(textScale: scale, mobile: true),
           ),
         );
         await tester.pumpAndSettle();
@@ -443,8 +440,11 @@ void main() {
         final update = find.byKey(const ValueKey('source-refresh'));
         await tester.ensureVisible(update);
         await tester.pumpAndSettle();
-        expect(tester.getRect(update).width, closeTo(width - 32, 0.1));
-        expect(tester.getRect(update).height, greaterThanOrEqualTo(48));
+        // 手机画布按可读字号缩放：按钮完整留在屏幕内，触控高度不小于 36
+        final rect = tester.getRect(update);
+        expect(rect.left, greaterThanOrEqualTo(0));
+        expect(rect.right, lessThanOrEqualTo(width));
+        expect(rect.height, greaterThanOrEqualTo(36));
         await tester.tap(update);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

@@ -24,6 +24,23 @@ class VideoQuality {
   int get hashCode => id.hashCode;
 }
 
+/// 片源内嵌的一条字幕轨
+class SubtitleChoice {
+  const SubtitleChoice({required this.id, required this.label});
+
+  /// 引擎内部标识
+  final String id;
+
+  /// 给人看的名字（中文 / 英文 / 片源里写的标题）
+  final String label;
+
+  @override
+  bool operator ==(Object other) => other is SubtitleChoice && other.id == id;
+
+  @override
+  int get hashCode => id.hashCode;
+}
+
 /// 播放引擎抽象
 ///
 /// 双实现：
@@ -47,6 +64,12 @@ abstract class VideoEngine {
   /// 当前生效的画质（auto 或具体档位）。
   Stream<VideoQuality> get currentQualityStream;
 
+  /// 片源内嵌的字幕轨。没有字幕、或引擎不支持选轨时为空列表（播放器隐藏字幕入口）。
+  Stream<List<SubtitleChoice>> get subtitlesStream;
+
+  /// 当前字幕；null 表示关闭（或引擎自动选择）。
+  Stream<SubtitleChoice?> get currentSubtitleStream;
+
   // ── 动作 ──
   Future<void> open(String url, {Map<String, String>? headers});
   Future<void> play();
@@ -60,6 +83,9 @@ abstract class VideoEngine {
 
   /// 切画质；传 [VideoQuality.auto] 交还 ABR。
   Future<void> setQuality(VideoQuality q);
+
+  /// 选字幕；传 null 关闭字幕。
+  Future<void> setSubtitle(SubtitleChoice? s);
 
   Future<void> dispose();
 

@@ -8,6 +8,7 @@ import '../../../data/local/live_storage.dart';
 import '../../../data/models/live_channel.dart';
 import '../../../core/config/live_sources.dart';
 import '../../home/providers/categories_provider.dart';
+import 'live_epg_provider.dart';
 
 final liveStorageProvider = Provider<LiveStorage>(
   (_) => throw UnimplementedError('liveStorageProvider must be overridden'),
@@ -15,12 +16,15 @@ final liveStorageProvider = Provider<LiveStorage>(
 final liveRepositoryProvider = Provider(
   (ref) => LiveRepository(ref.watch(dioProvider)),
 );
-final liveProvider = StateNotifierProvider<LiveNotifier, LiveState>(
-  (ref) => LiveNotifier(
+final liveProvider = StateNotifierProvider<LiveNotifier, LiveState>((ref) {
+  // 预约提醒跟着直播一起启动：App 启动时就会创建直播（同步直播配置），
+  // 不用先进直播页，到点也能提醒
+  ref.listen(liveReservationsProvider, (_, _) {});
+  return LiveNotifier(
     ref.watch(liveStorageProvider),
     ref.watch(liveRepositoryProvider),
-  ),
-);
+  );
+});
 
 class LiveState {
   final List<LiveSubscription> subscriptions;

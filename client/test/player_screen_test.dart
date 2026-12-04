@@ -79,7 +79,10 @@ void main() {
       expect(tester.getSize(find.byKey(_videoKey)), viewport);
       await tester.tapAt(Offset(viewport.width / 2, viewport.height / 2));
       await tester.pump(const Duration(milliseconds: 250));
-      expect(find.byIcon(Icons.arrow_back).hitTestable(), findsOneWidget);
+      expect(
+        find.byIcon(Icons.chevron_left_rounded).hitTestable(),
+        findsOneWidget,
+      );
 
       engine.buffering.add(true);
       await tester.pump();
@@ -99,6 +102,10 @@ class _Settings extends PlayerSettingsStorage {
   bool get hardwareDecode => true;
   @override
   double get defaultSpeed => 1.0;
+  @override
+  bool get autoNext => true;
+  @override
+  bool get skipIntro => true;
 }
 
 class _History extends HistoryStorage {
@@ -147,6 +154,12 @@ class _FakeEngine implements VideoEngine {
   Future<void> setVolume(double v01) async {}
   @override
   Future<void> setQuality(VideoQuality q) async {}
+  @override
+  Stream<List<SubtitleChoice>> get subtitlesStream => const Stream.empty();
+  @override
+  Stream<SubtitleChoice?> get currentSubtitleStream => const Stream.empty();
+  @override
+  Future<void> setSubtitle(SubtitleChoice? s) async {}
   @override
   Future<void> dispose() async {
     await position.close();

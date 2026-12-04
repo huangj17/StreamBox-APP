@@ -6,6 +6,10 @@
     "isEnabled": true,
     "fallbackUrls": [
       "https://cdn.jsdelivr.net/gh/Guovin/iptv-api@gd/output/ipv4/result.m3u"
+    ],
+    "epgUrls": [
+      "https://epg.112114.xyz/pp.xml",
+      "https://epg.51zmt.top:8001/e.xml"
     ]
   },
   {
@@ -15,6 +19,10 @@
     "isEnabled": true,
     "fallbackUrls": [
       "https://cdn.jsdelivr.net/gh/ngo5/IPTV@main/m3u/ipv4.m3u"
+    ],
+    "epgUrls": [
+      "https://epg.112114.xyz/pp.xml",
+      "https://epg.51zmt.top:8001/e.xml"
     ]
   },
   {
@@ -24,6 +32,10 @@
     "isEnabled": true,
     "fallbackUrls": [
       "https://cdn.jsdelivr.net/gh/ngo5/IPTV@main/m3u/ipv6.m3u"
+    ],
+    "epgUrls": [
+      "https://epg.112114.xyz/pp.xml",
+      "https://epg.51zmt.top:8001/e.xml"
     ]
   }
 ]

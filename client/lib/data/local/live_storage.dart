@@ -160,6 +160,11 @@ class LiveStorage {
         channels: (json['channels'] as List)
             .map((e) => LiveChannel.fromJson(Map<String, dynamic>.from(e)))
             .toList(),
+        // 旧缓存没有这个字段：没有节目单，下次刷新订阅后补上
+        epgUrls: [
+          for (final url in json['epgUrls'] as List? ?? const [])
+            if (url is String) url,
+        ],
       );
     } catch (_) {
       return null;
@@ -171,6 +176,7 @@ class LiveStorage {
     jsonEncode({
       'updatedAt': playlist.updatedAt.toIso8601String(),
       'channels': playlist.channels.map((c) => c.toJson()).toList(),
+      if (playlist.epgUrls.isNotEmpty) 'epgUrls': playlist.epgUrls,
     }),
   );
 
@@ -202,4 +208,22 @@ class LiveStorage {
     'channel:$url': jsonEncode(channel.toJson()),
     'last_played_subscription': url,
   });
+
+  /// 预约的节目（按开始时间排序）
+  List<LiveReservation> get reservations {
+    try {
+      final items = [
+        for (final e in jsonDecode(_box.get('reservations') ?? '[]') as List)
+          LiveReservation.fromJson(Map<String, dynamic>.from(e as Map)),
+      ];
+      return items..sort((a, b) => a.start.compareTo(b.start));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveReservations(List<LiveReservation> items) => _box.put(
+    'reservations',
+    jsonEncode(items.map((r) => r.toJson()).toList()),
+  );
 }

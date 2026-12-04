@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:streambox/data/live/live_repository.dart';
+import 'package:streambox/data/live/xmltv.dart';
 import 'package:streambox/data/local/live_storage.dart';
 import 'package:streambox/data/local/player_settings_storage.dart';
 import 'package:streambox/data/models/live_channel.dart';
@@ -140,6 +141,14 @@ class FakeLiveStorage extends LiveStorage {
     lastDetails[url] = channel;
     playedUrl = url;
   }
+
+  List<LiveReservation> reservationItems = [];
+  @override
+  List<LiveReservation> get reservations => [...reservationItems];
+  @override
+  Future<void> saveReservations(List<LiveReservation> items) async {
+    reservationItems = [...items];
+  }
 }
 
 class FakeLiveRepository extends LiveRepository {
@@ -155,7 +164,34 @@ class FakeLiveRepository extends LiveRepository {
   }
 
   Future<LivePlaylist> Function(String)? response;
+
+  /// 节目单：按频道返回节目（null = 没有这个台的节目）。不设置时节目单为空。
+  List<EpgProgramme>? Function(LiveChannel channel)? epg;
+
+  /// 节目单请求失败
+  Object? epgError;
+  final epgRequests = <List<String>>[];
   FakeLiveRepository() : super(Dio());
+
+  @override
+  Future<LiveEpg> fetchEpg(
+    List<String> urls,
+    List<LiveChannel> channels, {
+    required CancelToken cancelToken,
+    DateTime? now,
+  }) async {
+    epgRequests.add(urls);
+    if (epgError != null) throw epgError!;
+    final programmes = <String, List<EpgProgramme>>{};
+    for (final channel in channels) {
+      final list = epg?.call(channel);
+      if (list != null && list.isNotEmpty) {
+        programmes[liveEpgKey(channel)] = list;
+      }
+    }
+    return LiveEpg(programmes);
+  }
+
   @override
   Future<LivePlaylist> fetch(
     String url, {
@@ -174,6 +210,8 @@ class FakeLiveRepository extends LiveRepository {
 class FakeLiveSettings extends PlayerSettingsStorage {
   @override
   bool get hardwareDecode => true;
+  @override
+  bool liveUpNext = false;
 }
 
 class FakeLiveEngine implements VideoEngine {
@@ -239,4 +277,10 @@ class FakeLiveEngine implements VideoEngine {
   Future<void> setVolume(double v01) async {}
   @override
   Future<void> setQuality(VideoQuality q) async {}
+  @override
+  Stream<List<SubtitleChoice>> get subtitlesStream => const Stream.empty();
+  @override
+  Stream<SubtitleChoice?> get currentSubtitleStream => const Stream.empty();
+  @override
+  Future<void> setSubtitle(SubtitleChoice? s) async {}
 }

@@ -5,8 +5,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:streambox/core/theme/app_theme.dart';
-import 'package:streambox/data/cover/cover_resolver.dart';
-import 'package:streambox/data/cover/providers.dart';
 import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
 import 'package:streambox/data/models/cms_video_detail.dart';
@@ -18,6 +16,9 @@ import 'package:streambox/data/sources/cms_api.dart';
 import 'package:streambox/features/detail/aggregate_detail_screen.dart';
 import 'package:streambox/features/detail/providers/aggregate_detail_provider.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/ui/root.dart';
+
+import 'support/sb_harness.dart';
 
 const a = Site(key: 'a', name: '片源甲', type: 3, api: 'https://a.example/api');
 const b = Site(key: 'b', name: '片源乙', type: 3, api: 'https://b.example/api');
@@ -115,15 +116,15 @@ void main() {
         onPlay: (data) => played = data,
       );
       expect(focus(), 'detail-play');
-      await key(tester, LogicalKeyboardKey.arrowRight);
-      expect(focus(), 'detail-source-switch');
+      await toSource(tester);
       await key(tester, LogicalKeyboardKey.select);
+      expect(focus(), 'detail-source-a:a-video');
       await key(tester, LogicalKeyboardKey.arrowDown);
       await key(tester, LogicalKeyboardKey.select);
       await tester.pump(const Duration(seconds: 2));
       expect(focus(), 'detail-source-switch');
-      expect(find.text('当前片源：片源乙'), findsOneWidget);
-      await key(tester, LogicalKeyboardKey.arrowLeft);
+      expect(find.text('片源乙 · 线路 2'), findsOneWidget);
+      await toPlay(tester);
       await key(tester, LogicalKeyboardKey.select);
       expect(played!['initialGroupIndex'], 1);
       expect(played!['initialEpisodeIndex'], 1);
@@ -138,13 +139,17 @@ void main() {
         ),
       );
       await settle(tester);
-      expect(find.textContaining('继续 EP5 3:20'), findsOneWidget);
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      expect(focus(), 'detail-play');
+      expect(find.text('继续观看'), findsOneWidget);
+      expect(find.textContaining('EP5  看到 3:20'), findsOneWidget);
+      await toSource(tester);
       await key(tester, LogicalKeyboardKey.select);
+      expect(focus(), 'detail-source-b:b-video');
       await key(tester, LogicalKeyboardKey.arrowUp);
       await key(tester, LogicalKeyboardKey.select);
       await tester.pump(const Duration(seconds: 2));
-      await key(tester, LogicalKeyboardKey.arrowLeft);
+      expect(find.text('片源甲'), findsOneWidget);
+      await toPlay(tester);
       await key(tester, LogicalKeyboardKey.select);
       expect(played!['initialEpisodeIndex'], 4);
       expect(played!['initialPositionMs'], 200123);
@@ -183,14 +188,15 @@ void main() {
       history: _History([watch(va, '第05集', 77777, episode: 1)]),
       onPlay: (data) => played = data,
     );
-    await key(tester, LogicalKeyboardKey.arrowRight);
+    await toSource(tester);
     await key(tester, LogicalKeyboardKey.select);
     await key(tester, LogicalKeyboardKey.arrowDown);
     await key(tester, LogicalKeyboardKey.select);
-    expect(find.text('当前片源：片源甲'), findsOneWidget);
     expect(find.textContaining('没有可匹配的「第05集」'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('片源甲'), findsOneWidget);
     expect(focus(), 'detail-source-switch');
-    await key(tester, LogicalKeyboardKey.arrowLeft);
+    await toPlay(tester);
     await key(tester, LogicalKeyboardKey.select);
     expect(played!['videoId'], 'a-video');
     expect(played!['initialEpisodeIndex'], 1);
@@ -235,20 +241,20 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          ...sbTestOverrides(),
           aggregateDetailProvider.overrideWith((ref, _) => view),
           sitesProvider.overrideWith((ref) => [a, b]),
           favoriteStorageProvider.overrideWithValue(_Favorites()),
           historyStorageProvider.overrideWithValue(_History()),
-          coverResolverProvider.overrideWithValue(_NoCover()),
         ],
-        child: MaterialApp.router(routerConfig: router, theme: AppTheme.dark),
+        child: sbTestApp(router: router),
       ),
     );
     await settle(tester);
     await tester.pump(const Duration(seconds: 2));
     expect(focus(), 'detail-play');
     expect(find.text('播放'), findsOneWidget);
-    expect(find.text('当前片源：片源甲'), findsOneWidget);
+    expect(find.text('片源甲 · 线路 2'), findsOneWidget);
     expect(find.text('推荐播放'), findsNothing);
     await key(tester, LogicalKeyboardKey.select);
     expect((played!['site'] as Site).key, 'a');
@@ -257,8 +263,7 @@ void main() {
     router.pop();
     await settle(tester);
     expect(focus(), 'detail-play');
-    await key(tester, LogicalKeyboardKey.arrowRight);
-    expect(focus(), 'detail-source-switch');
+    await toSource(tester);
     await key(tester, LogicalKeyboardKey.select);
     expect(focus(), 'detail-source-a:a-video');
     await key(tester, LogicalKeyboardKey.gameButtonB);
@@ -269,9 +274,8 @@ void main() {
     await key(tester, LogicalKeyboardKey.select);
     await tester.pump(const Duration(seconds: 2));
     expect(focus(), 'detail-source-switch');
-    expect(find.text('当前片源：片源乙'), findsOneWidget);
-    await key(tester, LogicalKeyboardKey.arrowLeft);
-    expect(focus(), 'detail-play');
+    expect(find.text('片源乙'), findsOneWidget);
+    await toPlay(tester);
     await key(tester, LogicalKeyboardKey.select);
     expect((played!['site'] as Site).key, 'b');
     expect(played!['videoId'], 'b-video');
@@ -303,11 +307,11 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            ...sbTestOverrides(),
             aggregateDetailProvider.overrideWith((ref, _) => view),
             sitesProvider.overrideWith((ref) => [a, b]),
             favoriteStorageProvider.overrideWithValue(_Favorites()),
             historyStorageProvider.overrideWithValue(_History()),
-            coverResolverProvider.overrideWithValue(_NoCover()),
           ],
           child: MaterialApp(
             theme: AppTheme.dark,
@@ -315,7 +319,12 @@ void main() {
               data: MediaQuery.of(
                 context,
               ).copyWith(textScaler: TextScaler.linear(1.3)),
-              child: child!,
+              // 手机尺寸按手机缩放（单列布局），960×540 是 1080p 电视
+              child: SbRoot(
+                startHint: false,
+                mobile: size.width != 960,
+                child: child!,
+              ),
             ),
             home: AggregateDetailScreen(video: video),
           ),
@@ -323,10 +332,12 @@ void main() {
       );
       await settle(tester);
       await tester.pump(const Duration(seconds: 2));
-      await tester.ensureVisible(find.text('切换片源（2）'));
-      await tester.tap(find.text('切换片源（2）'));
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(find.text('片源乙'));
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.text('片源乙'));
       await settle(tester);
-      expect(find.text('选择片源'), findsOneWidget);
+      expect(find.text('切换片源'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await key(tester, LogicalKeyboardKey.escape);
       expect(focus(), 'detail-source-switch');
@@ -344,24 +355,25 @@ void main() {
         failures: {'a:a-video': '连接超时', 'b:b-video': '连接超时'},
       ),
     );
+    useTvScreen(tester);
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          ...sbTestOverrides(),
           aggregateDetailProvider.overrideWith((ref, _) => view),
           sitesProvider.overrideWith((ref) => [a, b]),
         ],
-        child: MaterialApp(
-          theme: AppTheme.dark,
-          home: AggregateDetailScreen(video: video),
-        ),
+        child: sbTestApp(home: AggregateDetailScreen(video: video)),
       ),
     );
     await settle(tester);
+    expect(find.text('暂未找到可播放的片源'), findsOneWidget);
     expect(focus(), 'aggregate-back');
-    await key(tester, LogicalKeyboardKey.arrowUp);
+    await key(tester, LogicalKeyboardKey.arrowRight);
     expect(focus(), 'aggregate-retry');
     await key(tester, LogicalKeyboardKey.select);
-    expect(find.text('选择片源'), findsOneWidget);
+    expect(find.text('切换片源'), findsOneWidget);
+    expect(find.textContaining('连接超时'), findsNWidgets(2));
     await key(tester, LogicalKeyboardKey.gameButtonB);
     expect(focus(), 'aggregate-retry');
     expect(tester.takeException(), isNull);
@@ -379,6 +391,23 @@ Future<void> settle(WidgetTester tester) async {
 Future<void> key(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyEvent(key);
   await settle(tester);
+}
+
+/// 播放按钮 → 下 →（从头播放 / 收藏）→ 下 → 片源行
+Future<void> toSource(WidgetTester tester) async {
+  expect(focus(), 'detail-play');
+  await key(tester, LogicalKeyboardKey.arrowDown);
+  expect(focus(), anyOf('detail-restart', 'detail-favorite'));
+  await key(tester, LogicalKeyboardKey.arrowDown);
+  expect(focus(), 'detail-source-switch');
+}
+
+/// 片源行 → 上 → 上 → 播放按钮
+Future<void> toPlay(WidgetTester tester) async {
+  expect(focus(), 'detail-source-switch');
+  await key(tester, LogicalKeyboardKey.arrowUp);
+  await key(tester, LogicalKeyboardKey.arrowUp);
+  expect(focus(), 'detail-play');
 }
 
 class _View extends AggregateDetailNotifier {
@@ -454,21 +483,16 @@ Future<GoRouter> pumpDetail(
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
+        ...sbTestOverrides(),
         aggregateDetailProvider.overrideWith((ref, _) => view),
         sitesProvider.overrideWith((ref) => [a, b]),
         favoriteStorageProvider.overrideWithValue(_Favorites()),
         historyStorageProvider.overrideWithValue(history),
-        coverResolverProvider.overrideWithValue(_NoCover()),
       ],
-      child: MaterialApp.router(routerConfig: router, theme: AppTheme.dark),
+      child: sbTestApp(router: router),
     ),
   );
   await settle(tester);
   await tester.pump(const Duration(seconds: 2));
   return router;
-}
-
-class _NoCover extends CoverResolver {
-  @override
-  Future<ResolvedCover?> resolve(String title, String? year) async => null;
 }

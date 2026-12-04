@@ -5,11 +5,17 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_typography.dart';
+import '../../ui/cards.dart' show SbProgressBar;
+import '../../ui/controls.dart';
+import '../../ui/design_canvas.dart';
+import '../../ui/glass.dart';
+import '../../ui/overlays.dart';
+import '../../ui/tokens.dart';
 import '../../widgets/tv_focus.dart';
 import 'app_update_controller.dart';
 
+/// 设置 › 关于 › 应用更新 的入口行。只在设置里出现，不会在启动或播放时弹出
+/// 打断操作；OK 打开更新面板（必要时先检查一次）。
 class AppUpdateCard extends ConsumerStatefulWidget {
   const AppUpdateCard({super.key});
 
@@ -26,54 +32,72 @@ class _AppUpdateCardState extends ConsumerState<AppUpdateCard> {
     super.dispose();
   }
 
+  Future<void> _open() async {
+    final state = ref.read(appUpdateProvider);
+    final controller = ref.read(appUpdateProvider.notifier);
+    if (state.apkPath == null && !state.busy) unawaited(controller.check());
+    await showAppUpdateSheet(context);
+    if (mounted) _entry.requestFocus();
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(appUpdateProvider);
     if (!state.supported) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 32),
-      child: TvFocusable(
-        focusNode: _entry,
-        onActivate: () async {
-          final controller = ref.read(appUpdateProvider.notifier);
-          if (state.apkPath == null && !state.busy) {
-            unawaited(controller.check());
-          }
-          await showDialog<void>(
-            context: context,
-            barrierDismissible: false,
-            builder: (_) => const AppUpdateDialog(),
-          );
-          if (mounted) _entry.requestFocus();
-        },
-        builder: (_, focused) => TvFocusRing(
-          focused: focused,
-          selected: false,
-          padding: const EdgeInsets.all(20),
-          child: Row(
-            children: [
-              const Icon(Icons.system_update_alt, size: 32),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('软件更新', style: AppTypography.title),
-                    const SizedBox(height: 6),
-                    Text(state.status, style: AppTypography.body),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              const Icon(Icons.chevron_right, size: 28),
-            ],
-          ),
-        ),
-      ),
+    final release = state.release;
+    final downloading =
+        state.phase == UpdatePhase.downloading && release != null;
+    final value = release == null
+        ? '检查更新'
+        : state.apkPath != null
+        ? '安装'
+        : 'v${release.versionName}';
+    return SbSettingRow(
+      focusNode: _entry,
+      leading: const SetUpdateIcon(),
+      title: '软件更新',
+      subtitle: downloading
+          ? '${state.status} ${(100 * state.received / release.size).toStringAsFixed(0)}%'
+          : state.status,
+      trailing: SbValueTrailing(value),
+      onPressed: _open,
     );
   }
 }
 
+/// 更新入口的图标块（和设置行的彩色图标一致）
+class SetUpdateIcon extends StatelessWidget {
+  const SetUpdateIcon({super.key});
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: 52,
+    height: 52,
+    decoration: BoxDecoration(
+      gradient: const LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: [Color(0xFF6AA8FF), Color(0xFF7A5CFF)],
+      ),
+      borderRadius: BorderRadius.circular(15),
+    ),
+    child: const Icon(
+      Icons.system_update_alt_rounded,
+      size: 26,
+      color: Colors.white,
+    ),
+  );
+}
+
+/// 打开更新面板（从当前焦点所在的行放大出来）
+Future<void> showAppUpdateSheet(BuildContext context) => showSbSheet<void>(
+  context,
+  width: math.min(820, context.design.size.width - 48),
+  builder: (_) => const AppUpdateDialog(),
+);
+
+/// 更新面板：版本、说明（可用方向键滚动）、下载进度，以及「下载 / 安装」和
+/// 「稍后」两个按钮。下载过程中按钮位置不变。
 class AppUpdateDialog extends ConsumerStatefulWidget {
   const AppUpdateDialog({super.key});
 
@@ -122,15 +146,18 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
 
   void _leave() => Navigator.of(context).pop();
 
+  bool get _vertical => context.design.compact;
+
   KeyEventResult _onKey(FocusNode _, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.goBack ||
         key == LogicalKeyboardKey.browserBack ||
         key == LogicalKeyboardKey.gameButtonB) {
-      _leave();
+      if (event is KeyDownEvent) _leave();
       return KeyEventResult.handled;
     }
     final directions = {
@@ -151,7 +178,7 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
           _notesScroll.jumpTo(
             (position.pixels +
                     (down ? 1 : -1) *
-                        math.min(100, position.viewportDimension * .8))
+                        math.min(120, position.viewportDimension * .8))
                 .clamp(0.0, position.maxScrollExtent),
           );
         }
@@ -163,16 +190,15 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
     }
     final hasNotes =
         ref.read(appUpdateProvider).release?.releaseNotes.isNotEmpty ?? false;
-    final vertical = MediaQuery.sizeOf(context).width < 520;
     if (key == LogicalKeyboardKey.arrowUp) {
-      if (vertical && _close.hasFocus) {
+      if (_vertical && _close.hasFocus) {
         _primary.requestFocus();
       } else if (hasNotes) {
         _notes.requestFocus();
       }
     } else if (key == LogicalKeyboardKey.arrowDown) {
-      if (vertical) _close.requestFocus();
-    } else {
+      if (_vertical) _close.requestFocus();
+    } else if (!_vertical) {
       (key == LogicalKeyboardKey.arrowLeft ? _primary : _close).requestFocus();
     }
     return KeyEventResult.handled;
@@ -222,16 +248,25 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
       }
     });
     final release = state.release;
-    final size = MediaQuery.sizeOf(context);
-    final padding = size.width < 520 ? 20.0 : 32.0;
-    final primary = _UpdateButton(
+    final height = context.design.size.height;
+    final tone = state.phase == UpdatePhase.error
+        ? SbColors.bad
+        : state.phase == UpdatePhase.ready || state.phase == UpdatePhase.current
+        ? SbColors.ok
+        : null;
+    final primary = SbButton(
       focusNode: _primary,
       autofocus: true,
+      expand: true,
+      primary: true,
+      over: GlassOver.content,
       label: _label(state),
-      onActivate: () => _activate(state),
+      onPressed: () => _activate(state),
     );
-    final close = _UpdateButton(
+    final close = SbButton(
       focusNode: _close,
+      expand: true,
+      over: GlassOver.content,
       label:
           state.phase == UpdatePhase.downloading ||
               state.phase == UpdatePhase.verifying
@@ -239,7 +274,7 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
           : release == null || state.phase == UpdatePhase.installing
           ? '返回'
           : '稍后',
-      onActivate: _leave,
+      onPressed: _leave,
     );
     return PopScope(
       onPopInvokedWithResult: (didPop, _) {
@@ -247,144 +282,116 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
       },
       child: Focus(
         canRequestFocus: false,
+        skipTraversal: true,
         onKeyEvent: _onKey,
-        child: Dialog(
-          insetPadding: const EdgeInsets.all(24),
-          backgroundColor: AppColors.cardBackground,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: 720,
-              maxHeight: size.height - 48,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SbSheetHeader(
+              title: '软件更新',
+              lead: state.installedVersion == null
+                  ? null
+                  : '当前版本 v${state.installedVersion}',
             ),
-            child: SingleChildScrollView(
-              padding: EdgeInsets.all(padding),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text('软件更新', style: AppTypography.headline2),
-                  if (state.installedVersion != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      '当前版本 v${state.installedVersion}',
-                      style: AppTypography.body,
+            Row(
+              children: [
+                if (tone != null) ...[
+                  Container(
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: tone,
+                      shape: BoxShape.circle,
+                      boxShadow: [BoxShadow(color: tone, blurRadius: 12)],
                     ),
-                  ],
-                  const SizedBox(height: 20),
-                  Text(state.status, style: AppTypography.title),
-                  if (release != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      'v${release.versionName} · ${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
-                      style: AppTypography.body,
+                  ),
+                  const SizedBox(width: 14),
+                ],
+                Expanded(child: Text(state.status, style: SbText.rowTitle)),
+              ],
+            ),
+            if (release != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                'v${release.versionName} · ${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
+                style: SbText.meta,
+              ),
+              if (release.releaseNotes.isNotEmpty) ...[
+                const SizedBox(height: 20),
+                TvFocusable(
+                  focusNode: _notes,
+                  handleActivation: false,
+                  ensureVisibleOnFocus: false,
+                  builder: (_, focused) => AnimatedContainer(
+                    duration: SbMotion.fast,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 24,
+                      vertical: 18,
                     ),
-                    if (release.releaseNotes.isNotEmpty) ...[
-                      const SizedBox(height: 16),
-                      TvFocusable(
-                        focusNode: _notes,
-                        handleActivation: false,
-                        builder: (_, focused) => TvFocusRing(
-                          focused: focused,
-                          selected: false,
-                          padding: const EdgeInsets.all(16),
-                          child: SizedBox(
-                            height: math.min(
-                              160,
-                              math.max(48, size.height - 580),
-                            ),
-                            child: SingleChildScrollView(
-                              controller: _notesScroll,
-                              child: Text(
-                                release.releaseNotes,
-                                style: AppTypography.body,
-                              ),
-                            ),
-                          ),
-                        ),
+                    decoration: BoxDecoration(
+                      color: focused
+                          ? const Color(0x24FFFFFF)
+                          : const Color(0x0FFFFFFF),
+                      borderRadius: BorderRadius.circular(24),
+                      border: Border.all(
+                        color: focused ? Colors.white : const Color(0x14FFFFFF),
+                        width: focused ? 3 : 1,
                       ),
-                      const SizedBox(height: 6),
-                      Text('↑ 查看更新说明，方向键滚动', style: AppTypography.body),
-                    ],
-                    // Reserve this space throughout the transfer, keeping the
-                    // remote actions in place when progress appears/disappears.
-                    const SizedBox(height: 20),
-                    SizedBox(
-                      height:
-                          12 + MediaQuery.textScalerOf(context).scale(18) * 3,
-                      child: state.phase == UpdatePhase.downloading
-                          ? Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                LinearProgressIndicator(
-                                  value: state.received / release.size,
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  '${(100 * state.received / release.size).toStringAsFixed(0)}% · '
-                                  '${(state.received / (1024 * 1024)).toStringAsFixed(1)} / '
-                                  '${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
-                                  style: AppTypography.body,
-                                ),
-                              ],
-                            )
-                          : null,
                     ),
-                  ],
-                  const SizedBox(height: 24),
-                  if (size.width < 520)
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [primary, const SizedBox(height: 12), close],
-                    )
-                  else
-                    Row(
-                      children: [
-                        Expanded(child: primary),
-                        const SizedBox(width: 16),
-                        Expanded(child: close),
-                      ],
+                    child: SizedBox(
+                      height: math.min(240, math.max(96, height - 700)),
+                      child: SingleChildScrollView(
+                        controller: _notesScroll,
+                        child: Text(release.releaseNotes, style: SbText.body),
+                      ),
                     ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text('↑ 查看更新说明，方向键滚动', style: SbText.sub),
+              ],
+              // 下载期间始终保留这块空间，进度出现 / 消失时按钮不跳动
+              const SizedBox(height: 20),
+              SizedBox(
+                height: 64,
+                child: state.phase == UpdatePhase.downloading
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SbProgressBar(
+                            value: state.received / release.size,
+                            height: 8,
+                          ),
+                          const SizedBox(height: 12),
+                          Text(
+                            '${(100 * state.received / release.size).toStringAsFixed(0)}% · '
+                            '${(state.received / (1024 * 1024)).toStringAsFixed(1)} / '
+                            '${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
+                            style: SbText.meta,
+                          ),
+                        ],
+                      )
+                    : null,
+              ),
+            ],
+            const SizedBox(height: 24),
+            if (_vertical)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [primary, const SizedBox(height: 16), close],
+              )
+            else
+              Row(
+                children: [
+                  Expanded(child: primary),
+                  const SizedBox(width: 20),
+                  Expanded(child: close),
                 ],
               ),
-            ),
-          ),
+          ],
         ),
       ),
     );
   }
-}
-
-class _UpdateButton extends StatelessWidget {
-  final FocusNode focusNode;
-  final String label;
-  final VoidCallback onActivate;
-  final bool autofocus;
-
-  const _UpdateButton({
-    required this.focusNode,
-    required this.label,
-    required this.onActivate,
-    this.autofocus = false,
-  });
-
-  @override
-  Widget build(BuildContext context) => Semantics(
-    button: true,
-    child: TvFocusable(
-      focusNode: focusNode,
-      autofocus: autofocus,
-      onActivate: onActivate,
-      builder: (_, focused) => TvFocusRing(
-        focused: focused,
-        selected: false,
-        background: AppColors.elevatedSurface,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
-        child: Text(
-          label,
-          textAlign: TextAlign.center,
-          style: AppTypography.title,
-        ),
-      ),
-    ),
-  );
 }

@@ -427,6 +427,16 @@ class NativeEngine implements VideoEngine {
     await _controller?.setVolume(_volume);
   }
 
+  // video_player 不能选内嵌字幕轨：字幕入口隐藏
+  @override
+  Stream<List<SubtitleChoice>> get subtitlesStream => const Stream.empty();
+
+  @override
+  Stream<SubtitleChoice?> get currentSubtitleStream => const Stream.empty();
+
+  @override
+  Future<void> setSubtitle(SubtitleChoice? s) async {}
+
   @override
   Future<void> setQuality(VideoQuality q) async {
     if (q.id == _currentQuality.id) return;

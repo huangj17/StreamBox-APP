@@ -1,32 +1,30 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../core/theme/app_colors.dart';
-
-/// 红光晕 + 红边框可视化样式集，给 [TvFocusRing] 用
-enum TvFocusRingShape {
-  /// 矩形圆角 8（片源 Tile / 设置项 / 卡片）
-  rect,
-
-  /// Chip 胶囊（仓库/插件 chip）
-  chip,
-
-  /// 左侧 4dp 红条（SideNav 项专用）— 选中态走左条；焦点态走光晕
-  leftBar,
-}
+import '../ui/appearance.dart';
+import '../ui/focus.dart';
 
 /// 统一的 TV 焦点容器：
-/// - 监听 Focus + Enter/Select/GameButtonA → onActivate
+/// - 监听 Focus + Enter/Select/GameButtonA → onActivate（松手时生效）
 /// - 焦点变化时 [ensureVisible]：在祖先 Scrollable 中滚动到中间
 /// - 支持「长按 OK」触发 [onLongActivate]（默认 500ms）
+/// - 菜单键 → [onMenu]，播放键 → [onPlay]（电脑上 M / P 由根部转发过来）
+/// - 鼠标悬停即移动焦点（焦点跟着鼠标走）；到达边界时轻推回弹；按下时轻压
 ///
-/// 包住 GestureDetector / InkWell，鼠标点击仍走 [onActivate]，与 TV 行为统一。
+/// 包住 GestureDetector，鼠标点击 / 触摸仍走 [onActivate]，与 TV 行为统一。
 class TvFocusable extends StatefulWidget {
   final Widget Function(BuildContext context, bool focused) builder;
   final VoidCallback? onActivate;
   final VoidCallback? onLongActivate;
+
+  /// 菜单键（遥控器 ContextMenu；电脑 M）。不传则交给外层。
+  final VoidCallback? onMenu;
+
+  /// 播放键（遥控器 MediaPlayPause；电脑 P）。不传则交给外层。
+  final VoidCallback? onPlay;
   final FocusNode? focusNode;
   final bool autofocus;
   final bool ensureVisibleOnFocus;
@@ -39,39 +37,63 @@ class TvFocusable extends StatefulWidget {
   /// 按键处理交给子内容（例如 Switch / DropdownButton 自身）。
   final bool handleActivation;
 
+  /// 鼠标悬停时把焦点移过来（默认开启）
+  final bool hoverFocus;
+
+  /// 到达边界时的回弹、按下时的轻压（默认开启）
+  final bool feedback;
+
+  /// 额外的按键处理，在激活键之前调用
+  final KeyEventResult Function(FocusNode node, KeyEvent event)? onKeyEvent;
+
   const TvFocusable({
     super.key,
     required this.builder,
     this.onActivate,
     this.onLongActivate,
+    this.onMenu,
+    this.onPlay,
     this.focusNode,
     this.autofocus = false,
     this.ensureVisibleOnFocus = true,
     this.ensureVisibleAlignment = 0.5,
-    this.longPressThreshold = const Duration(milliseconds: 500),
+    this.longPressThreshold = const Duration(milliseconds: 450),
     this.onFocusChange,
     this.debugLabel,
     this.handleActivation = true,
+    this.hoverFocus = true,
+    this.feedback = true,
+    this.onKeyEvent,
   });
 
   @override
   State<TvFocusable> createState() => _TvFocusableState();
 }
 
-class _TvFocusableState extends State<TvFocusable> {
+class _TvFocusableState extends State<TvFocusable>
+    with TickerProviderStateMixin
+    implements SbFocusTarget {
   late FocusNode _node;
   bool _ownsNode = false;
   bool _focused = false;
   Timer? _longPressTimer;
   bool _longTriggered = false;
   LogicalKeyboardKey? _activationKey;
+  bool _pointerFocus = false;
+
+  AnimationController? _fx;
+  Animation<Offset>? _nudgeAnim;
+  Animation<double>? _pressAnim;
 
   @override
   void initState() {
     super.initState();
     _node = widget.focusNode ?? FocusNode(debugLabel: widget.debugLabel);
     _ownsNode = widget.focusNode == null;
+    // 上层结构变化时子树会重建：节点仍有焦点就保持点亮
+    _focused = _node.hasFocus;
     _node.addListener(_handleNodeFocus);
+    SbFocusRegistry.attach(_node, this);
   }
 
   @override
@@ -81,17 +103,21 @@ class _TvFocusableState extends State<TvFocusable> {
       _cancelActivation();
     }
     if (widget.focusNode != oldWidget.focusNode) {
+      SbFocusRegistry.detach(_node, this);
       _node.removeListener(_handleNodeFocus);
       if (_ownsNode) _node.dispose();
       _node = widget.focusNode ?? FocusNode(debugLabel: widget.debugLabel);
       _ownsNode = widget.focusNode == null;
       _node.addListener(_handleNodeFocus);
+      SbFocusRegistry.attach(_node, this);
     }
   }
 
   @override
   void dispose() {
     _longPressTimer?.cancel();
+    _fx?.dispose();
+    SbFocusRegistry.detach(_node, this);
     _node.removeListener(_handleNodeFocus);
     if (_ownsNode) _node.dispose();
     super.dispose();
@@ -100,13 +126,18 @@ class _TvFocusableState extends State<TvFocusable> {
   void _handleNodeFocus() {
     if (_node.hasFocus == _focused) return;
     if (!_node.hasFocus) _cancelActivation();
+    final pointer = _pointerFocus;
+    _pointerFocus = false;
     setState(() => _focused = _node.hasFocus);
     widget.onFocusChange?.call(_node.hasFocus);
-    if (_node.hasFocus && widget.ensureVisibleOnFocus) {
+    // 鼠标带来的焦点不滚动列表：滚动交给滚轮
+    if (_node.hasFocus && widget.ensureVisibleOnFocus && !pointer) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
+        final box = context.findRenderObject();
+        if (box == null || !box.attached) return;
         Scrollable.maybeOf(context)?.position.ensureVisible(
-          context.findRenderObject()!,
+          box,
           alignment: widget.ensureVisibleAlignment,
           duration: const Duration(milliseconds: 200),
           curve: Curves.easeOutCubic,
@@ -115,11 +146,12 @@ class _TvFocusableState extends State<TvFocusable> {
     }
   }
 
+  /// OK 键；播放器外空格也算（只认焦点就在自己身上的空格，输入框里的空格不算）
   bool _isActivationKey(LogicalKeyboardKey k) =>
-      k == LogicalKeyboardKey.select ||
-      k == LogicalKeyboardKey.enter ||
-      k == LogicalKeyboardKey.numpadEnter ||
-      k == LogicalKeyboardKey.gameButtonA;
+      SbKeys.isOk(k) ||
+      (k == LogicalKeyboardKey.space &&
+          SbSpaceKey.isOk &&
+          (_node.hasPrimaryFocus || _activationKey == k));
 
   void _cancelActivation() {
     _activationKey = null;
@@ -128,9 +160,104 @@ class _TvFocusableState extends State<TvFocusable> {
     _longTriggered = false;
   }
 
+  bool get _reduce => context.sbReduceMotion;
+
+  AnimationController _ensureFx(Duration d) {
+    final c = _fx ??= AnimationController(vsync: this);
+    c.duration = d;
+    return c;
+  }
+
+  @override
+  void nudge(TraversalDirection direction) {
+    if (!mounted || !widget.feedback || _reduce) return;
+    final d = switch (direction) {
+      TraversalDirection.left => const Offset(-14, 0),
+      TraversalDirection.right => const Offset(14, 0),
+      TraversalDirection.up => const Offset(0, -10),
+      TraversalDirection.down => const Offset(0, 10),
+    };
+    final c = _ensureFx(const Duration(milliseconds: 260));
+    setState(() {
+      _pressAnim = null;
+      _nudgeAnim = TweenSequence<Offset>([
+        TweenSequenceItem(
+          tween: Tween(
+            begin: Offset.zero,
+            end: d,
+          ).chain(CurveTween(curve: Curves.easeOut)),
+          weight: 30,
+        ),
+        TweenSequenceItem(
+          tween: Tween(
+            begin: d,
+            end: Offset.zero,
+          ).chain(CurveTween(curve: const Cubic(.3, 1.5, .5, 1))),
+          weight: 70,
+        ),
+      ]).animate(c);
+    });
+    c.forward(from: 0);
+  }
+
+  void _press() {
+    if (!mounted || !widget.feedback || _reduce) return;
+    final c = _ensureFx(const Duration(milliseconds: 180));
+    setState(() {
+      _nudgeAnim = null;
+      _pressAnim = TweenSequence<double>([
+        TweenSequenceItem(
+          tween: Tween(
+            begin: 1.0,
+            end: .93,
+          ).chain(CurveTween(curve: Curves.easeOut)),
+          weight: 35,
+        ),
+        TweenSequenceItem(
+          tween: Tween(
+            begin: .93,
+            end: 1.0,
+          ).chain(CurveTween(curve: const Cubic(.3, 1.4, .5, 1))),
+          weight: 65,
+        ),
+      ]).animate(c);
+    });
+    c.forward(from: 0);
+  }
+
+  @override
+  bool menu() {
+    final cb = widget.onMenu;
+    if (cb == null) return false;
+    cb();
+    return true;
+  }
+
+  @override
+  bool play() {
+    final cb = widget.onPlay;
+    if (cb == null) return false;
+    _press();
+    cb();
+    return true;
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    final extra = widget.onKeyEvent?.call(node, event);
+    if (extra != null && extra != KeyEventResult.ignored) return extra;
+    final key = event.logicalKey;
+    if (event is KeyDownEvent) {
+      if (SbKeys.isMenu(key) && widget.onMenu != null) {
+        widget.onMenu!();
+        return KeyEventResult.handled;
+      }
+      if (SbKeys.isPlayPause(key) && widget.onPlay != null) {
+        play();
+        return KeyEventResult.handled;
+      }
+    }
     if (!widget.handleActivation) return KeyEventResult.ignored;
-    if (!_isActivationKey(event.logicalKey)) return KeyEventResult.ignored;
+    if (!_isActivationKey(key)) return KeyEventResult.ignored;
     if (event.synthesized) {
       _cancelActivation();
       return KeyEventResult.handled;
@@ -138,20 +265,23 @@ class _TvFocusableState extends State<TvFocusable> {
 
     if (event is KeyDownEvent) {
       _cancelActivation();
-      _activationKey = event.logicalKey;
-      if (widget.onLongActivate != null) {
+      _activationKey = key;
+      // 长按 OK：有专门的长按动作就执行它，否则打开快捷菜单
+      final long = widget.onLongActivate ?? widget.onMenu;
+      if (long != null) {
         _longPressTimer = Timer(widget.longPressThreshold, () {
           _longTriggered = true;
-          widget.onLongActivate?.call();
+          long();
         });
       }
       return KeyEventResult.handled;
     }
     if (event is KeyUpEvent) {
       // 返回页面时可能只收到别处按下的确认键松开事件，不能据此激活。
-      final activate = _activationKey == event.logicalKey && !_longTriggered;
+      final activate = _activationKey == key && !_longTriggered;
       _cancelActivation();
       if (activate) {
+        _press();
         widget.onActivate?.call();
       }
       return KeyEventResult.handled;
@@ -161,6 +291,7 @@ class _TvFocusableState extends State<TvFocusable> {
 
   void _handleTap() {
     _cancelActivation();
+    _press();
     widget.onActivate?.call();
   }
 
@@ -170,88 +301,63 @@ class _TvFocusableState extends State<TvFocusable> {
     }
   }
 
+  void _onHover(PointerEnterEvent e) {
+    if (!widget.hoverFocus || e.kind != PointerDeviceKind.mouse) return;
+    SbPointerFocus.enter(() {
+      if (!mounted || _node.hasFocus || !_node.canRequestFocus) return;
+      _focusByPointer();
+    });
+  }
+
+  void _focusByPointer() {
+    _pointerFocus = true;
+    SbPointerFocus.mark();
+    _node.requestFocus();
+  }
+
   @override
   Widget build(BuildContext context) {
+    Widget child = widget.builder(context, _focused);
+    final fx = _fx;
+    if (fx != null && (_nudgeAnim != null || _pressAnim != null)) {
+      final nudge = _nudgeAnim;
+      final press = _pressAnim;
+      child = AnimatedBuilder(
+        animation: fx,
+        builder: (_, c) => nudge != null
+            ? Transform.translate(offset: nudge.value, child: c)
+            : Transform.scale(scale: press!.value, child: c),
+        child: child,
+      );
+    }
     return Focus(
       focusNode: _node,
       autofocus: widget.autofocus,
       onKeyEvent: _onKey,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () {
-          if (!_node.hasFocus) _node.requestFocus();
-          _handleTap();
-        },
-        onLongPress: widget.onLongActivate != null ? _handleLongPress : null,
-        child: widget.builder(context, _focused),
+      child: MouseRegion(
+        onEnter: _onHover,
+        cursor: widget.onActivate != null
+            ? SystemMouseCursors.click
+            : MouseCursor.defer,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            if (!_node.hasFocus) _focusByPointer();
+            _handleTap();
+          },
+          onLongPress: widget.onLongActivate != null || widget.onMenu != null
+              ? () {
+                  if (widget.onLongActivate != null) {
+                    _handleLongPress();
+                  } else {
+                    widget.onMenu!();
+                  }
+                }
+              : null,
+          onSecondaryTap: widget.onMenu,
+          child: child,
+        ),
       ),
-    );
-  }
-}
-
-/// 统一焦点 / 选中视觉。
-/// 选中（[selected]）和焦点（[focused]）**视觉分离**：
-/// - selected: 由调用方在 [child] 内部表达（例如 ✓ 图标 / 红字 / 左红条）
-/// - focused: 红边框 + 红光晕（配合 [shape]）
-///
-/// [shape] = leftBar 时不画外边框，靠调用方自己画左红条体现 selected；
-/// focused 时画红外框 + 光晕。
-class TvFocusRing extends StatelessWidget {
-  final bool focused;
-  final bool selected;
-  final TvFocusRingShape shape;
-  final Widget child;
-  final EdgeInsetsGeometry? padding;
-  final Color background;
-  final Color? selectedBackground;
-
-  const TvFocusRing({
-    super.key,
-    required this.focused,
-    required this.selected,
-    required this.child,
-    this.shape = TvFocusRingShape.rect,
-    this.padding,
-    this.background = AppColors.cardBackground,
-    this.selectedBackground,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final radius = switch (shape) {
-      TvFocusRingShape.rect => BorderRadius.circular(8),
-      TvFocusRingShape.chip => BorderRadius.circular(19),
-      TvFocusRingShape.leftBar => BorderRadius.zero,
-    };
-
-    final borderColor = focused
-        ? AppColors.netflixRed
-        : (shape == TvFocusRingShape.leftBar
-              ? Colors.transparent
-              : Colors.transparent);
-
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 150),
-      padding: padding,
-      decoration: BoxDecoration(
-        color: selected
-            ? (selectedBackground ?? AppColors.surface)
-            : background,
-        borderRadius: radius,
-        border: shape == TvFocusRingShape.leftBar
-            ? null
-            : Border.all(color: borderColor, width: 1),
-        boxShadow: focused
-            ? [
-                BoxShadow(
-                  color: AppColors.netflixRed.withAlpha(100),
-                  blurRadius: shape == TvFocusRingShape.chip ? 10 : 12,
-                  spreadRadius: 1,
-                ),
-              ]
-            : null,
-      ),
-      child: child,
     );
   }
 }

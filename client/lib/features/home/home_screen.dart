@@ -1,29 +1,44 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_spacing.dart';
-import '../../core/theme/app_typography.dart';
-import '../../core/util/site_navigation.dart';
-import '../../data/models/site.dart';
+
 import '../../data/models/category.dart';
+import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
 import '../../data/models/watch_history.dart';
-import '../../widgets/side_nav_bar.dart';
-import '../../widgets/skeleton_card.dart';
-import '../../widgets/tv_focus.dart';
-import '../../core/platform/platform_service.dart';
-import 'providers/categories_provider.dart';
+import '../../ui/backdrop.dart';
+import '../../ui/design_canvas.dart';
+import '../../ui/appearance.dart';
+import '../../ui/focus.dart';
+import '../../ui/launch.dart';
+import '../../ui/layout.dart';
+import '../../ui/nav.dart';
+import '../../ui/page_keys.dart';
+import '../../ui/shell.dart';
+import '../../ui/tokens.dart';
+import '../shared/title_actions.dart';
+import '../source/home_source_picker.dart';
 import '../source/providers/source_library_provider.dart';
 import '../source/providers/source_provider.dart';
-import '../detail/providers/detail_provider.dart';
-import 'widgets/hero_banner.dart';
-import 'widgets/category_rail.dart';
-import 'widgets/home_focus_anchors.dart';
+import 'providers/categories_provider.dart';
+import 'widgets/home_feature.dart';
+import 'widgets/home_shelf.dart';
+import 'widgets/home_wheel.dart';
 
-/// 首页
+/// 首页（v3 液态玻璃）：焦点在哪部片子上，舞台就属于哪部片子。
+///
+/// - 顶部主推区显示焦点所在的片子，「播放 / 详情 / 收藏」作用于它；
+/// - 下面的内容行按行对齐：上下键（和鼠标滚轮）一次翻一整行，当前行始终在
+///   同一个位置，翻过去的行淡出；左右键在行里移动，只做最小滚动；
+/// - 焦点进入内容行后，主推区的按钮收起，换成操作提示；回到第一行再按上键，
+///   按钮弹回。
+///
+/// 手机（画布窄或矮）用同一套组件的紧凑布局：整页竖向滚动、行内手指横滑。
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
@@ -31,544 +46,1234 @@ class HomeScreen extends ConsumerStatefulWidget {
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
 }
 
+/// 首页的一行
+class _Shelf {
+  const _Shelf({
+    required this.key,
+    required this.title,
+    this.note,
+    this.wide = false,
+    this.picker = false,
+    required this.card,
+    this.items,
+    this.category,
+  });
+
+  final String key;
+  final String title;
+  final String? note;
+  final bool wide;
+
+  /// 「首页片源」行
+  final bool picker;
+  final Size card;
+  final AsyncValue<List<HomeEntry>>? items;
+  final Category? category;
+
+  /// 这一行有可以落焦点的东西（卡片、重试按钮、片源按钮）
+  bool get live {
+    if (picker) return true;
+    final it = items;
+    if (it == null) return false;
+    if (it.hasError && !it.hasValue) return true;
+    return it.valueOrNull?.isNotEmpty ?? false;
+  }
+
+  double get height => picker
+      ? HomeShelfMetrics.titleHeight +
+            HomeShelfMetrics.titleGap +
+            SbSize.button +
+            HomeShelfMetrics.bottom
+      : HomeShelfMetrics.height(card.height);
+}
+
 class _HomeScreenState extends ConsumerState<HomeScreen> {
-  final _scrollController = ScrollController();
-  // 焦点锚点：Banner Play 是内容入口；navFirst 是 SideNav 首项；
-  // errorRetry 是错误态「重试」按钮（仅错误态被 widget attach）
-  final _bannerPlayFocus = FocusNode(debugLabel: 'banner-play');
-  final _sideNavFirstFocus = FocusNode(debugLabel: 'side-nav-home');
-  final _errorRetryFocus = FocusNode(debugLabel: 'error-retry');
-  bool _restoring = true; // 启动时恢复状态中，避免闪现输入界面
+  static const _contKey = 'cont';
+  static const _pickerKey = 'picker';
+
+  /// 内容行的起点（原型 `.shelves { top: 664px }`）
+  static const _shelvesTop = 664.0;
+
+  bool _restoring = true;
+
+  // ── 主推区 ──
+  final _heroGroup = FocusNode(
+    debugLabel: 'home-hero',
+    canRequestFocus: false,
+    skipTraversal: true,
+  );
+  final _playNode = FocusNode(debugLabel: 'home-play');
+  final _infoNode = FocusNode(debugLabel: 'home-info');
+  final _favNode = FocusNode(debugLabel: 'home-fav');
+  late final _heroTarget = _HeroTarget(this);
+  FocusNode? _heroMem;
+
+  /// 用户聚焦过的片子（为空时用默认主推）
+  HomeEntry? _featured;
+
+  /// 本次构建实际展示的主推
+  HomeEntry? _shown;
+  String? _backdropKey;
+  Timer? _featTimer;
+
+  // ── 内容行 ──
+  final _groups = <String, FocusNode>{};
+  final _controllers = <String, ScrollController>{};
+  final _rowKeys = <String, GlobalKey>{};
+  final _rowMem = <String, FocusNode>{};
+  List<_Shelf> _shelves = const [];
+
+  /// 焦点所在的行；为空表示焦点在主推区（第一行在顶部）
+  String? _curKey;
+
+  /// 焦点在内容行里：主推区只做预览
+  bool _browsing = false;
+
+  /// 已经开始加载的行（当前行往下 3 行）
+  int _reach = 3;
+
+  // 当前行没变、但它上面的行高度变了（比如继续观看整行被移除）时，
+  // 直接跳到新位置，不做动画
+  String? _lastCur;
+  double _lastOffset = 0;
+  int _jump = 0;
+
+  // ── 继续观看移除 ──
+  final _collapsing = <String, (int, WatchHistory)>{};
+  final _dropped = <String>{};
+  final _retrying = <String>{};
+
+  // ── 滚轮 ──
+  final _wheel = HomeWheelStepper();
+  final _clock = Stopwatch()..start();
+  final _hTargets = <String, double>{};
+  Timer? _hTimer;
+
+  final _compactScroll = ScrollController();
+  final _loadingGroups = List.generate(
+    3,
+    (i) => FocusNode(canRequestFocus: false, skipTraversal: true),
+  );
+  SbShellScope? _shell;
+  Listenable? _toTop;
+
+  /// 主推区「播放」能不能自动拿焦点：主推区第一次出现时决定一次。从导航切过来、
+  /// 或者加载期间用户已经按键去了导航，就不能（焦点留在导航上）
+  bool? _heroAutofocus;
 
   @override
   void initState() {
     super.initState();
-    // 从 Hive 恢复持久化状态
-    WidgetsBinding.instance.addPostFrameCallback((_) => _restoreFromStorage());
+    SbFocusRegistry.attach(_heroGroup, _heroTarget);
+    FocusManager.instance.addListener(_onFocusChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _restore());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final shell = SbShellScope.maybeOf(context);
+    if (!identical(shell?.toTop, _toTop)) {
+      _toTop?.removeListener(_onToTop);
+      _toTop = shell?.toTop;
+      _toTop?.addListener(_onToTop);
+    }
+    // 从顶部导航按下键时落在主推区「播放」。切到别的分区时旧页面还在淡出，
+    // 也会收到带着新分区的外壳：只认首页的，不然会占掉新分区的入口
+    if (shell == null || shell.section == SbSection.home) {
+      _shell = shell;
+      shell?.setEntry(_playNode);
+    }
   }
 
   @override
   void dispose() {
-    _scrollController.dispose();
-    _bannerPlayFocus.dispose();
-    _sideNavFirstFocus.dispose();
-    _errorRetryFocus.dispose();
+    _shell?.setEntry(null);
+    _toTop?.removeListener(_onToTop);
+    FocusManager.instance.removeListener(_onFocusChanged);
+    SbFocusRegistry.detach(_heroGroup, _heroTarget);
+    _featTimer?.cancel();
+    _hTimer?.cancel();
+    _heroGroup.dispose();
+    _playNode.dispose();
+    _infoNode.dispose();
+    _favNode.dispose();
+    for (final n in _groups.values) {
+      n.dispose();
+    }
+    for (final c in _controllers.values) {
+      c.dispose();
+    }
+    _compactScroll.dispose();
+    for (final n in _loadingGroups) {
+      n.dispose();
+    }
     super.dispose();
   }
 
-  /// 把首页滚回最顶（Banner 回到视口顶部）。供 VideoCard / 「更多」按钮在
-  /// 用户主动上行到 Banner 时调用。
-  void _ensureBannerVisible() {
-    if (!_scrollController.hasClients) return;
-    if (_scrollController.offset <= 0) return;
-    _scrollController.animateTo(
-      0,
-      duration: const Duration(milliseconds: 250),
-      curve: Curves.easeOut,
-    );
-  }
-
-  /// 从 Hive 恢复上次的配置源和 sites 状态
-  /// 先完成旧片源清理，再恢复保留的片源。
-  Future<void> _restoreFromStorage() async {
+  /// 等片源从本地恢复完再决定显示什么，避免闪一下「没有片源」
+  Future<void> _restore() async {
     if (!mounted) return;
-    await ref.read(sourceLibraryProvider.notifier).restore();
-
+    try {
+      await ref.read(sourceLibraryProvider.notifier).restore();
+    } catch (e) {
+      debugPrint('首页恢复片源失败: $e');
+    }
     if (mounted) setState(() => _restoring = false);
   }
 
-  void _navigateToDetail(VideoItem video) {
-    navigateToVideoDetail(
-      context,
-      ref,
-      siteKey: video.siteKey,
-      videoId: video.id,
-      title: video.title,
-      initialGroupIndex: video.historyGroupIndex,
-      initialEpisodeIndex: video.historyEpisodeIndex,
-      initialPositionMs: video.historyPositionMs,
+  // ═══════════════ 焦点 ═══════════════
+
+  FocusNode _groupOf(String key) => _groups.putIfAbsent(
+    key,
+    () => FocusNode(
+      debugLabel: 'home-row:$key',
+      canRequestFocus: false,
+      skipTraversal: true,
+    ),
+  );
+
+  ScrollController _controllerOf(String key) =>
+      _controllers.putIfAbsent(key, ScrollController.new);
+
+  GlobalKey _rowKeyOf(String key) =>
+      _rowKeys.putIfAbsent(key, () => GlobalKey(debugLabel: 'home-row:$key'));
+
+  String? get _focusedRow {
+    for (final e in _groups.entries) {
+      if (e.value.hasFocus) return e.key;
+    }
+    return null;
+  }
+
+  void _onFocusChanged() {
+    if (!mounted) return;
+    final pf = FocusManager.instance.primaryFocus;
+    if (pf == null) return;
+    if (_heroGroup.hasFocus) {
+      if (!identical(_heroMem, pf)) {
+        _heroMem = pf;
+        // 导航上按下键回到上次停留的主推按钮（原型 `heroMem`）
+        _shell?.setEntry(pf);
+      }
+      if (_browsing || _curKey != null) {
+        setState(() {
+          _browsing = false;
+          _curKey = null;
+        });
+      }
+      final s = _shown;
+      if (s != null) _showBackdrop(s.video);
+      return;
+    }
+    final row = _focusedRow;
+    if (row == null) return;
+    _rowMem[row] = pf;
+    if (!_browsing || _curKey != row) {
+      setState(() {
+        _browsing = true;
+        _curKey = row;
+      });
+    }
+  }
+
+  /// 卡片得到焦点：背景马上跟过去，主推区稍等一下再换（快速移动时不每格都换）
+  void _onEntryFocus(HomeEntry e) {
+    _showBackdrop(e.video);
+    _featTimer?.cancel();
+    if (_featured?.key == e.key && _featured?.history == e.history) return;
+    _featTimer = Timer(const Duration(milliseconds: 110), () {
+      if (mounted) setState(() => _featured = e);
+    });
+  }
+
+  void _showBackdrop(VideoItem v, {bool instant = false}) {
+    final bd = v.backdrop?.trim() ?? '';
+    final cover = v.cover.trim();
+    final url = bd.isNotEmpty ? bd : (cover.isNotEmpty ? cover : null);
+    ref
+        .read(stageBackdropProvider.notifier)
+        .show(
+          BackdropSpec(url: url, title: v.title, year: v.year),
+          instant: instant,
+        );
+  }
+
+  /// 页面在屏幕上的范围（全局坐标）
+  Rect _pageRect() {
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return Rect.largest;
+    return MatrixUtils.transformRect(
+      box.getTransformTo(null),
+      Offset.zero & box.size,
     );
   }
 
-  /// Banner「播放」按钮：fetch 详情拿到第一集 → 直接进播放器
-  /// 找不到可播剧集时降级到详情页
-  Future<void> _playFromBanner(VideoItem video) async {
-    final sites = ref.read(sitesProvider);
-    final matched = sites.where((s) => s.key == video.siteKey).toList();
-    if (matched.isEmpty) {
-      // 源已下架 → 走通用反馈路径（SnackBar + 去搜索）
-      _navigateToDetail(video);
+  /// 这一行里该落焦点的元素：记住的那张，否则横向离 [x]（默认当前焦点）最近的
+  /// 那张，优先挑完整在屏幕里的。
+  FocusNode? _targetIn(String key, {double? x}) {
+    final g = _groups[key];
+    if (g == null || g.context == null) return null;
+    final nodes = g.traversalDescendants
+        .where((n) => n.canRequestFocus && n.context != null)
+        .toList();
+    if (nodes.isEmpty) return null;
+    if (x == null) {
+      final m = _rowMem[key];
+      if (m != null && nodes.contains(m)) return m;
+    }
+    final page = _pageRect();
+    final pf = FocusManager.instance.primaryFocus;
+    // 焦点丢了（比如重试按钮被换成了卡片）时从行首找
+    final refX =
+        x ??
+        (pf == null || pf is FocusScopeNode ? page.left : pf.rect.center.dx);
+    final visible = nodes
+        .where(
+          (n) => n.rect.left >= page.left - 1 && n.rect.right <= page.right + 1,
+        )
+        .toList();
+    final pool = visible.isEmpty ? nodes : visible;
+    return pool.reduce(
+      (a, b) =>
+          (a.rect.center.dx - refX).abs() <= (b.rect.center.dx - refX).abs()
+          ? a
+          : b,
+    );
+  }
+
+  void _focusHero() {
+    final m = _heroMem;
+    final n = m != null && m.context != null && m.canRequestFocus
+        ? m
+        : _playNode;
+    if (n.context == null) {
+      SbFocusRegistry.nudgePrimary(TraversalDirection.up);
       return;
     }
-    final site = matched.first;
+    n.requestFocus();
+  }
 
-    try {
-      final detail = await ref.read(
-        videoDetailProvider((site: site, videoId: video.id)).future,
-      );
-      if (!mounted) return;
-      final groups = detail?.episodeGroups ?? const [];
-      // 找到第一个有可播 URL 的剧集
-      int gi = -1, ei = -1;
-      for (var i = 0; i < groups.length; i++) {
-        for (var j = 0; j < groups[i].length; j++) {
-          if (groups[i][j].url.isNotEmpty) {
-            gi = i;
-            ei = j;
-            break;
-          }
-        }
-        if (gi >= 0) break;
+  /// 上下键（原型 `home.onMove`）：整行切换。返回 false 表示不归首页管。
+  bool _moveRow(TraversalDirection d, {double? x}) {
+    final down = d == TraversalDirection.down;
+    final inHero = _heroGroup.hasFocus;
+    final row = inHero ? null : (x != null ? _curKey : _focusedRow);
+    if (!inHero && row == null && x == null) return false;
+    var i = row == null ? -1 : _shelves.indexWhere((s) => s.key == row);
+    if (row == null && !down) return x != null;
+    while (true) {
+      i += down ? 1 : -1;
+      if (i < 0) {
+        _focusHero();
+        return true;
       }
-      if (detail == null || gi < 0) {
-        _navigateToDetail(video);
-        return;
+      if (i >= _shelves.length) {
+        SbFocusRegistry.nudgePrimary(d);
+        return true;
       }
-
-      // 检查历史记录续播
-      final histories = ref.read(historyStorageProvider).getAllUnfiltered();
-      int positionMs = 0;
-      final hist = histories.where(
-        (h) => h.videoId == detail.vodId.toString() && h.siteKey == site.key,
-      );
-      if (hist.isNotEmpty) {
-        final h = hist.first;
-        if (h.groupIndex < groups.length &&
-            h.episodeIndex < groups[h.groupIndex].length &&
-            groups[h.groupIndex][h.episodeIndex].url.isNotEmpty) {
-          gi = h.groupIndex;
-          ei = h.episodeIndex;
-          positionMs = h.positionMs;
-        }
+      final s = _shelves[i];
+      if (!s.live) continue;
+      final t = _targetIn(s.key, x: x);
+      if (t != null) {
+        t.requestFocus();
+        return true;
       }
-
-      await context.push(
-        '/player',
-        extra: {
-          'videoId': detail.vodId.toString(),
-          'site': site,
-          'videoTitle': detail.vodName,
-          'cover': detail.vodPic,
-          'episodeGroups': groups,
-          'sourceNames': detail.sourceNames,
-          'initialGroupIndex': gi,
-          'initialEpisodeIndex': ei,
-          'initialPositionMs': positionMs,
-          'category': detail.vodClass,
-        },
-      );
-    } catch (error) {
-      debugPrint('直接播放失败，回退详情页: $error');
-      if (mounted) _navigateToDetail(video);
     }
   }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
+    if (e is KeyUpEvent) return KeyEventResult.ignored;
+    final d = SbKeys.direction(e.logicalKey);
+    if (d != TraversalDirection.up && d != TraversalDirection.down) {
+      return KeyEventResult.ignored;
+    }
+    if (_heroGroup.hasFocus && d == TraversalDirection.up) {
+      // 主推区再往上是导航（直接交给导航：翻回来的行还在动画里，按位置找
+      // 可能会落到它们身上）
+      final shell = SbShellScope.maybeOf(context);
+      if (shell == null) return KeyEventResult.ignored;
+      shell.nav.enter();
+      return KeyEventResult.handled;
+    }
+    return _moveRow(d!) ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
+  /// 返回键「回到顶部」：行回到第一行、行内回到开头，按钮弹回
+  void _onToTop() {
+    if (!mounted) return;
+    _featTimer?.cancel();
+    setState(() {
+      _curKey = null;
+      _browsing = false;
+      _rowMem.clear();
+      _heroMem = _playNode;
+    });
+    _shell?.setEntry(_playNode);
+    final reduce = context.sbReduceMotion;
+    for (final c in [..._controllers.values, _compactScroll]) {
+      if (!c.hasClients || c.offset == 0) continue;
+      if (reduce) {
+        c.jumpTo(0);
+      } else {
+        c.animateTo(0, duration: SbMotion.page, curve: SbMotion.expoOut);
+      }
+    }
+  }
+
+  /// 卡片被移走 / 整行重新加载后焦点丢了：放回当前行（或主推区）
+  void _recoverFocus({String? prefer}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final route = ModalRoute.of(context);
+      if (route != null && !route.isCurrent) return;
+      if (sbNavClaimsFocus || (_shell?.nav.hasFocus ?? false)) return;
+      final pf = FocusManager.instance.primaryFocus;
+      if (pf != null && pf is! FocusScopeNode) return;
+      for (final k in [?prefer, ?_curKey]) {
+        final t = _targetIn(k);
+        if (t != null) {
+          t.requestFocus();
+          return;
+        }
+      }
+      final first = _shelves.where((s) => s.live).firstOrNull;
+      final t = first == null ? null : _targetIn(first.key);
+      t != null ? t.requestFocus() : _focusHero();
+    });
+  }
+
+  // ═══════════════ 滚轮 ═══════════════
+
+  Duration _now(Duration stamp) =>
+      stamp == Duration.zero ? _clock.elapsed : stamp;
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (e) {
+      final s = e as PointerScrollEvent;
+      var dx = s.scrollDelta.dx;
+      var dy = s.scrollDelta.dy;
+      if (HardwareKeyboard.instance.isShiftPressed && dx == 0) {
+        dx = dy;
+        dy = 0;
+      }
+      _onWheel(dx, dy, s.position, _now(s.timeStamp));
+    });
+  }
+
+  void _onPanZoom(PointerPanZoomUpdateEvent e) {
+    // 触控板：手指往上划 = 内容往下翻
+    _onWheel(-e.panDelta.dx, -e.panDelta.dy, e.position, _now(e.timeStamp));
+  }
+
+  void _onWheel(double dx, double dy, Offset pos, Duration now) {
+    // 卡片放大成整屏期间按键被锁住，滚轮也不翻行
+    if (SbKeyLock.locked) return;
+    if (dx.abs() > dy.abs()) {
+      _hWheel(pos, dx);
+      return;
+    }
+    final step = _wheel.feed(dy, now);
+    if (step == 0) return;
+    // 焦点跟着鼠标：落在新一行里横向离鼠标最近的那张
+    _moveRow(
+      step > 0 ? TraversalDirection.down : TraversalDirection.up,
+      x: pos.dx,
+    );
+  }
+
+  /// 鼠标所在的那一行（翻过去的行不算）
+  String? _rowAt(Offset pos) {
+    final cur = _curKey == null
+        ? 0
+        : math.max(0, _shelves.indexWhere((s) => s.key == _curKey));
+    for (var i = cur; i < _shelves.length; i++) {
+      final box = _rowKeys[_shelves[i].key]?.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.hasSize) continue;
+      final r = MatrixUtils.transformRect(
+        box.getTransformTo(null),
+        Offset.zero & box.size,
+      );
+      if (r.contains(pos)) return _shelves[i].key;
+    }
+    return null;
+  }
+
+  /// 一行里横向连续滚动（原型 `homeHWheel`）：滚鼠标所在的那一行，到头就停；
+  /// 停下后焦点落到鼠标下的那张卡片。
+  void _hWheel(Offset pos, double dx) {
+    final key =
+        _rowAt(pos) ??
+        _curKey ??
+        _shelves.where((s) => s.live).firstOrNull?.key;
+    if (key == null) return;
+    final c = _controllers[key];
+    if (c == null || !c.hasClients) return;
+    final p = c.position;
+    final scale = context.design.scale;
+    final from = _hTargets[key] ?? p.pixels;
+    final to = (from + dx / scale).clamp(p.minScrollExtent, p.maxScrollExtent);
+    _hTargets[key] = to;
+    if ((to - p.pixels).abs() > .5) {
+      if (context.sbReduceMotion) {
+        p.jumpTo(to);
+      } else {
+        p.animateTo(
+          to,
+          duration: const Duration(milliseconds: 350),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+    _hTimer?.cancel();
+    _hTimer = Timer(const Duration(milliseconds: 380), () {
+      _hTargets.remove(key);
+      if (mounted) _focusUnderPointer(key, pos);
+    });
+  }
+
+  void _focusUnderPointer(String key, Offset pos) {
+    final g = _groups[key];
+    if (g == null || g.context == null) return;
+    for (final n in g.traversalDescendants) {
+      if (n.canRequestFocus && n.rect.contains(pos)) {
+        if (!n.hasPrimaryFocus) n.requestFocus();
+        return;
+      }
+    }
+    // 鼠标不在卡片上，而焦点被滚出了屏幕：落到离鼠标最近的那张
+    final pf = FocusManager.instance.primaryFocus;
+    if (pf == null || !g.hasFocus) return;
+    final page = _pageRect();
+    if (pf.rect.left >= page.left && pf.rect.right <= page.right) return;
+    _targetIn(key, x: pos.dx)?.requestFocus();
+  }
+
+  // ═══════════════ 动作 ═══════════════
+
+  Site? _siteOf(String key) {
+    for (final s in ref.read(sitesProvider)) {
+      if (s.key == key) return s;
+    }
+    return null;
+  }
+
+  void _openLibrary(Category category) {
+    final site = _siteOf(category.siteKey);
+    context.go('/library', extra: {'category': category, 'site': ?site});
+  }
+
+  void _menu(HomeEntry e, BuildContext from) {
+    // 记下按菜单键时的卡片：移除后焦点要从它挪到旁边那张
+    final card = FocusManager.instance.primaryFocus;
+    showTitleMenu(
+      context,
+      ref,
+      e.video,
+      from: from,
+      onDropped: () => _drop(e.key, card),
+    );
+  }
+
+  /// 从继续观看移除：卡片收起，焦点移到相邻的卡片（最后一部被移除时整行收起，
+  /// 焦点去下一行）
+  void _drop(String key, FocusNode? card) {
+    if (!mounted) return;
+    // 先把焦点从这张卡片上挪开（菜单正在收起，收起后焦点会回到这里）
+    final g = _groups[_contKey];
+    if (card != null &&
+        card.context != null &&
+        g != null &&
+        g.descendants.contains(card)) {
+      final next = _neighborOf(card, g) ?? _nextRowTarget(_contKey);
+      next != null ? next.requestFocus() : _focusHero();
+    }
+    final cont = _contEntries();
+    final i = cont.indexWhere((e) => e.key == key);
+    if (i < 0) return;
+    setState(() => _collapsing[key] = (i, cont[i].history!));
+  }
+
+  /// 同一行里右边那张，没有就左边那张
+  FocusNode? _neighborOf(FocusNode card, FocusNode group) {
+    final from = card.rect;
+    FocusNode? right, left;
+    for (final n in group.traversalDescendants) {
+      if (n == card || !n.canRequestFocus || n.context == null) continue;
+      final r = n.rect;
+      if (r.left > from.left) {
+        if (right == null || r.left < right.rect.left) right = n;
+      } else if (r.left < from.left) {
+        if (left == null || r.left > left.rect.left) left = n;
+      }
+    }
+    return right ?? left;
+  }
+
+  /// [key] 下面第一行能落焦点的地方
+  FocusNode? _nextRowTarget(String key) {
+    final idx = _shelves.indexWhere((s) => s.key == key);
+    for (var j = idx + 1; j < _shelves.length; j++) {
+      if (!_shelves[j].live) continue;
+      final t = _targetIn(_shelves[j].key);
+      if (t != null) return t;
+    }
+    return null;
+  }
+
+  void _collapsed(String key) {
+    if (!mounted) return;
+    setState(() {
+      _collapsing.remove(key);
+      _dropped.add(key);
+    });
+    _recoverFocus();
+  }
+
+  void _retry(Category c) {
+    final key = (siteKey: c.siteKey, categoryId: c.id);
+    _retrying.add(_catKey(c));
+    ref.invalidate(categoryItemsProvider(key));
+  }
+
+  static String _catKey(Category c) => 'cat:${c.siteKey}:${c.id}';
+
+  // ═══════════════ 数据 ═══════════════
+
+  List<WatchHistory> _histories() =>
+      ref.read(watchHistoryProvider).valueOrNull ?? const [];
+
+  /// 继续观看的条目（正在收起的条目在数据里没了也先留着，收完再去掉）
+  List<HomeEntry> _contEntries() {
+    final hs = _histories();
+    _dropped.removeWhere(
+      (k) => !hs.any((h) => h.storageKey == k) && !_collapsing.containsKey(k),
+    );
+    final list = [
+      for (final h in hs)
+        if (!_dropped.contains(h.storageKey))
+          HomeEntry(VideoItem.fromHistory(h), h),
+    ];
+    for (final MapEntry(:key, value: (i, h)) in _collapsing.entries) {
+      if (list.any((e) => e.key == key)) continue;
+      list.insert(
+        math.min(i, list.length),
+        HomeEntry(VideoItem.fromHistory(h), h),
+      );
+    }
+    return list;
+  }
+
+  WatchHistory? _historyOf(VideoItem v) {
+    for (final h in _histories()) {
+      if (h.videoId == v.id && h.siteKey == v.siteKey) return h;
+    }
+    return null;
+  }
+
+  HomeEntry _entry(VideoItem v) => HomeEntry(v, _historyOf(v));
+
+  // ═══════════════ 构建 ═══════════════
 
   @override
   Widget build(BuildContext context) {
+    final d = context.design;
+    // 手机横屏的画布虽然够宽但不够高，也用紧凑布局
+    final compact = d.compact || d.size.height < 1000;
+    if (_restoring) return _loading(compact);
     final sites = ref.watch(homeSitesProvider);
+    if (sites.isEmpty) {
+      return ref.watch(sitesProvider).isEmpty ? _noSource() : _unavailable();
+    }
     final categories = ref.watch(categoriesProvider);
-    final bannerItems = ref.watch(bannerItemsProvider);
-    final watchHistory = ref.watch(watchHistoryProvider);
-
-    final isMobile = PlatformService.isMobile;
-
-    final mainContent = _restoring
-        ? _buildLoadingState()
-        : sites.isEmpty
-        ? (ref.watch(sitesProvider).isEmpty
-              ? _buildSourceInput()
-              : _buildErrorState('当前启用片源暂不可用，请重新检测或切换片源'))
-        : _buildMainContent(categories, bannerItems, watchHistory);
-
-    return HomeFocusAnchors(
-      bannerPlay: _bannerPlayFocus,
-      navFirst: _sideNavFirstFocus,
-      errorRetry: _errorRetryFocus,
-      ensureBannerVisible: _ensureBannerVisible,
-      child: Scaffold(
-        body: SafeArea(
-          top: isMobile,
-          bottom: false,
-          child: isMobile
-              ? mainContent
-              // Stack：SideNav 收起 80dp 与 content padding 对齐；展开时
-              // 浮在内容之上覆盖到 240dp，不推动内容重新布局，避免视觉抖动
-              : Stack(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(
-                        left: AppSpacing.sideNavCollapsedWidth,
-                      ),
-                      child: mainContent,
-                    ),
-                    Positioned(
-                      left: 0,
-                      top: 0,
-                      bottom: 0,
-                      child: SideNavBar(
-                        selectedIndex: 0,
-                        firstItemFocusNode: _sideNavFirstFocus,
-                        onItemSelected: (index) {
-                          if (index == 1) context.push('/live');
-                          if (index == 2) context.push('/search');
-                          if (index == 3) context.push('/settings');
-                        },
-                        onExitToContent: () {
-                          // 错误态优先聚 Retry（避免焦点掉进未渲染的 Banner）
-                          if (_errorRetryFocus.context != null &&
-                              _errorRetryFocus.canRequestFocus) {
-                            _errorRetryFocus.requestFocus();
-                            return;
-                          }
-                          _bannerPlayFocus.requestFocus();
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-        ),
-        // 底部导航栏（手机端）
-        bottomNavigationBar: isMobile
-            ? BottomNavigationBar(
-                currentIndex: 0,
-                onTap: (index) {
-                  if (index == 1) context.push('/live');
-                  if (index == 2) context.push('/search');
-                  if (index == 3) context.push('/settings');
-                },
-                type: BottomNavigationBarType.fixed,
-                backgroundColor: AppColors.deepBlack,
-                selectedItemColor: AppColors.netflixRed,
-                unselectedItemColor: AppColors.secondaryText,
-                selectedFontSize: 12,
-                unselectedFontSize: 12,
-                items: const [
-                  BottomNavigationBarItem(icon: Icon(Icons.home), label: '首页'),
-                  BottomNavigationBarItem(
-                    icon: Icon(Icons.live_tv),
-                    label: '直播',
-                  ),
-                  BottomNavigationBarItem(
-                    icon: Icon(Icons.search),
-                    label: '搜索',
-                  ),
-                  BottomNavigationBarItem(
-                    icon: Icon(Icons.settings),
-                    label: '设置',
-                  ),
-                ],
-              )
-            : null,
-      ),
-    );
-  }
-
-  /// 未配置源时显示空态：直接引导去设置添加源（替代原 TextField，TV 焦点路由更顺）
-  /// 复用 [_errorRetryFocus] 锚点，让 SideNav→ 退出能落到这里
-  Widget _buildSourceInput() {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(AppSpacing.xl),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              'StreamBox',
-              style: AppTypography.display.copyWith(
-                color: AppColors.netflixRed,
-              ),
-            ),
-            const SizedBox(height: AppSpacing.lg),
-            const Icon(
-              Icons.video_library_outlined,
-              color: AppColors.hintText,
-              size: 56,
-            ),
-            const SizedBox(height: AppSpacing.md),
-            Text('还没有启用的片源', style: AppTypography.body),
-            const SizedBox(height: AppSpacing.sm),
-            Text(
-              '前往设置 → 配置源管理添加或启用片源',
-              style: AppTypography.caption.copyWith(color: AppColors.hintText),
-            ),
-            const SizedBox(height: AppSpacing.xl),
-            _ErrorActionButton(
-              label: '去添加配置源',
-              primary: true,
-              autofocus: true,
-              focusNode: _errorRetryFocus,
-              onActivate: () => context.push('/source'),
-              onLeftEscape: PlatformService.needsFocusSystem
-                  ? () => _sideNavFirstFocus.requestFocus()
-                  : null,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 有内容时显示 Netflix 风格首页
-  Widget _buildMainContent(
-    AsyncValue<List<Category>> categories,
-    AsyncValue<List<VideoItem>> bannerItems,
-    AsyncValue<List<WatchHistory>> watchHistory,
-  ) {
     return categories.when(
-      loading: () => _buildLoadingState(),
-      error: (e, _) => _buildErrorState(e),
-      data: (categoryList) {
-        final dynamicCategories = categoryList
-            .where((c) => c.type == CategoryType.dynamic)
-            .toList();
-
-        if (dynamicCategories.isEmpty) {
-          return _buildErrorState('暂无内容，请检查配置源');
+      loading: () => _loading(compact),
+      error: (e, _) => _state(
+        icon: Icons.cloud_off_rounded,
+        title: '首页没有加载出来',
+        text: '$e',
+        retry: true,
+      ),
+      data: (list) {
+        final cats = list.where((c) => c.type == CategoryType.dynamic).toList();
+        if (cats.isEmpty) {
+          return _state(
+            icon: Icons.video_library_outlined,
+            title: '这个片源没有可浏览的分类',
+            text: '换一个首页片源，或者到片源管理里重新检测',
+            retry: true,
+            picker: true,
+          );
         }
-
-        final histories = watchHistory.valueOrNull ?? [];
-
-        return CustomScrollView(
-          controller: _scrollController,
-          // scrollCacheExtent 覆盖多条 rail，方向键焦点跨 rail 导航时有足够候选
-          scrollCacheExtent: const ScrollCacheExtent.pixels(1500),
-          slivers: [
-            // Hero Banner
-            SliverToBoxAdapter(
-              child: bannerItems.when(
-                data: (items) => items.isEmpty
-                    ? const SkeletonBanner()
-                    : HeroBanner(
-                        items: items,
-                        // TV / 桌面键盘模式下默认焦点放在 Banner 播放按钮，
-                        // 否则初次按下键会从空焦点按几何距离跳过 Banner 直达 Rail
-                        autofocus: PlatformService.needsFocusSystem,
-                        playFocusNode: _bannerPlayFocus,
-                        onItemFocused: (_) {},
-                        onItemSelected: _navigateToDetail,
-                        onItemPlay: _playFromBanner,
-                      ),
-                loading: () => const SkeletonBanner(),
-                error: (_, _) => const SkeletonBanner(),
-              ),
-            ),
-
-            // Banner 与内容行之间留白
-            const SliverToBoxAdapter(child: SizedBox(height: AppSpacing.xl)),
-
-            // 继续观看行（有历史时才显示）
-            if (histories.isNotEmpty)
-              SliverToBoxAdapter(
-                child: CategoryRail(
-                  category: FixedCategories.watchHistory,
-                  items: AsyncValue.data(
-                    histories.map(VideoItem.fromHistory).toList(),
-                  ),
-                  showProgress: true,
-                  histories: histories,
-                  isFirstRail: true,
-                  onItemSelected: _navigateToDetail,
-                  onViewMore: () => context.push('/history'),
-                ),
-              ),
-
-            // 动态分类行
-            SliverList(
-              delegate: SliverChildBuilderDelegate((context, index) {
-                final cat = dynamicCategories[index];
-                // 没有「继续观看」时，dynamicCategories[0] 是首条 rail
-                final isFirst = histories.isEmpty && index == 0;
-                return _CategoryRailWrapper(
-                  category: cat,
-                  isFirstRail: isFirst,
-                  onItemSelected: _navigateToDetail,
-                );
-              }, childCount: dynamicCategories.length),
-            ),
-
-            // 底部留白
-            const SliverToBoxAdapter(child: SizedBox(height: AppSpacing.xxl)),
-          ],
-        );
+        return compact ? _compact(cats) : _tv(cats);
       },
     );
   }
 
-  Widget _buildLoadingState() {
-    return ListView(
-      children: [
-        const SkeletonBanner(),
-        const SizedBox(height: AppSpacing.lg),
-        const SkeletonRail(),
-        const SkeletonRail(),
-        const SkeletonRail(),
-      ],
-    );
-  }
+  // ── 空 / 出错 ──
 
-  Widget _buildErrorState(Object error) {
-    return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.error_outline, color: AppColors.hintText, size: 48),
-          const SizedBox(height: AppSpacing.md),
-          Text(
-            '$error',
-            style: AppTypography.body,
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: AppSpacing.lg),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _ErrorActionButton(
-                label: '重试',
-                primary: true,
-                autofocus: true,
-                focusNode: _errorRetryFocus,
-                onActivate: () {
+  Widget _stateFrame(Widget child) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      SbSize.gutter,
+      SbSize.pageTop,
+      SbSize.gutter,
+      SbSize.safeY,
+    ),
+    child: Center(child: SingleChildScrollView(child: child)),
+  );
+
+  Widget _noSource() => _stateFrame(
+    SbStateView(
+      icon: Icons.video_library_outlined,
+      title: '还没有启用的片源',
+      text: '添加或启用片源后，这里会显示推荐内容',
+      actions: [
+        SbStateAction(
+          label: '去添加片源',
+          icon: Icons.add_rounded,
+          debugLabel: 'home-add-source',
+          onPressed: () => context.push('/source'),
+        ),
+        SbStateAction(
+          label: '打开设置',
+          icon: Icons.settings_outlined,
+          onPressed: () => context.go('/settings'),
+        ),
+      ],
+    ),
+  );
+
+  Widget _unavailable() => _state(
+    icon: Icons.cloud_off_rounded,
+    title: '当前启用的片源暂不可用',
+    text: '可以重新检测，或者换一个首页片源',
+    retry: true,
+    picker: true,
+  );
+
+  Widget _state({
+    required IconData icon,
+    required String title,
+    String? text,
+    bool retry = false,
+    bool picker = false,
+  }) => _stateFrame(
+    Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SbStateView(
+          icon: icon,
+          title: title,
+          text: text,
+          actions: [
+            if (retry)
+              SbStateAction(
+                label: '重新检测',
+                icon: Icons.refresh_rounded,
+                debugLabel: 'home-recheck',
+                onPressed: () {
                   ref.read(sourceHealthProvider.notifier).refreshAll();
                   ref.invalidate(categoriesProvider);
                 },
-                // 最左按钮：← 显式回 SideNav 首项（mobile 无 SideNav 不传）
-                onLeftEscape: PlatformService.needsFocusSystem
-                    ? () => _sideNavFirstFocus.requestFocus()
-                    : null,
               ),
-              const SizedBox(width: AppSpacing.md),
-              _ErrorActionButton(
-                label: '去设置',
-                primary: false,
-                onActivate: () => context.push('/source'),
-              ),
-            ],
-          ),
+            SbStateAction(
+              label: '管理片源',
+              icon: Icons.tune_rounded,
+              onPressed: () => context.push('/source'),
+            ),
+          ],
+        ),
+        if (picker && ref.watch(sitesProvider).length > 1) ...[
+          const SizedBox(height: 28),
+          const HomeSourcePicker(),
         ],
+      ],
+    ),
+  );
+
+  // ── 主推区 ──
+
+  Widget _feature(HomeEntry? shown, {required bool compact}) {
+    final v = shown?.video;
+    final favs = ref.watch(favoritesProvider);
+    final fav =
+        v != null &&
+        favs.any((f) => f.videoId == v.id && f.siteKey == v.siteKey);
+    final site = v == null ? null : _siteOf(v.siteKey);
+    if (v != null) _heroAutofocus ??= sbPageMayAutofocus(context);
+    final kicker = <String>[
+      if (v != null && shown?.history != null && v.mediaType == null)
+        '继续观看'
+      else if ((v?.mediaType ?? '').trim().isNotEmpty)
+        v!.mediaType!.trim(),
+      if (site != null && site.name.trim().isNotEmpty) site.name.trim(),
+    ];
+    return Focus(
+      focusNode: _heroGroup,
+      canRequestFocus: false,
+      skipTraversal: true,
+      child: HomeFeature(
+        video: v,
+        history: shown?.history,
+        kicker: kicker,
+        favorite: fav,
+        browsing: !compact && _browsing,
+        hint: _curKey != _pickerKey,
+        resumeHint: _curKey == _contKey,
+        compact: compact,
+        autofocus: !context.design.mobile && (_heroAutofocus ?? true),
+        playNode: _playNode,
+        infoNode: _infoNode,
+        favNode: _favNode,
+        onPlay: () {
+          final s = _shown;
+          if (s != null) playTitle(context, ref, s.video);
+        },
+        onInfo: () {
+          final s = _shown;
+          if (s != null) openTitle(context, ref, s.video);
+        },
+        onFavorite: () {
+          final s = _shown;
+          if (s != null) toggleFavorite(ref, s.video);
+        },
+        onMenu: (from) {
+          final s = _shown;
+          if (s == null) return;
+          showTitleMenu(
+            context,
+            ref,
+            s.video,
+            from: from,
+            onDropped: () => _drop(s.key, null),
+          );
+        },
       ),
     );
   }
-}
 
-/// 首页错误态按钮：TvFocusable 红环+光晕，与全站 TV 视觉一致
-class _ErrorActionButton extends StatelessWidget {
-  final String label;
-  final bool primary;
-  final bool autofocus;
-  final FocusNode? focusNode;
-  final VoidCallback onActivate;
+  /// 本次展示的主推：用户聚焦过的片子，否则继续观看的第一部，否则推荐位
+  HomeEntry? _resolveShown(List<HomeEntry> cont, List<_Shelf> shelves) {
+    final f = _featured;
+    if (f != null) {
+      // 观看记录可能变了（移除 / 续播后），按最新的显示
+      return f.history != null && f.video.mediaType == null
+          ? f
+          : _entry(f.video);
+    }
+    if (cont.isNotEmpty) return cont.first;
+    final banner = ref.watch(bannerItemsProvider).valueOrNull ?? const [];
+    if (banner.isNotEmpty) return _entry(banner.first);
+    for (final s in shelves) {
+      final first = s.items?.valueOrNull?.firstOrNull;
+      if (first != null) return first;
+    }
+    return null;
+  }
 
-  /// 按 ← 时退出到 SideNav（仅最左按钮传，确保焦点稳定回左栏）
-  final VoidCallback? onLeftEscape;
+  void _syncBackdrop(HomeEntry? shown) {
+    _shown = shown;
+    if (shown == null || _featured != null) return;
+    final key = shown.key;
+    if (key == _backdropKey) return;
+    final first = _backdropKey == null;
+    _backdropKey = key;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _showBackdrop(shown.video, instant: first);
+    });
+  }
 
-  const _ErrorActionButton({
-    required this.label,
-    required this.primary,
-    required this.onActivate,
-    this.autofocus = false,
-    this.focusNode,
-    this.onLeftEscape,
-  });
+  // ── 行 ──
 
-  @override
-  Widget build(BuildContext context) {
-    final core = TvFocusable(
-      debugLabel: 'error-action-$label',
-      autofocus: autofocus,
-      focusNode: focusNode,
-      onActivate: onActivate,
-      ensureVisibleOnFocus: false,
-      builder: (context, focused) {
-        return AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
-          decoration: BoxDecoration(
-            color: primary ? AppColors.netflixRed : AppColors.surface,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: focused
-                  ? AppColors.primaryText
-                  : (primary ? AppColors.netflixRed : AppColors.divider),
-              width: focused ? 1.5 : 1,
-            ),
-            boxShadow: focused
-                ? [
-                    BoxShadow(
-                      color: AppColors.netflixRed.withAlpha(120),
-                      blurRadius: 12,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : null,
-          ),
-          child: Text(
-            label,
-            style: AppTypography.body.copyWith(
-              color: AppColors.primaryText,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+  /// [watch]：电视版在页面里监听各行数据（判断空行、能不能落焦点），只加载
+  /// 当前行往下几行；手机版由各行自己懒加载。
+  List<_Shelf> _buildShelves(List<Category> cats, {required bool watch}) {
+    final cont = _contEntries();
+    final shelves = <_Shelf>[];
+    if (cont.isNotEmpty) {
+      shelves.add(
+        _Shelf(
+          key: _contKey,
+          title: FixedCategories.watchHistory.name,
+          note: '${cont.length} 部',
+          wide: true,
+          card: HomeShelfMetrics.wide,
+          items: AsyncValue.data(cont),
+        ),
+      );
+    }
+    for (final c in cats) {
+      final index = shelves.length;
+      AsyncValue<List<HomeEntry>>? items;
+      if (watch && index <= _reach) {
+        final key = _catKey(c);
+        final raw = ref.watch(
+          categoryItemsProvider((siteKey: c.siteKey, categoryId: c.id)),
         );
-      },
-    );
-
-    // skipTraversal Focus 仅截 ← 冒泡，不抢焦点：
-    // 内层 TvFocusable 的 Focus 先看 KeyEvent，不消耗 ← → 冒到外层触发逃逸
-    if (onLeftEscape == null) return core;
-    return Focus(
-      skipTraversal: true,
-      onKeyEvent: (node, event) {
-        if (event is KeyDownEvent &&
-            event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-          onLeftEscape!();
-          return KeyEventResult.handled;
+        // 加载出来是空的行不显示
+        if (raw.hasValue && !raw.isLoading && raw.value!.items.isEmpty) {
+          continue;
         }
-        return KeyEventResult.ignored;
+        items = raw.whenData((r) => [for (final v in r.items) _entry(v)]);
+        if (_retrying.contains(key) && !raw.isLoading) {
+          _retrying.remove(key);
+          if (raw.hasValue) _recoverFocus(prefer: key);
+        }
+      }
+      shelves.add(
+        _Shelf(
+          key: _catKey(c),
+          title: c.name,
+          card: index == 0
+              ? HomeShelfMetrics.firstPoster
+              : HomeShelfMetrics.poster,
+          items: items,
+          category: c,
+        ),
+      );
+    }
+    if (ref.watch(sitesProvider).length > 1) {
+      shelves.add(
+        const _Shelf(
+          key: _pickerKey,
+          title: '片源',
+          picker: true,
+          card: Size.zero,
+        ),
+      );
+    }
+    // 释放已经不存在的行
+    final keys = {for (final s in shelves) s.key};
+    for (final k in _groups.keys.where((k) => !keys.contains(k)).toList()) {
+      final g = _groups.remove(k)!;
+      WidgetsBinding.instance.addPostFrameCallback((_) => g.dispose());
+      _rowMem.remove(k);
+    }
+    for (final k
+        in _controllers.keys.where((k) => !keys.contains(k)).toList()) {
+      final c = _controllers.remove(k)!;
+      WidgetsBinding.instance.addPostFrameCallback((_) => c.dispose());
+    }
+    _rowKeys.removeWhere((k, _) => !keys.contains(k));
+    return shelves;
+  }
+
+  Widget _shelf(_Shelf s, {required bool compact, int cur = 0, int i = 0}) {
+    final c = s.category;
+    if (s.picker) {
+      return _PickerShelf(
+        group: _groupOf(s.key),
+        current: i == cur,
+        past: i < cur,
+        compact: compact,
+      );
+    }
+    final cont = s.key == _contKey;
+    return HomeShelf(
+      title: s.title,
+      note: s.note,
+      group: _groupOf(s.key),
+      controller: _controllerOf(s.key),
+      cardSize: compact
+          ? (s.wide
+                ? HomeShelfMetrics.compactWide
+                : HomeShelfMetrics.compactPoster)
+          : s.card,
+      wide: s.wide,
+      items: s.items,
+      current: compact || i == cur,
+      past: !compact && i < cur,
+      compact: compact,
+      debugKey: s.key,
+      collapsing: cont ? _collapsing.keys.toSet() : const {},
+      onCollapsed: _collapsed,
+      onEntryFocus: _onEntryFocus,
+      // 带进度的条目 OK 从上次的位置续播；其他片子 OK 进详情
+      onOpen: cont
+          ? (e) => playTitle(context, ref, e.video)
+          : (e) => openTitle(context, ref, e.video),
+      onPlay: (e) => playTitle(context, ref, e.video),
+      onMenu: _menu,
+      onRetry: c == null ? null : () => _retry(c),
+      onMore: c == null ? null : () => _openLibrary(c),
+      moreLabel: c?.name,
+    );
+  }
+
+  // ── 电视 / 电脑 ──
+
+  Widget _tv(List<Category> cats) {
+    final shelves = _buildShelves(cats, watch: true);
+    _shelves = shelves;
+    final cont = _contEntries();
+    final shown = _resolveShown(cont, shelves);
+    _syncBackdrop(shown);
+
+    var cur = _curKey == null ? 0 : shelves.indexWhere((s) => s.key == _curKey);
+    if (cur < 0) cur = 0;
+    if (cur + 3 > _reach) {
+      final reach = cur + 3;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && reach > _reach) setState(() => _reach = reach);
+      });
+    }
+    var offset = 0.0;
+    for (var i = 0; i < cur; i++) {
+      offset += shelves[i].height;
+    }
+    if (_curKey == _lastCur && offset != _lastOffset) _jump++;
+    _lastCur = _curKey;
+    _lastOffset = offset;
+
+    return _tvFrame(
+      feature: _feature(shown, compact: false),
+      shelves: [
+        for (var i = 0; i < shelves.length; i++)
+          KeyedSubtree(
+            key: _rowKeyOf(shelves[i].key),
+            child: _shelf(shelves[i], compact: false, cur: cur, i: i),
+          ),
+      ],
+      offset: offset,
+    );
+  }
+
+  Widget _tvFrame({
+    required Widget feature,
+    required List<Widget> shelves,
+    double offset = 0,
+  }) {
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _onKey,
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerSignal: _onPointerSignal,
+        onPointerPanZoomUpdate: _onPanZoom,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned(
+              left: SbSize.gutter,
+              top: 176,
+              width: 820,
+              child: feature,
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: _shelvesTop,
+              child: TweenAnimationBuilder<double>(
+                key: ValueKey(_jump),
+                tween: Tween(end: -offset),
+                duration: context.sbDur(const Duration(milliseconds: 450)),
+                curve: SbMotion.expoOut,
+                builder: (context, y, child) =>
+                    Transform.translate(offset: Offset(0, y), child: child),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: shelves,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _loading(bool compact) {
+    _shelves = const [];
+    final rows = [
+      for (var i = 0; i < 3; i++)
+        HomeShelf(
+          title: '',
+          group: _loadingGroups[i],
+          cardSize: compact
+              ? HomeShelfMetrics.compactPoster
+              : (i == 0
+                    ? HomeShelfMetrics.firstPoster
+                    : HomeShelfMetrics.poster),
+          items: const AsyncValue.loading(),
+          compact: compact,
+        ),
+    ];
+    final feature = _feature(null, compact: compact);
+    if (compact) {
+      return ListView(
+        physics: const NeverScrollableScrollPhysics(),
+        padding: const EdgeInsets.only(top: SbSize.pageTop),
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 48),
+            child: feature,
+          ),
+          const SizedBox(height: 36),
+          ...rows,
+        ],
+      );
+    }
+    return _tvFrame(feature: feature, shelves: rows);
+  }
+
+  // ── 手机 ──
+
+  Widget _compact(List<Category> cats) {
+    final cont = _contEntries();
+    // 手机上整页竖向滚动，行在滚到附近时才加载（ListView 懒构建）
+    final shelves = _buildShelves(cats, watch: false);
+    _shelves = shelves;
+    final shown = _resolveShown(cont, shelves);
+    _syncBackdrop(shown);
+    final contShelf = shelves.where((s) => s.key == _contKey).firstOrNull;
+    final picker = shelves.where((s) => s.picker).firstOrNull;
+    final count = 1 + (contShelf != null ? 1 : 0) + cats.length + 1;
+    return ListView.builder(
+      controller: _compactScroll,
+      padding: const EdgeInsets.only(top: SbSize.pageTop, bottom: 60),
+      itemCount: count,
+      itemBuilder: (context, i) {
+        Widget reveal(Widget child) =>
+            SbRevealOnFocus(padStart: 170, padEnd: 60, child: child);
+        if (i == 0) {
+          return reveal(
+            Padding(
+              padding: const EdgeInsets.fromLTRB(48, 0, 48, 36),
+              child: _feature(shown, compact: true),
+            ),
+          );
+        }
+        var j = i - 1;
+        if (contShelf != null) {
+          if (j == 0) return reveal(_shelf(contShelf, compact: true));
+          j--;
+        }
+        if (j < cats.length) {
+          final c = cats[j];
+          return Consumer(
+            builder: (context, ref, _) {
+              final raw = ref.watch(
+                categoryItemsProvider((siteKey: c.siteKey, categoryId: c.id)),
+              );
+              if (raw.hasValue && !raw.isLoading && raw.value!.items.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              final s = _Shelf(
+                key: _catKey(c),
+                title: c.name,
+                card: HomeShelfMetrics.compactPoster,
+                items: raw.whenData(
+                  (r) => [for (final v in r.items) _entry(v)],
+                ),
+                category: c,
+              );
+              return reveal(_shelf(s, compact: true));
+            },
+          );
+        }
+        if (picker == null) return const SizedBox.shrink();
+        return reveal(_shelf(picker, compact: true));
       },
-      child: core,
     );
   }
 }
 
-/// 分类行包装器（独立消费 categoryItemsProvider）
-class _CategoryRailWrapper extends ConsumerWidget {
-  final Category category;
-  final bool isFirstRail;
-  final void Function(VideoItem item) onItemSelected;
-
-  const _CategoryRailWrapper({
-    required this.category,
-    required this.onItemSelected,
-    this.isFirstRail = false,
-  });
+/// 主推区的播放键：焦点在顶部按钮上按播放键，播放当前展示的片子
+class _HeroTarget implements SbFocusTarget {
+  _HeroTarget(this.state);
+  final _HomeScreenState state;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final providerKey = (siteKey: category.siteKey, categoryId: category.id);
-    final items = ref.watch(categoryItemsProvider(providerKey));
-    final sites = ref.read(sitesProvider);
+  void nudge(TraversalDirection direction) {}
 
-    // 找到该分类所属的 Site
-    Site? site;
-    for (final candidate in sites) {
-      if (candidate.key == category.siteKey) {
-        site = candidate;
-        break;
-      }
-    }
+  @override
+  bool menu() => false;
 
-    return CategoryRail(
-      category: category,
-      items: items.whenData((result) => result.items),
-      isFirstRail: isFirstRail,
-      onItemSelected: onItemSelected,
-      onRetry: () => ref.invalidate(categoryItemsProvider(providerKey)),
-      onViewMore: site != null
-          ? () => context.push(
-              '/category',
-              extra: {'category': category, 'site': site},
-            )
-          : null,
+  @override
+  bool play() {
+    final s = state._shown;
+    if (s == null || !state.mounted) return false;
+    playTitle(state.context, state.ref, s.video);
+    return true;
+  }
+}
+
+/// 「首页片源」行：首页内容来自哪个片源，可以在这里换
+class _PickerShelf extends StatelessWidget {
+  const _PickerShelf({
+    required this.group,
+    required this.current,
+    required this.past,
+    required this.compact,
+  });
+
+  final FocusNode group;
+  final bool current;
+  final bool past;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final pad = compact ? 48.0 : SbSize.gutter;
+    return Focus(
+      focusNode: group,
+      canRequestFocus: false,
+      skipTraversal: true,
+      child: IgnorePointer(
+        ignoring: past,
+        child: AnimatedOpacity(
+          opacity: past ? 0 : 1,
+          duration: context.sbDur(const Duration(milliseconds: 300)),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                height: HomeShelfMetrics.titleHeight,
+                child: Padding(
+                  padding: EdgeInsets.only(left: pad),
+                  child: AnimatedOpacity(
+                    opacity: current ? 1 : .6,
+                    duration: context.sbDur(const Duration(milliseconds: 250)),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        Text('片源', style: SbText.rowTitle),
+                        const SizedBox(width: 14),
+                        Flexible(
+                          child: Text(
+                            '首页推荐来自这个片源，搜索仍会用到所有已启用的片源',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: SbText.sub,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: HomeShelfMetrics.titleGap),
+              SizedBox(
+                height: SbSize.button,
+                child: Padding(
+                  // 片源按钮自带 16 的左右留白
+                  padding: EdgeInsets.only(left: pad - 16),
+                  child: const Align(
+                    alignment: Alignment.centerLeft,
+                    child: IntrinsicWidth(child: HomeSourcePicker()),
+                  ),
+                ),
+              ),
+              const SizedBox(height: HomeShelfMetrics.bottom),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

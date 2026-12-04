@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../data/hot/hot_search_repository.dart';
 import '../../../data/models/video_item.dart';
 import '../../../data/models/site.dart';
 import '../../../data/models/video_list_result.dart';
@@ -24,6 +25,7 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
   Future<List<VideoItem>> build() async {
     // Progress is only meaningful while this search exists.
     ref.listen(searchProgressProvider, (_, _) {});
+    ref.listen(searchSiteStatusProvider, (_, _) {});
     ref.onDispose(() {
       _disposed = true;
       _cancelActiveSearch();
@@ -63,6 +65,10 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
         completed: 0,
         total: eligibleSites.length,
       );
+      ref.read(searchSiteStatusProvider.notifier).state = [
+        for (final site in eligibleSites)
+          SearchSiteStatus(key: site.key, name: site.name),
+      ];
       final sourceOrder = {
         for (var i = 0; i < eligibleSites.length; i++) eligibleSites[i].key: i,
       };
@@ -81,12 +87,14 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
           final index = nextIndex++;
           final site = eligibleSites[index];
           final token = tokens[index];
+          var timedOut = false;
           try {
             final result = await api
                 .search(site: site, keyword: trimmed, cancelToken: token)
                 .timeout(
                   _perSiteBudget,
                   onTimeout: () {
+                    timedOut = true;
                     token.cancel('搜索数据源超时');
                     return const VideoListResult(
                       items: [],
@@ -97,8 +105,14 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
                 );
             if (_disposed || generation != _generation) return;
             aggregator.addAll(result.items);
+            _setSiteState(
+              index,
+              timedOut ? SearchSiteState.timeout : SearchSiteState.done,
+              result.items.length,
+            );
           } catch (_) {
             if (_disposed || generation != _generation) return;
+            _setSiteState(index, SearchSiteState.failed, 0);
           }
           completed++;
           ref.read(searchProgressProvider.notifier).state = (
@@ -136,7 +150,18 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
     _generation++;
     _cancelActiveSearch();
     ref.read(searchProgressProvider.notifier).state = (completed: 0, total: 0);
+    ref.read(searchSiteStatusProvider.notifier).state = const [];
     state = const AsyncValue.data([]);
+  }
+
+  void _setSiteState(int index, SearchSiteState siteState, int count) {
+    final notifier = ref.read(searchSiteStatusProvider.notifier);
+    final list = notifier.state;
+    if (index >= list.length) return;
+    notifier.state = [
+      for (var i = 0; i < list.length; i++)
+        i == index ? list[i].copyWith(state: siteState, count: count) : list[i],
+    ];
   }
 
   /// First results appear immediately; later sources are coalesced so the
@@ -172,6 +197,39 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
   }
 }
 
+/// 单个站点在这次搜索里的状态
+enum SearchSiteState { waiting, done, timeout, failed }
+
+/// 搜索结果页逐个显示的站点进度（返回条数、检测中、超时）
+class SearchSiteStatus {
+  const SearchSiteStatus({
+    required this.key,
+    required this.name,
+    this.state = SearchSiteState.waiting,
+    this.count = 0,
+  });
+
+  final String key;
+  final String name;
+  final SearchSiteState state;
+
+  /// 这个站点返回的条数（合并前）
+  final int count;
+
+  bool get finished => state != SearchSiteState.waiting;
+
+  SearchSiteStatus copyWith({SearchSiteState? state, int? count}) =>
+      SearchSiteStatus(
+        key: key,
+        name: name,
+        state: state ?? this.state,
+        count: count ?? this.count,
+      );
+}
+
+final searchSiteStatusProvider =
+    StateProvider.autoDispose<List<SearchSiteStatus>>((ref) => const []);
+
 final searchProgressProvider =
     StateProvider.autoDispose<({int completed, int total})>(
       (ref) => (completed: 0, total: 0),
@@ -181,6 +239,20 @@ final searchProvider =
     AsyncNotifierProvider.autoDispose<SearchNotifier, List<VideoItem>>(
       SearchNotifier.new,
     );
+
+/// 搜索页输入的首字母和正在看结果的关键词。原型里是全局状态：切到别的分区
+/// 再回搜索页还在（本次运行内）。搜索页构建时写入、进入时读出，不需要通知。
+class SearchInputMemory {
+  String letters = '';
+  String? keyword;
+
+  /// 最新的那个搜索页：来回切分区时旧页面还在淡出，只让新页面写
+  Object? owner;
+}
+
+final searchInputMemoryProvider = Provider<SearchInputMemory>(
+  (ref) => SearchInputMemory(),
+);
 
 /// 搜索历史关键词列表
 final searchHistoryProvider = Provider<List<String>>((ref) {
@@ -206,4 +278,18 @@ final latestUpdatesProvider = FutureProvider.autoDispose<List<VideoItem>>((
   } catch (_) {
     return [];
   }
+});
+
+/// 热搜（「大家都在搜」）：豆瓣热门剧集和电影。取到后本次启动一直保留；
+/// 失败为空列表（搜索页退回到「最近更新」），下次进搜索页再试。
+final hotSearchRepositoryProvider = Provider<HotSearchRepository>(
+  (ref) => HotSearchRepository(ref.watch(dioProvider)),
+);
+
+final hotSearchProvider = FutureProvider.autoDispose<List<HotTitle>>((
+  ref,
+) async {
+  final list = await ref.watch(hotSearchRepositoryProvider).fetch();
+  if (list.isNotEmpty) ref.keepAlive();
+  return list;
 });

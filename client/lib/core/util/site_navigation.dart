@@ -3,12 +3,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../features/home/providers/categories_provider.dart';
+import '../../ui/overlays.dart';
 
 /// 跳转到视频详情页，统一处理「源已下架/未启用」情况。
 ///
-/// 旧实现 6 处用 `sites.firstWhere(...) catch (_) {}` 静默吞 `StateError`，
-/// 用户感受是「点不动」。本 helper 找不到源时弹 SnackBar 反馈，并提供
-/// 「去搜索」action 跨源回查同名内容。
+/// 找不到源时不静默失败：弹确认面板，可以去搜索页跨源搜同名片子
+/// （搜索是外壳里的一级页面，用 `go`）。
 ///
 /// 用于：history / favorites / search 最近更新 / home 卡片 / banner 播放等。
 Future<void> navigateToVideoDetail(
@@ -25,18 +25,17 @@ Future<void> navigateToVideoDetail(
   final matched = sites.where((s) => s.key == siteKey).toList();
   if (matched.isEmpty) {
     if (!context.mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('「$title」所在的片源已下架或未启用'),
-        duration: const Duration(seconds: 4),
-        action: SnackBarAction(
-          label: '去搜索',
-          onPressed: () => context.push('/search', extra: {'keyword': title}),
-        ),
-      ),
+    // 遥控器够不到 SnackBar 上的按钮：用确认面板问要不要去搜同名片子
+    final search = await showSbConfirm(
+      context,
+      title: '片源已下架或未启用',
+      lead: '「$title」所在的片源现在用不了，可以在其他片源里搜同名片子。',
+      confirmLabel: '去搜索',
+      from: context,
     );
+    if (search && context.mounted) {
+      context.go('/search', extra: {'keyword': title});
+    }
     return;
   }
 

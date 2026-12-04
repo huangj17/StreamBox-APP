@@ -47,8 +47,53 @@ void main() {
         liveTestRecommendation.url,
       );
       expect(LiveSourceCatalog.fromJson([]).subscriptions, isEmpty);
+      // 预置订阅都指定了能下载的节目单，M3U 头里的地址只作后备
+      expect(catalog.subscriptions.every((s) => s.epgUrls.length == 2), isTrue);
+      expect(
+        LiveSourceCatalog.fromJson(
+          catalog.toJson(),
+        ).subscriptions.first.epgUrls,
+        catalog.subscriptions.first.epgUrls,
+      );
     },
   );
+
+  test('节目单地址：可选、最多 5 个、去重，允许公网 HTTP，拒绝本机和私网', () {
+    Map<String, Object> withEpg(List<Object> epg) => {
+      ...row('one', 'https://feed.example/one.m3u'),
+      'epgUrls': epg,
+    };
+    final ok = LiveSourceCatalog.fromJson([
+      withEpg([
+        'http://epg.example:8000/e.xml',
+        'https://epg.example/e.xml.gz',
+        'http://epg.example:8000/e.xml',
+      ]),
+    ]).subscriptions.single;
+    expect(ok.epgUrls, [
+      'http://epg.example:8000/e.xml',
+      'https://epg.example/e.xml.gz',
+    ]);
+    expect(
+      LiveSourceCatalog.fromJson([
+        row('one', 'https://feed.example/one.m3u'),
+      ]).subscriptions.single.epgUrls,
+      isEmpty,
+    );
+    for (final bad in [
+      ['http://192.168.1.2/e.xml'],
+      ['http://127.0.0.1/e.xml'],
+      ['ftp://epg.example/e.xml'],
+      [1],
+      List.filled(6, 'https://epg.example/e.xml'),
+    ]) {
+      expect(
+        () => LiveSourceCatalog.fromJson([withEpg(bad)]),
+        throwsFormatException,
+        reason: '$bad',
+      );
+    }
+  });
   test(
     'Malformed catalogs reject the whole update, including disabled unsafe rows',
     () {

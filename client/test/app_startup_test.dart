@@ -3,7 +3,9 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
+import 'package:streambox/data/models/favorite_item.dart';
 import 'package:streambox/data/models/live_source_catalog.dart';
 import 'package:streambox/data/sources/source_parser.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
@@ -20,6 +22,13 @@ class _EmptySourceLibrary extends SourceLibraryNotifier {
   Future<void> restore() async {}
   @override
   void setForeground(bool foreground) {}
+}
+
+class _NoFavorites extends FavoriteStorage {
+  @override
+  List<FavoriteItem> getAll() => const [];
+  @override
+  bool isFavorited(String videoId, String siteKey) => false;
 }
 
 void main() {
@@ -39,6 +48,8 @@ void main() {
           overrides: [
             sourceLibraryProvider.overrideWith((_) => library),
             watchHistoryProvider.overrideWith((_) async => []),
+            // 首页主推区的收藏按钮在首帧就读收藏（真实应用在 main() 里注入）
+            favoriteStorageProvider.overrideWithValue(_NoFavorites()),
             liveStorageProvider.overrideWithValue(storage),
             liveRepositoryProvider.overrideWithValue(repository),
             appUpdateRepositoryProvider.overrideWithValue(updates),

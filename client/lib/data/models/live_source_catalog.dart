@@ -21,6 +21,7 @@ class LiveSourceCatalog {
       final url = row['url'];
       final enabled = row['isEnabled'] ?? true;
       final fallback = row['fallbackUrls'] ?? <String>[];
+      final epg = row['epgUrls'] ?? <String>[];
       if (id is! String ||
           !RegExp(r'^[a-zA-Z0-9_-]{1,80}$').hasMatch(id) ||
           name is! String ||
@@ -29,9 +30,11 @@ class LiveSourceCatalog {
           url is! String ||
           enabled is! bool ||
           fallback is! List ||
-          fallback.length > 5) {
+          fallback.length > 5 ||
+          epg is! List ||
+          epg.length > 5) {
         throw const FormatException(
-          '直播订阅需要有效的 id、name、url、isEnabled 和 fallbackUrls',
+          '直播订阅需要有效的 id、name、url、isEnabled、fallbackUrls 和 epgUrls',
         );
       }
       final uri = requireLiveCatalogUrl(url);
@@ -46,6 +49,12 @@ class LiveSourceCatalog {
           mirrors.add(mirror);
         }
       }
+      final guides = <String>[];
+      for (final value in epg) {
+        if (value is! String) throw const FormatException('节目单地址必须是字符串');
+        final guide = requireLiveEpgUrl(value).toString();
+        if (!guides.contains(guide)) guides.add(guide);
+      }
       result.add(
         LiveSubscription(
           id: id,
@@ -53,6 +62,7 @@ class LiveSourceCatalog {
           url: uri.toString(),
           isEnabled: enabled,
           fallbackUrls: List.unmodifiable(mirrors),
+          epgUrls: List.unmodifiable(guides),
         ),
       );
     }
@@ -61,6 +71,12 @@ class LiveSourceCatalog {
   List<Map<String, dynamic>> toJson() => [
     for (final item in subscriptions) item.toJson(),
   ];
+}
+
+/// 节目单地址：公网 HTTP(S)（国内不少节目单只有 HTTP），不能是本机或私网
+Uri requireLiveEpgUrl(String url) {
+  if (url.length > 2048) throw const FormatException('节目单地址过长');
+  return UrlPolicy.requireCatalogApiUrl(url);
 }
 
 Uri requireLiveCatalogUrl(String url) {

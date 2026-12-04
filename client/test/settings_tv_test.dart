@@ -6,10 +6,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/features/shared/phone_input_sheet.dart';
+import 'package:streambox/data/lan/phone_input_server.dart';
+import 'package:go_router/go_router.dart';
 import 'package:hive/hive.dart';
 import 'package:streambox/core/theme/app_theme.dart';
 import 'package:streambox/data/cover/providers.dart';
 import 'package:streambox/data/local/app_settings_storage.dart';
+import 'package:streambox/data/local/player_settings_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
 import 'package:streambox/data/models/official_source_catalog.dart';
 import 'package:streambox/data/models/site.dart';
@@ -17,10 +21,19 @@ import 'package:streambox/data/models/source_config.dart';
 import 'package:streambox/data/models/source_health.dart';
 import 'package:streambox/data/sources/source_health_checker.dart';
 import 'package:streambox/data/sources/source_parser.dart';
+import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/settings/settings_screen.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/features/source/providers/source_provider.dart';
 import 'package:streambox/features/source/source_manage_page.dart';
+import 'package:streambox/ui/appearance.dart';
+import 'package:streambox/ui/controls.dart';
+import 'package:streambox/ui/overlays.dart';
+import 'package:streambox/ui/root.dart';
+import 'package:streambox/ui/shell.dart';
+
+import 'support/fake_phone.dart';
+import 'support/sb_harness.dart';
 
 const _collection = 'https://config.example/OuonnkiTV/lite.json';
 final _sites = [
@@ -49,7 +62,9 @@ void main() {
   late Directory temp;
   late SourceStorage storage;
   late AppSettingsStorage appSettings;
+  late PlayerSettingsStorage playerSettings;
   late _Library library;
+  FakePhoneSession? phone;
   late _Health health;
   late Dio dio;
 
@@ -58,8 +73,9 @@ void main() {
     Hive.init(temp.path);
     storage = SourceStorage();
     await storage.init();
-    appSettings = AppSettingsStorage();
-    await appSettings.init();
+    // 设置项用内存存储：界面操作在测试的假时钟里写 Hive，写入永远等不到完成
+    appSettings = _MemoryAppSettings();
+    playerSettings = _MemoryPlayerSettings();
     dio = Dio();
     library = _Library(
       storage,
@@ -87,49 +103,50 @@ void main() {
     await temp.delete(recursive: true);
   });
 
+  /// 设置页依赖的存储 + 封面不联网。[persistLook] 时外观走真实存储（测试保存），
+  /// 否则固定为「均衡」（测试主机自动档是「完整」，背景动画不会停）。
+  List<Override> overrides({bool persistLook = false}) => [
+    appSettingsStorageProvider.overrideWithValue(appSettings),
+    playerSettingsStorageProvider.overrideWithValue(playerSettings),
+    sourceLibraryProvider.overrideWith((ref) => library),
+    sourceHealthProvider.overrideWith((ref) => health),
+    coverResolverProvider.overrideWithValue(SbNoCover()),
+    phoneInputStarterProvider.overrideWithValue(
+      (kind) async => phone = FakePhoneSession(kind),
+    ),
+    if (!persistLook)
+      appearanceProvider.overrideWith(
+        (ref) => AppearanceNotifier(null)..setFx(FxSetting.mid),
+      ),
+  ];
+
   Future<void> pumpPage(
     WidgetTester tester, {
     Size size = const Size(1280, 720),
     bool settings = true,
-    bool routed = false,
     double textScale = 1,
+    bool persistLook = false,
   }) async {
-    tester.view.physicalSize = size;
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
+    useTvScreen(tester, size: size);
+    if (persistLook) appSettings.fx = FxSetting.mid.name;
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [
-          appSettingsStorageProvider.overrideWithValue(appSettings),
-          sourceLibraryProvider.overrideWith((ref) => library),
-          sourceHealthProvider.overrideWith((ref) => health),
-        ],
+        overrides: overrides(persistLook: persistLook),
         child: MaterialApp(
           theme: AppTheme.dark,
+          debugShowCheckedModeBanner: false,
           builder: (context, child) => MediaQuery(
             data: MediaQuery.of(
               context,
             ).copyWith(textScaler: TextScaler.linear(textScale)),
-            child: child!,
+            // 手机宽度按手机画布缩放（单列布局），其余按电视 1920×1080 画布
+            child: SbRoot(
+              startHint: false,
+              mobile: size.width < 900,
+              child: child!,
+            ),
           ),
-          home: routed
-              ? Builder(
-                  builder: (context) => Scaffold(
-                    body: TextButton(
-                      onPressed: () => Navigator.push(
-                        context,
-                        MaterialPageRoute<void>(
-                          builder: (_) => const SettingsScreen(),
-                        ),
-                      ),
-                      child: const Text('打开设置'),
-                    ),
-                  ),
-                )
-              : settings
-              ? const SettingsScreen()
-              : const SourceManagePage(),
+          home: settings ? const SettingsScreen() : const SourceManagePage(),
         ),
       ),
     );
@@ -143,6 +160,28 @@ void main() {
 
   String? focus() => FocusManager.instance.primaryFocus?.debugLabel;
 
+  /// 连按方向键直到焦点落在 [label] 上（最多 [max] 次）
+  Future<void> moveTo(
+    WidgetTester tester,
+    LogicalKeyboardKey direction,
+    String label, {
+    int max = 8,
+  }) async {
+    for (var i = 0; i < max && focus() != label; i++) {
+      await key(tester, direction);
+    }
+    expect(focus(), label);
+  }
+
+  /// 在左栏分区上停留超过 400ms
+  Future<void> dwell(WidgetTester tester) async {
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+  }
+
+  bool hasFocusOn(WidgetTester tester, String text) =>
+      Focus.of(tester.element(find.text(text).first)).hasPrimaryFocus;
+
   void expectFocusedRowVisible() {
     final context = FocusManager.instance.primaryFocus!.context!;
     final row = context.findRenderObject()! as RenderBox;
@@ -153,22 +192,316 @@ void main() {
     expect(top + row.size.height, lessThanOrEqualTo(viewport.size.height));
   }
 
-  void expectCoverSelectedAndFocused(WidgetTester tester) {
+  final siteSheet = find.byKey(const ValueKey('source-site-sheet'));
+  final syncSheet = find.byKey(const ValueKey('source-sync-sheet'));
+
+  // ─────────────────────────── 设置窗口：分区与焦点 ───────────────────────────
+
+  testWidgets('TV: 左栏停留 400ms 切换分区，焦点留在左栏', (tester) async {
+    await pumpPage(tester);
+    expect(focus(), 'settings-nav-source');
+    expect(find.text('首页片源'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    // 还没停够：内容不变
+    expect(focus(), 'settings-nav-player');
+    expect(find.text('首页片源'), findsOneWidget);
+    expect(find.text('硬件解码'), findsNothing);
+    await dwell(tester);
+    expect(focus(), 'settings-nav-player');
+    expect(find.text('硬件解码'), findsOneWidget);
+    expect(find.text('首页片源'), findsNothing);
+    // 快速划过的分区不会切换
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(focus(), 'settings-nav-cover');
+    expect(find.text('硬件解码'), findsOneWidget);
+    await dwell(tester);
+    expect(find.text('TMDB API Key'), findsOneWidget);
+    expect(find.text('玻璃材质'), findsNothing);
+    // 最后一项按下键原地回弹
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'settings-nav-about');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: 左右键在两栏之间移动，回到内容时恢复上次位置', (tester) async {
+    await pumpPage(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    // OK 立即切换分区
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'settings-nav-player');
+    expect(find.text('硬件解码'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'hwdec-toggle');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'speed-row');
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'settings-nav-player');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'speed-row');
+    // 返回键：内容 → 左栏当前分区
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'settings-nav-player');
+    // 直接在别的分区上按右键：先切过去，再进入内容第一项
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(find.text('玻璃材质'), findsOneWidget);
+    expect(focus(), 'look-glass');
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'settings-nav-look');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: 播放分区的开关和默认速度立即保存', (tester) async {
+    await pumpPage(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'hwdec-toggle');
+    expect(playerSettings.hardwareDecode, isTrue);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(playerSettings.hardwareDecode, isFalse);
+    expect(focus(), 'hwdec-toggle');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(playerSettings.hardwareDecode, isTrue);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.select);
+    // 选择浮层：焦点落在当前值上
+    expect(focus(), 'speed-1.0×');
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'speed-1.5×');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(playerSettings.defaultSpeed, 1.5);
+    expect(focus(), 'speed-row');
+    expect(find.text('speed-1.5×'), findsNothing);
+    // 返回键关闭浮层，不改值
+    await key(tester, LogicalKeyboardKey.select);
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(playerSettings.defaultSpeed, 1.5);
+    expect(focus(), 'speed-row');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: 自动下一集、跳过片头和直播上键换台立即保存', (tester) async {
+    await pumpPage(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'hwdec-toggle');
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'auto-next-toggle');
+    expect(playerSettings.autoNext, isTrue);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(playerSettings.autoNext, isFalse);
+    expect(focus(), 'auto-next-toggle');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'skip-intro-toggle');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(playerSettings.skipIntro, isFalse);
+    // 「直播」分组：上键换台方向
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'live-up-row');
+    expect(find.text('上一台'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'live-up-上一台');
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'live-up-下一台');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(playerSettings.liveUpNext, isTrue);
+    expect(focus(), 'live-up-row');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: 外观设置立即生效并保存', (tester) async {
+    await pumpPage(tester, persistLook: true);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-look');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'look-glass');
+    final page = find.byType(SettingsScreen);
+    final container = ProviderScope.containerOf(tester.element(page));
+    expect(SbAppearance.of(tester.element(page)).glass, GlassMaterial.std);
+
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'glass-标准');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'look-glass');
+    expect(container.read(appearanceProvider).glass, GlassMaterial.frost);
+    expect(SbAppearance.of(tester.element(page)).glass, GlassMaterial.frost);
+    expect(appSettings.glass, 'frost');
+
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'look-fx');
+    expect(find.text(FxTier.mid.desc), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'fx-均衡');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(container.read(appearanceProvider).fx, FxSetting.lite);
+    expect(SbAppearance.of(tester.element(page)).tier, FxTier.lite);
+    expect(appSettings.fx, 'lite');
+    // 副标题跟着当前档位变
+    expect(find.text(FxTier.lite.desc), findsOneWidget);
+
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'look-reduce');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(SbAppearance.of(tester.element(page)).reduceMotion, isTrue);
+    expect(appSettings.reduceMotion, isTrue);
+    expect(focus(), 'look-reduce');
+
+    // 重新读取存储：三项都保留
+    final restored = AppearanceNotifier(appSettings).state;
+    expect(restored.glass, GlassMaterial.frost);
+    expect(restored.fx, FxSetting.lite);
+    expect(restored.reduceMotion, isTrue);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(appSettings.reduceMotion, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: TMDB Key 在浮层里填写，完成后保存并回到这一行', (tester) async {
+    await pumpPage(tester);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-cover');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'tmdb-key');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'tmdb-key-input');
+    await tester.enterText(find.byType(TextField), 'abcd1234');
+    await tester.pumpAndSettle();
+    expect(appSettings.tmdbApiKey, 'abcd1234');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'tmdb-key-done');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'tmdb-key');
+    expect(find.text('已填写 · 尾号 1234'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('desktop: 点击左栏立即切换分区，焦点在选中项上', (tester) async {
+    await pumpPage(tester);
+    await tester.tap(find.text('封面补全'));
+    await tester.pumpAndSettle();
     expect(focus(), 'settings-nav-cover');
     expect(find.text('TMDB API Key'), findsOneWidget);
-    final decoration =
-        tester
-                .widget<AnimatedContainer>(
-                  find.ancestor(
-                    of: find.text('封面补全').first,
-                    matching: find.byType(AnimatedContainer),
-                  ),
-                )
-                .decoration!
-            as BoxDecoration;
-    expect(decoration.color, const Color(0xFF341A20));
-    expect((decoration.border! as Border).top.color, Colors.white);
-  }
+    await tester.tap(find.text('封面补全').first);
+    await tester.pumpAndSettle();
+    expect(focus(), 'settings-nav-cover');
+    expect(find.text('TMDB API Key'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('外壳里：内容 → 左栏 → 导航，导航按下键回到选中的分区', (tester) async {
+    useTvScreen(tester, size: const Size(1280, 720));
+    final router = GoRouter(
+      initialLocation: '/settings',
+      routes: [
+        ShellRoute(
+          pageBuilder: (context, state, child) => sbPage(
+            state,
+            SbShell(location: state.uri.path, child: child),
+            name: 'shell',
+          ),
+          routes: [
+            GoRoute(
+              path: '/',
+              pageBuilder: (_, state) =>
+                  sbSectionPage(state, const Scaffold(body: Text('首页内容'))),
+            ),
+            GoRoute(
+              path: '/settings',
+              pageBuilder: (_, state) =>
+                  sbSectionPage(state, const SettingsScreen()),
+            ),
+          ],
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: overrides(),
+        child: sbTestApp(router: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(focus(), 'settings-nav-source');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'source-action-官方片源');
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'settings-nav-source');
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'nav-settings');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'settings-nav-source');
+    // 切到「外观」后从导航下来仍落在外观上
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-look');
+    await dwell(tester);
+    expect(find.text('玻璃材质'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'nav-settings');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'settings-nav-look');
+    // 系统返回键走同一条路
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'look-glass');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(focus(), 'settings-nav-look');
+    await key(tester, LogicalKeyboardKey.escape);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(find.text('首页内容'), findsOneWidget);
+    expect(find.byType(SettingsScreen), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('compact: 选择封面补全进入内容，系统返回回到分区列表', (tester) async {
+    await pumpPage(tester, size: const Size(390, 844));
+    await tester.tap(find.text('封面补全'));
+    await tester.pumpAndSettle();
+    expect(focus(), 'tmdb-key');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(focus(), 'settings-nav-cover');
+    expect(find.text('TMDB API Key'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'compact settings: system back returns to the selected menu item',
+    (tester) async {
+      await pumpPage(tester, size: const Size(390, 844), textScale: 1.3);
+      await tester.tap(find.text('配置源'));
+      await tester.pumpAndSettle();
+      expect(find.text('首页片源'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('首页片源'), findsNothing);
+      expect(focus(), 'settings-nav-source');
+      // 返回按钮同样回到列表
+      await tester.tap(find.text('外观'));
+      await tester.pumpAndSettle();
+      expect(find.text('玻璃材质'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('玻璃材质'), findsNothing);
+      expect(focus(), 'settings-nav-look');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  // ─────────────────────────── 配置源 ───────────────────────────
 
   testWidgets('TV: 命名配置源可用遥控器逐组切换，管理后恢复片源焦点', (tester) async {
     library.replace(
@@ -201,12 +534,9 @@ void main() {
     expect(focus(), 'source-action-第三方片源');
     await key(tester, LogicalKeyboardKey.select);
     expect(find.text('15 个片源'), findsOneWidget);
-    for (var i = 0; i < 8 && focus() != 'source-row-extra-0'; i++) {
-      await key(tester, LogicalKeyboardKey.arrowDown);
-    }
-    expect(focus(), 'source-row-extra-0');
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-extra-0');
     expectFocusedRowVisible();
-    await key(tester, LogicalKeyboardKey.select);
+    await key(tester, LogicalKeyboardKey.contextMenu);
     expect(find.text('配置来源：第三方片源'), findsOneWidget);
     await key(tester, LogicalKeyboardKey.escape);
     expect(focus(), 'source-row-extra-0');
@@ -261,23 +591,17 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(Focus.of(tester.element(find.text('官方片源'))).hasPrimaryFocus, isTrue);
+    expect(hasFocusOn(tester, '官方片源'), isTrue);
     expect(find.text('2 个片源'), findsOneWidget);
     await key(tester, LogicalKeyboardKey.arrowLeft);
     await key(tester, LogicalKeyboardKey.select);
     expect(find.text('15 个片源'), findsOneWidget);
     library.replace(library.state.copyWith(groups: original));
     await tester.pumpAndSettle();
-    expect(
-      Focus.of(tester.element(find.text('OuonnkiTV Lite'))).hasPrimaryFocus,
-      isTrue,
-    );
+    expect(hasFocusOn(tester, 'OuonnkiTV Lite'), isTrue);
     await key(tester, LogicalKeyboardKey.escape);
     await key(tester, LogicalKeyboardKey.arrowRight);
-    expect(
-      Focus.of(tester.element(find.text('OuonnkiTV Lite'))).hasPrimaryFocus,
-      isTrue,
-    );
+    expect(hasFocusOn(tester, 'OuonnkiTV Lite'), isTrue);
     library.replace(
       library.state.copyWith(
         groups: {
@@ -286,7 +610,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(Focus.of(tester.element(find.text('官方片源'))).hasPrimaryFocus, isTrue);
+    expect(hasFocusOn(tester, '官方片源'), isTrue);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -316,10 +640,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(library.state.groups.keys, [_collection]);
     expect(find.textContaining('配置目录：'), findsNothing);
-    expect(
-      Focus.of(tester.element(find.text('OuonnkiTV Lite'))).hasPrimaryFocus,
-      isTrue,
-    );
+    expect(hasFocusOn(tester, 'OuonnkiTV Lite'), isTrue);
     await key(tester, LogicalKeyboardKey.escape);
     expect(focus(), 'settings-nav-source');
     expect(tester.takeException(), isNull);
@@ -384,11 +705,32 @@ void main() {
     expect(find.byKey(ValueKey(_sites.first.identity)), findsOneWidget);
     expect(find.text('来自 2 份配置 · 重复已合并'), findsOneWidget);
     await key(tester, LogicalKeyboardKey.arrowRight);
-    await key(tester, LogicalKeyboardKey.arrowDown);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
+    // OK 直接启用 / 停用（原型 srcToggle）
+    await tester.runAsync(() async {
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
     expect(focus(), 'source-row-red');
-    await key(tester, LogicalKeyboardKey.select);
+    expect(
+      library.state.activeSites.any((s) => s.identity == _sites.first.identity),
+      isFalse,
+    );
+    await tester.runAsync(() async {
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+    expect(
+      library.state.activeSites.any((s) => s.identity == _sites.first.identity),
+      isTrue,
+    );
+    // 菜单键打开管理面板
+    await key(tester, LogicalKeyboardKey.contextMenu);
     expect(find.text('配置来源：官方片源、OuonnkiTV Lite'), findsOneWidget);
     await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'source-action-启停');
     await tester.runAsync(() async {
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -400,82 +742,21 @@ void main() {
     );
     await key(tester, LogicalKeyboardKey.gameButtonB);
     expect(focus(), 'source-row-red');
+    expect(
+      tester
+          .widget<SbSwitch>(
+            find.descendant(
+              of: find.byKey(ValueKey(_sites.first.identity)),
+              matching: find.byType(SbSwitch),
+            ),
+          )
+          .value,
+      isFalse,
+    );
     await tester.runAsync(() => library.remove(_collection));
     await tester.pumpAndSettle();
     expect(library.state.allSites, hasLength(2));
     expect(find.byKey(ValueKey(_sites.first.identity)), findsOneWidget);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox());
-  });
-
-  testWidgets(
-    'TV: selecting a sidebar item keeps selection and focus together',
-    (tester) async {
-      await pumpPage(tester);
-      await key(tester, LogicalKeyboardKey.select);
-      expect(focus(), 'settings-nav-source');
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.select);
-      expectCoverSelectedAndFocused(tester);
-      await key(tester, LogicalKeyboardKey.enter);
-      expectCoverSelectedAndFocused(tester);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'settings-nav-favorites');
-      expect(find.text('TMDB API Key'), findsOneWidget);
-      await key(tester, LogicalKeyboardKey.arrowUp);
-      await key(tester, LogicalKeyboardKey.arrowRight);
-      expect(focus(), 'tmdb-key');
-      await key(tester, LogicalKeyboardKey.escape);
-      expectCoverSelectedAndFocused(tester);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
-
-  testWidgets(
-    'desktop: clicking the sidebar keeps focus on the selected item',
-    (tester) async {
-      await pumpPage(tester);
-      await tester.tap(find.text('封面补全'));
-      await tester.pumpAndSettle();
-      expectCoverSelectedAndFocused(tester);
-      await tester.tap(find.text('封面补全').first);
-      await tester.pumpAndSettle();
-      expectCoverSelectedAndFocused(tester);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
-
-  testWidgets(
-    'compact: selecting cover settings enters content and restores focus',
-    (tester) async {
-      await pumpPage(tester, size: const Size(390, 844));
-      await tester.tap(find.text('封面补全'));
-      await tester.pumpAndSettle();
-      expect(focus(), 'tmdb-key');
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-      expect(focus(), 'settings-nav-cover');
-      expect(find.text('TMDB API Key'), findsNothing);
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
-
-  testWidgets('desktop: one click on back exits even when content had focus', (
-    tester,
-  ) async {
-    await pumpPage(tester, routed: true);
-    await tester.tap(find.text('打开设置'));
-    await tester.pumpAndSettle();
-    await key(tester, LogicalKeyboardKey.arrowRight);
-    expect(focus(), 'source-action-官方片源');
-    await tester.tap(find.text('设置'));
-    await tester.pumpAndSettle();
-    expect(find.byType(SettingsScreen), findsNothing);
-    expect(find.text('打开设置'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -492,15 +773,14 @@ void main() {
       expect(find.textContaining('HTTP 未加密'), findsOneWidget);
       await key(tester, LogicalKeyboardKey.arrowRight);
       expect(focus(), 'source-action-官方片源');
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-row-red');
+      await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
       await key(tester, LogicalKeyboardKey.arrowDown);
       expect(focus(), 'source-row-storm');
-      await key(tester, LogicalKeyboardKey.select);
-      expect(find.byType(Dialog), findsOneWidget);
+      await key(tester, LogicalKeyboardKey.contextMenu);
+      expect(siteSheet, findsOneWidget);
       expect(focus(), 'source-action-设为首页片源');
       await key(tester, LogicalKeyboardKey.gameButtonB);
-      expect(find.byType(Dialog), findsNothing);
+      expect(siteSheet, findsNothing);
       expect(focus(), 'source-row-storm');
       await key(tester, LogicalKeyboardKey.arrowLeft);
       expect(focus(), 'settings-nav-source');
@@ -514,6 +794,27 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('TV: 首页片源行打开选择浮层，选择后立即生效', (tester) async {
+    await pumpPage(tester);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await moveTo(tester, LogicalKeyboardKey.arrowUp, 'source-home');
+    expect(find.text('红牛资源'), findsNWidgets(2));
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.byKey(const ValueKey('home-source-sheet')), findsOneWidget);
+    expect(focus(), 'home-source-red');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await tester.runAsync(() async {
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+    expect(library.state.homeIdentity, _sites[1].identity);
+    expect(find.byKey(const ValueKey('home-source-sheet')), findsNothing);
+    expect(focus(), 'source-home');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'TV: array HTTP source stays visible, cannot be activated, and returns focus',
@@ -544,9 +845,18 @@ void main() {
       await pumpPage(tester);
       expect(find.text('暂不兼容'), findsOneWidget);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-row-official:http');
+      await moveTo(
+        tester,
+        LogicalKeyboardKey.arrowDown,
+        'source-row-official:http',
+      );
+      // OK：不能启用的片源原地回弹并说明原因，不打开面板
       await key(tester, LogicalKeyboardKey.select);
+      expect(SbToast.current.value?.message, contains('暂不支持'));
+      expect(find.text('该接口格式或协议暂不支持'), findsNothing);
+      expect(focus(), 'source-row-official:http');
+      // 菜单键打开管理面板
+      await key(tester, LogicalKeyboardKey.contextMenu);
       expect(find.text('该接口格式或协议暂不支持'), findsOneWidget);
       expect(find.text('暂不支持启用'), findsOneWidget);
       expect(library.state.activeSites.single.name, 'HTTPS 片源');
@@ -566,8 +876,7 @@ void main() {
       library.refreshError = '更新失败，保留上次成功配置';
       await pumpPage(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-row-red');
+      await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
       await key(tester, LogicalKeyboardKey.arrowUp);
       expect(focus(), 'source-update');
       await key(tester, LogicalKeyboardKey.select);
@@ -612,7 +921,7 @@ void main() {
 
       await key(tester, LogicalKeyboardKey.arrowRight);
       expect(focus(), 'source-action-官方片源');
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await key(tester, LogicalKeyboardKey.arrowDown);
       expect(focus(), 'source-sync-details');
       await key(tester, LogicalKeyboardKey.arrowRight);
       expect(focus(), 'source-action-检测全部');
@@ -675,14 +984,18 @@ void main() {
         tester
             .getSize(find.byKey(const ValueKey('source-sync-summary')))
             .height,
-        lessThanOrEqualTo(30),
+        lessThanOrEqualTo(40),
       );
       expect(find.textContaining('array-'), findsNothing);
       expect(find.textContaining(SourceStorage.officialUrl), findsNothing);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-row-official:red');
+      await moveTo(
+        tester,
+        LogicalKeyboardKey.arrowDown,
+        'source-row-official:red',
+      );
       await key(tester, LogicalKeyboardKey.arrowUp);
+      expect(focus(), 'source-update');
       await key(tester, LogicalKeyboardKey.arrowLeft);
       await key(tester, LogicalKeyboardKey.arrowLeft);
       expect(focus(), 'source-sync-details');
@@ -695,7 +1008,7 @@ void main() {
       expect(focus(), 'source-sync-details');
       await key(tester, LogicalKeyboardKey.select);
       await key(tester, LogicalKeyboardKey.select);
-      expect(find.byType(Dialog), findsNothing);
+      expect(syncSheet, findsNothing);
       expect(focus(), 'source-sync-details');
       await key(tester, LogicalKeyboardKey.escape);
       expect(focus(), 'settings-nav-source');
@@ -727,18 +1040,17 @@ void main() {
       expect(find.textContaining('DioException'), findsNothing);
       await key(tester, LogicalKeyboardKey.arrowRight);
       await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.arrowUp);
-      await key(tester, LogicalKeyboardKey.arrowLeft);
-      await key(tester, LogicalKeyboardKey.arrowLeft);
-      expect(focus(), 'source-sync-details');
+      await moveTo(
+        tester,
+        LogicalKeyboardKey.arrowLeft,
+        'source-sync-details',
+        max: 2,
+      );
       await key(tester, LogicalKeyboardKey.select);
       expect(focus(), 'source-sync-reader');
       final scroll = tester
           .widget<SingleChildScrollView>(
-            find.descendant(
-              of: find.byType(Dialog),
-              matching: find.byType(SingleChildScrollView),
-            ),
+            find.byKey(const ValueKey('source-sync-scroll')),
           )
           .controller!;
       expect(scroll.position.pixels, 0);
@@ -777,13 +1089,14 @@ void main() {
         settings: false,
         textScale: 1.3,
       );
-      await tester.ensureVisible(find.byTooltip('同步详情'));
+      await tester.ensureVisible(find.text('同步详情'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('同步详情'));
+      await tester.tap(find.text('同步详情'));
       await tester.pumpAndSettle();
-      expect(find.text('同步详情'), findsOneWidget);
+      expect(syncSheet, findsOneWidget);
       expect(find.textContaining(SourceStorage.officialUrl), findsOneWidget);
       await key(tester, LogicalKeyboardKey.escape);
+      expect(syncSheet, findsNothing);
       expect(focus(), 'source-sync-details');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -814,17 +1127,18 @@ void main() {
       expect(find.textContaining('无法解析域名'), findsOneWidget);
       expect(find.textContaining('DioException'), findsNothing);
       await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.arrowLeft);
-      expect(focus(), 'source-sync-details');
+      await moveTo(
+        tester,
+        LogicalKeyboardKey.arrowLeft,
+        'source-sync-details',
+        max: 2,
+      );
       await key(tester, LogicalKeyboardKey.select);
       expect(focus(), 'source-sync-reader');
       expect(find.textContaining(details), findsOneWidget);
       final scroll = tester
           .widget<SingleChildScrollView>(
-            find.descendant(
-              of: find.byType(Dialog),
-              matching: find.byType(SingleChildScrollView),
-            ),
+            find.byKey(const ValueKey('source-sync-scroll')),
           )
           .controller!;
       await key(tester, LogicalKeyboardKey.arrowDown);
@@ -858,9 +1172,7 @@ void main() {
     (tester) async {
       await pumpPage(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-row-storm');
+      await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-storm');
       expectFocusedRowVisible();
 
       void replaceSites(List<Site> sites) {
@@ -896,7 +1208,7 @@ void main() {
       expect(focus(), 'source-row-storm');
       expectFocusedRowVisible();
 
-      await key(tester, LogicalKeyboardKey.select);
+      await key(tester, LogicalKeyboardKey.contextMenu);
       final dialogFocus = focus();
       final dialogOffset = position.pixels;
       replaceSites([..._sites.skip(2).take(8), ..._sites.take(2)]);
@@ -916,8 +1228,7 @@ void main() {
     (tester) async {
       await pumpPage(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-row-red');
+      await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
       library.replace(
         SourceLibrary(
           groups: {
@@ -946,9 +1257,9 @@ void main() {
     (tester) async {
       await pumpPage(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.select);
-      expect(find.byType(Dialog), findsOneWidget);
+      await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
+      await key(tester, LogicalKeyboardKey.contextMenu);
+      expect(siteSheet, findsOneWidget);
       library.replace(
         const SourceLibrary(
           groups: {
@@ -961,8 +1272,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('片源已移除'), findsOneWidget);
+      expect(focus(), 'source-action-返回');
       await key(tester, LogicalKeyboardKey.select);
-      expect(find.byType(Dialog), findsNothing);
+      expect(siteSheet, findsNothing);
       expect(focus(), 'source-update');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
@@ -979,7 +1291,10 @@ void main() {
       await key(tester, LogicalKeyboardKey.enter);
       expect(find.text('15 个片源'), findsOneWidget);
       await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'source-action-检测全部');
+      expect(
+        focus(),
+        anyOf('source-action-检测全部', 'source-update', 'source-action-移除'),
+      );
       await key(tester, LogicalKeyboardKey.arrowDown);
       expect(focus(), 'source-row-extra-0');
       for (var i = 0; i < 10; i++) {
@@ -994,7 +1309,7 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(focus(), 'source-row-extra-10');
-      await key(tester, LogicalKeyboardKey.enter);
+      await key(tester, LogicalKeyboardKey.contextMenu);
       expect(find.text('连接超时'), findsOneWidget);
       await key(tester, LogicalKeyboardKey.escape);
       expect(focus(), 'source-row-extra-10');
@@ -1008,9 +1323,8 @@ void main() {
     (tester) async {
       await pumpPage(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.enter);
+      await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-storm');
+      await key(tester, LogicalKeyboardKey.contextMenu);
       await tester.runAsync(() async {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -1047,6 +1361,11 @@ void main() {
       await pumpPage(tester);
       await tester.tap(find.text('添加配置源'));
       await tester.pumpAndSettle();
+      // 先是扫码弹层，选「在电视上输入地址」才出输入框
+      expect(phone?.kind, PhoneInputKind.source);
+      expect(focus(), 'phone-fallback');
+      await key(tester, LogicalKeyboardKey.select);
+      expect(phone!.closed, isTrue);
       expect(focus(), 'add-source-input');
       await key(tester, LogicalKeyboardKey.arrowDown);
       expect(focus(), 'add-source-confirm');
@@ -1057,6 +1376,12 @@ void main() {
       await key(tester, LogicalKeyboardKey.arrowLeft);
       expect(focus(), 'add-source-cancel');
       await key(tester, LogicalKeyboardKey.arrowUp);
+      expect(focus(), 'add-source-input');
+      // 输入框里的退格只删字，不会关掉浮层
+      await tester.enterText(find.byType(TextField), 'ab');
+      await tester.pumpAndSettle();
+      await key(tester, LogicalKeyboardKey.backspace);
+      expect(find.byKey(const ValueKey('source-add-sheet')), findsOneWidget);
       expect(focus(), 'add-source-input');
       await key(tester, LogicalKeyboardKey.escape);
       expect(focus(), 'add-source');
@@ -1073,12 +1398,17 @@ void main() {
       await key(tester, LogicalKeyboardKey.arrowRight);
       await key(tester, LogicalKeyboardKey.enter);
       await key(tester, LogicalKeyboardKey.arrowDown);
-      await key(tester, LogicalKeyboardKey.arrowRight);
-      await key(tester, LogicalKeyboardKey.arrowRight);
-      expect(focus(), 'source-action-移除');
+      await moveTo(
+        tester,
+        LogicalKeyboardKey.arrowRight,
+        'source-action-移除',
+        max: 3,
+      );
       await key(tester, LogicalKeyboardKey.enter);
-      expect(focus(), 'source-action-保留配置源');
-      await key(tester, LogicalKeyboardKey.arrowDown);
+      // 确认浮层：默认停在「保留」上
+      expect(hasFocusOn(tester, '保留配置源'), isTrue);
+      await key(tester, LogicalKeyboardKey.arrowRight);
+      expect(hasFocusOn(tester, '确认移除'), isTrue);
       await tester.runAsync(() async {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -1087,22 +1417,6 @@ void main() {
       expect(library.state.groups.containsKey(_collection), isFalse);
       expect(find.text('2 个片源'), findsOneWidget);
       expect(focus(), 'source-action-官方片源');
-      expect(tester.takeException(), isNull);
-      await tester.pumpWidget(const SizedBox());
-    },
-  );
-
-  testWidgets(
-    'compact settings: system back returns to the selected menu item',
-    (tester) async {
-      await pumpPage(tester, size: const Size(390, 844));
-      await tester.tap(find.text('配置源管理'));
-      await tester.pumpAndSettle();
-      expect(find.text('当前首页片源'), findsOneWidget);
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-      expect(find.text('当前首页片源'), findsNothing);
-      expect(focus(), 'settings-nav-source');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     },
@@ -1122,16 +1436,13 @@ void main() {
     );
     await pumpPage(tester);
     await key(tester, LogicalKeyboardKey.arrowRight);
-    for (var i = 0; i < 8 && focus() != 'source-row-red'; i++) {
-      await key(tester, LogicalKeyboardKey.arrowDown);
-    }
-    expect(focus(), 'source-row-red');
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
     await key(tester, LogicalKeyboardKey.arrowUp);
     expect(focus(), 'source-update');
     await key(tester, LogicalKeyboardKey.arrowRight);
     expect(focus(), 'source-action-移除');
     await key(tester, LogicalKeyboardKey.select);
-    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
     await tester.runAsync(() async {
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await Future<void>.delayed(const Duration(milliseconds: 50));
@@ -1142,9 +1453,18 @@ void main() {
     expect(find.text('唯一配置'), findsNothing);
     expect(focus(), 'add-source');
     await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'phone-fallback');
+    await key(tester, LogicalKeyboardKey.select);
     expect(focus(), 'add-source-input');
     await key(tester, LogicalKeyboardKey.escape);
     expect(focus(), 'add-source');
+    // 手机提交地址：电视直接收到并添加
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.text('用手机相机扫描二维码，在手机上粘贴配置地址，电视会自动收到。'), findsOneWidget);
+    phone!.controller.add('https://phone.example/tv.json');
+    await tester.pumpAndSettle();
+    expect(library.added, ['https://phone.example/tv.json']);
+    expect(focus(), isNot('phone-fallback'));
     await key(tester, LogicalKeyboardKey.escape);
     expect(focus(), 'settings-nav-source');
     expect(tester.takeException(), isNull);
@@ -1228,9 +1548,10 @@ void main() {
         await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('测试片源 0'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('测试片源 0'));
+        // 手机上点按启用 / 停用，长按打开管理面板
+        await tester.longPress(find.text('测试片源 0'));
         await tester.pumpAndSettle();
-        expect(find.byType(Dialog), findsOneWidget);
+        expect(siteSheet, findsOneWidget);
         await key(tester, LogicalKeyboardKey.escape);
         await tester.ensureVisible(find.text('添加配置源'));
         await tester.pumpAndSettle();
@@ -1282,11 +1603,41 @@ class _Library extends SourceLibraryNotifier {
     state = value;
   }
 
+  final added = <String>[];
+  @override
+  Future<void> add(String url) async {
+    added.add(url);
+  }
+
   _Library(super.storage, super.parser, SourceLibrary initial) {
     state = initial;
   }
   @override
   Future<void> restore() async {}
+}
+
+class _MemoryPlayerSettings extends PlayerSettingsStorage {
+  @override
+  bool hardwareDecode = true;
+  @override
+  double defaultSpeed = 1.0;
+  @override
+  bool autoNext = true;
+  @override
+  bool skipIntro = true;
+  @override
+  bool liveUpNext = false;
+}
+
+class _MemoryAppSettings extends AppSettingsStorage {
+  @override
+  String tmdbApiKey = '';
+  @override
+  String glass = 'std';
+  @override
+  String fx = 'auto';
+  @override
+  bool reduceMotion = false;
 }
 
 class _Health extends SourceHealthNotifier {

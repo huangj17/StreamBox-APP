@@ -35,6 +35,7 @@ dependencies:
   xml: ^6.6.1
   # 播放期间保持屏幕常亮，防止 TV（尤其酷开）触发屏保后杀掉 App
   wakelock_plus: ^1.2.8
+  qr_flutter: ^4.1.0
 
 dev_dependencies:
   flutter_test:

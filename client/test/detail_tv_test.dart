@@ -1,0 +1,670 @@
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:streambox/core/theme/app_theme.dart';
+import 'package:streambox/data/local/favorite_storage.dart';
+import 'package:streambox/data/local/history_storage.dart';
+import 'package:streambox/data/models/cms_video_detail.dart';
+import 'package:streambox/data/models/favorite_item.dart';
+import 'package:streambox/data/models/playback_resume.dart';
+import 'package:streambox/data/models/site.dart';
+import 'package:streambox/data/models/video_item.dart';
+import 'package:streambox/data/models/video_list_result.dart';
+import 'package:streambox/data/models/watch_history.dart';
+import 'package:streambox/data/sources/cms_api.dart';
+import 'package:streambox/features/detail/detail_screen.dart';
+import 'package:streambox/features/detail/providers/cross_site_provider.dart';
+import 'package:streambox/features/detail/providers/detail_provider.dart';
+import 'package:streambox/features/detail/providers/similar_provider.dart';
+import 'package:streambox/features/detail/widgets/detail_widgets.dart';
+import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/ui/root.dart';
+
+import 'support/sb_harness.dart';
+
+const site = Site(key: 's', name: '测试站', type: 3, api: 'https://s.example/api');
+
+/// [lines] 条线路，每条 [count] 集；[playable] 为 false 时剧集没有播放地址（片源下架）
+CmsVideoDetail series({int count = 120, int lines = 1, bool playable = true}) {
+  String line(int l) => List.generate(count, (i) {
+    final name = '第${(i + 1).toString().padLeft(2, '0')}集';
+    return playable ? '$name\$https://1.1.1.1/$l/$i.m3u8' : name;
+  }).join('#');
+  return CmsVideoDetail(
+    vodId: 'v1',
+    vodName: '北境来客',
+    vodPic: '',
+    vodContent: '边境小镇来了一位不肯说出名字的旅人。',
+    vodPlayFrom: List.generate(lines, (l) => 'line$l').join(r'$$$'),
+    vodPlayUrl: List.generate(lines, line).join(r'$$$'),
+    vodYear: '2025',
+    vodClass: '剧情,悬疑',
+    vodArea: '大陆',
+    vodRemarks: '全$count集',
+    vodDirector: '陈思远',
+    vodActor: '王一鸣, 林晓',
+    vodDoubanScore: '8.6',
+    mediaType: '国产剧',
+  );
+}
+
+WatchHistory watched(String name, int index, int position) => WatchHistory(
+  videoId: 'v1',
+  siteKey: 's',
+  title: '北境来客',
+  cover: '',
+  episodeName: name,
+  episodeIndex: index,
+  positionMs: position,
+  durationMs: 2700000,
+  updatedAt: DateTime.utc(2026, 11, 1),
+);
+
+class FakeFavorites extends FavoriteStorage {
+  final keys = <String>{};
+  @override
+  bool isFavorited(String videoId, String siteKey) =>
+      keys.contains('${videoId}_$siteKey');
+  @override
+  Future<void> add(FavoriteItem item) async => keys.add(item.storageKey);
+  @override
+  Future<void> remove(String storageKey) async => keys.remove(storageKey);
+}
+
+class _History extends HistoryStorage {
+  final List<WatchHistory> items;
+  _History([this.items = const []]);
+  @override
+  List<WatchHistory> getAllUnfiltered() => List.of(items);
+}
+
+String? focus() => FocusManager.instance.primaryFocus?.debugLabel;
+
+Future<void> settle(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 350));
+  await tester.pump(const Duration(milliseconds: 16));
+}
+
+Future<void> key(WidgetTester tester, LogicalKeyboardKey k, {int n = 1}) async {
+  for (var i = 0; i < n; i++) {
+    await tester.sendKeyEvent(k);
+    await settle(tester);
+  }
+}
+
+class DetailPage {
+  DetailPage(this.router, this.favorites);
+  final GoRouter router;
+  final FakeFavorites favorites;
+  Map<String, dynamic>? played;
+}
+
+/// 首页 → 详情页（返回键回到首页），详情页推 /player 时记下参数
+Future<DetailPage> pumpPage(
+  WidgetTester tester, {
+  CmsVideoDetail? vod,
+  List<WatchHistory> history = const [],
+  List<VideoItem> similar = const [],
+  List<Override> extra = const [],
+}) async {
+  useTvScreen(tester);
+  late final DetailPage page;
+  final router = GoRouter(
+    initialLocation: '/detail',
+    routes: [
+      GoRoute(
+        path: '/',
+        builder: (_, _) => const Scaffold(body: Text('首页')),
+        routes: [
+          GoRoute(
+            path: 'detail',
+            builder: (_, _) =>
+                DetailScreen(site: site, videoId: 'v1', preloadedDetail: vod),
+          ),
+        ],
+      ),
+      GoRoute(
+        path: '/player',
+        builder: (_, state) {
+          page.played = state.extra as Map<String, dynamic>;
+          return const Scaffold(body: Text('播放页'));
+        },
+      ),
+    ],
+  );
+  addTearDown(router.dispose);
+  page = DetailPage(router, FakeFavorites());
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        ...sbTestOverrides(),
+        favoriteStorageProvider.overrideWithValue(page.favorites),
+        historyStorageProvider.overrideWithValue(_History(history)),
+        sitesProvider.overrideWith((ref) => [site]),
+        similarTitlesProvider.overrideWith((ref, _) async => similar),
+        ...extra,
+      ],
+      child: sbTestApp(router: router),
+    ),
+  );
+  await settle(tester);
+  await tester.pump(const Duration(seconds: 1));
+  return page;
+}
+
+Finder focusable(String label) => find.byWidgetPredicate(
+  (w) => w is Focus && w.focusNode?.debugLabel == label,
+);
+
+List<VideoItem> titles(int n) => [
+  for (var i = 0; i < n; i++)
+    VideoItem(
+      id: 'sim$i',
+      title: '相似$i',
+      cover: '',
+      siteKey: 's',
+      year: '2024',
+    ),
+];
+
+void main() {
+  testWidgets('有历史：默认焦点「继续观看」，播放键续播，从头播放从 0 开始', (tester) async {
+    final page = await pumpPage(
+      tester,
+      vod: series(),
+      history: [watched('第36集', 35, 1260000)],
+    );
+    expect(focus(), 'detail-play');
+    expect(find.text('继续观看'), findsOneWidget);
+    expect(find.textContaining('第36集  剩 24 分钟'), findsOneWidget);
+    // 当前集所在的 31–60 段已经建好，第 36 集带着进度
+    expect(focusable('episode-0-35'), findsOneWidget);
+    expect(focusable('episode-0-0'), findsNothing);
+
+    await key(tester, LogicalKeyboardKey.mediaPlayPause);
+    expect(page.played!['initialEpisodeIndex'], 35);
+    expect(page.played!['initialPositionMs'], 1260000);
+    page.router.pop();
+    await settle(tester);
+    expect(focus(), 'detail-play');
+
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-restart');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(page.played!['initialEpisodeIndex'], 35);
+    expect(page.played!['initialPositionMs'], 0);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('无历史：默认焦点「播放」，没有从头播放，从第 1 集开始', (tester) async {
+    final page = await pumpPage(tester, vod: series());
+    expect(focus(), 'detail-play');
+    expect(find.text('播放'), findsOneWidget);
+    expect(find.text('从头播放'), findsNothing);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-favorite');
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(page.played!['initialGroupIndex'], 0);
+    expect(page.played!['initialEpisodeIndex'], 0);
+    expect(page.played!['initialPositionMs'], 0);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('选集：从片源行进入当前段和当前集，段间切换后进入新段第一集，播放键播放焦点所在集', (tester) async {
+    final page = await pumpPage(
+      tester,
+      vod: series(),
+      history: [watched('第36集', 35, 1260000)],
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+    expect(focus(), 'detail-source-switch');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-range-1');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'episode-0-35');
+
+    // 第一行按上回到选中的分段，再上回到片源行
+    await key(tester, LogicalKeyboardKey.arrowUp, n: 5);
+    expect(focus(), 'episode-0-30');
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    expect(focus(), 'detail-range-1');
+
+    // 停在下一段上一会儿就切过去
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'detail-range-2');
+    await tester.pump(const Duration(milliseconds: 600));
+    await settle(tester);
+    expect(find.text('第61集'), findsOneWidget);
+    expect(find.text('第36集'), findsNothing);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'episode-0-60');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'episode-0-61');
+
+    await key(tester, LogicalKeyboardKey.mediaPlayPause);
+    expect(page.played!['initialEpisodeIndex'], 61);
+    expect(page.played!['initialPositionMs'], 0);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('左右分区：面板按左进相似内容，上下不动，最右端按右回到原来的位置', (tester) async {
+    await pumpPage(
+      tester,
+      vod: series(),
+      history: [watched('第36集', 35, 1260000)],
+      similar: titles(3),
+    );
+    expect(find.text('相似内容'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 4);
+    expect(focus(), 'episode-0-35');
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'detail-similar-0');
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    expect(focus(), 'detail-similar-0');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-similar-0');
+    await key(tester, LogicalKeyboardKey.arrowRight, n: 2);
+    expect(focus(), 'detail-similar-2');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'episode-0-35');
+
+    // 再次进入时回到上次停留的卡片
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'detail-similar-2');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('没有相似内容时不显示这一行，按左留在面板里', (tester) async {
+    await pumpPage(tester, vod: series());
+    expect(find.text('相似内容'), findsNothing);
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'detail-play');
+    await tester.pump(const Duration(seconds: 4));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('线路面板：返回键先关面板，换线路后提示；再按返回离开详情页', (tester) async {
+    await pumpPage(tester, vod: series(count: 12, lines: 2));
+    expect(find.text('测试站 · 线路 1'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+    expect(focus(), 'detail-source-switch');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.text('切换线路'), findsOneWidget);
+    expect(focus(), 'detail-line-0');
+
+    await key(tester, LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(find.text('切换线路'), findsNothing);
+    expect(find.text('北境来客'), findsWidgets);
+    expect(focus(), 'detail-source-switch');
+
+    await key(tester, LogicalKeyboardKey.select);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-line-1');
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(find.text('已切换到 线路 2'), findsOneWidget);
+    expect(find.text('测试站 · 线路 2'), findsOneWidget);
+    expect(focus(), 'detail-source-switch');
+
+    await key(tester, LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('首页'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('从播放器回来：选集落点换成正在看的那一集，焦点在选集上时跟过去', (tester) async {
+    final page = await pumpPage(
+      tester,
+      vod: series(),
+      history: [watched('第36集', 35, 1260000)],
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 4);
+    expect(focus(), 'episode-0-35');
+    await key(tester, LogicalKeyboardKey.mediaPlayPause);
+    expect(page.played!['initialEpisodeIndex'], 35);
+    // 在播放器里一直播到了另一段的第 62 集
+    page.router.pop(
+      const PlaybackResume(
+        episodeName: '第62集',
+        groupIndex: 0,
+        episodeIndex: 61,
+        positionMs: 30000,
+      ),
+    );
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('61–90'), findsOneWidget);
+    expect(focusable('episode-0-61'), findsOneWidget);
+    expect(focus(), 'episode-0-61');
+    expect(find.text('第62集').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('从播放器回来：之前停过的选集不再是落点，从片源行按下键落在正在看的那一集', (tester) async {
+    final page = await pumpPage(
+      tester,
+      vod: series(),
+      history: [watched('第36集', 35, 1260000)],
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 4);
+    expect(focus(), 'episode-0-35');
+    for (var i = 0; i < 12 && focus() != 'detail-source-switch'; i++) {
+      await key(tester, LogicalKeyboardKey.arrowUp);
+    }
+    expect(focus(), 'detail-source-switch');
+    await key(tester, LogicalKeyboardKey.mediaPlayPause);
+    expect(page.played!['initialEpisodeIndex'], 35);
+    page.router.pop(
+      const PlaybackResume(
+        episodeName: '第37集',
+        groupIndex: 0,
+        episodeIndex: 36,
+        positionMs: 30000,
+      ),
+    );
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    expect(focus(), 'detail-source-switch');
+    // 片源行 → 分段 → 选集
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+    expect(focus(), 'episode-0-36');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('单站详情：片源行打开「切换片源」才去别的站点找，选中后按集名定位到正在看的那一集', (tester) async {
+    final api = _CrossApi();
+    final page = await pumpPage(
+      tester,
+      vod: series(count: 12),
+      history: [watched('第05集', 4, 60000)],
+      extra: [
+        cmsApiProvider.overrideWithValue(api),
+        crossSiteSearchSitesProvider.overrideWith((ref) => [site, otherSite]),
+        crossSiteSitesProvider.overrideWith((ref) => [site, otherSite]),
+        crossSiteHealthProvider.overrideWith((ref) => const {}),
+      ],
+    );
+    expect(api.searches, isEmpty, reason: '进详情页时不搜');
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+    expect(focus(), 'detail-source-switch');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.text('切换片源'), findsOneWidget);
+    expect(api.searches, ['片源乙'], reason: '只搜别的站点');
+    expect(focus(), 'detail-source-s:v1');
+    expect(find.text('12 集可播放'), findsOneWidget);
+    expect(find.text('还没检测，按 OK 加载'), findsOneWidget);
+
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-source-o:v2');
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(find.text('切换片源'), findsNothing);
+    expect(find.text('已切换到 片源乙'), findsOneWidget);
+    expect(find.text('片源乙'), findsOneWidget, reason: '片源行换成新站点');
+    expect(focus(), 'detail-source-switch');
+
+    await key(tester, LogicalKeyboardKey.mediaPlayPause);
+    expect((page.played!['site'] as Site).key, 'o');
+    expect(page.played!['initialEpisodeIndex'], 2, reason: '按集名找到第05集');
+    expect(page.played!['initialPositionMs'], 60000);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    // 换站点时预热新站点播放地址的 DNS（2 秒超时）
+    await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets('单站详情：别的站点没有正在看的那一集时不换，保留当前片源', (tester) async {
+    final api = _CrossApi(episodes: const ['第01集', '第02集']);
+    await pumpPage(
+      tester,
+      vod: series(count: 12),
+      history: [watched('第05集', 4, 60000)],
+      extra: [
+        cmsApiProvider.overrideWithValue(api),
+        crossSiteSearchSitesProvider.overrideWith((ref) => [otherSite]),
+        crossSiteSitesProvider.overrideWith((ref) => [site, otherSite]),
+        crossSiteHealthProvider.overrideWith((ref) => const {}),
+      ],
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+    await key(tester, LogicalKeyboardKey.select);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(find.textContaining('没有可匹配的「第05集」'), findsOneWidget);
+    expect(find.text('测试站'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('收藏：按下切换图标和文字，并提示加入 / 移除', (tester) async {
+    final page = await pumpPage(tester, vod: series(count: 12));
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-favorite');
+    expect(find.byIcon(Icons.favorite_border_rounded), findsOneWidget);
+
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(page.favorites.keys, contains('v1_s'));
+    expect(find.text('已收藏'), findsOneWidget);
+    expect(find.text('已加入收藏'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: focusable('detail-favorite'),
+        matching: find.byIcon(Icons.favorite_rounded),
+      ),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 4));
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(page.favorites.keys, isEmpty);
+    expect(find.text('已从收藏移除'), findsOneWidget);
+    expect(find.text('收藏'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('菜单键打开页面菜单，返回键关上后焦点回到原处', (tester) async {
+    final page = await pumpPage(
+      tester,
+      vod: series(count: 12, lines: 2),
+      history: [watched('第05集', 4, 60000)],
+    );
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(focus(), 'menu-play');
+    expect(find.text('继续播放'), findsOneWidget);
+    expect(find.text('切换线路'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.escape);
+    await settle(tester);
+    expect(focus(), 'detail-play');
+
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'menu-restart');
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(page.played!['initialEpisodeIndex'], 4);
+    expect(page.played!['initialPositionMs'], 0);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('片源下架：没有可播放的剧集时给出提示，按播放不崩溃', (tester) async {
+    final page = await pumpPage(tester, vod: series(count: 6, playable: false));
+    expect(find.text('这个片源暂时没有可播放的剧集'), findsOneWidget);
+    expect(find.text('暂无可播放的剧集'), findsWidgets);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(page.played, isNull);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('加载中显示骨架，失败显示错误页，重试重新请求', (tester) async {
+    var calls = 0;
+    await pumpPage(
+      tester,
+      extra: [
+        videoDetailProvider.overrideWith((ref, _) async {
+          calls++;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          throw Exception('连接超时');
+        }),
+      ],
+    );
+    expect(find.text('详情加载失败'), findsOneWidget);
+    expect(focus(), 'detail-error-retry');
+    expect(calls, 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    await tester.pump();
+    // 重试时先回到骨架
+    expect(find.text('详情加载失败'), findsNothing);
+    expect(find.byType(DetailSkeleton), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 200));
+    await settle(tester);
+    expect(calls, 2);
+    expect(find.text('详情加载失败'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('片源里找不到这部片子时提示并可以返回', (tester) async {
+    await pumpPage(
+      tester,
+      extra: [videoDetailProvider.overrideWith((ref, _) async => null)],
+    );
+    expect(find.text('这个片源里找不到这部片子'), findsOneWidget);
+    expect(focus(), 'detail-missing-back');
+    await key(tester, LogicalKeyboardKey.select);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('首页'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('手机：单列布局，选集全部铺开，点按播放', (tester) async {
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    Map<String, dynamic>? played;
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => DetailScreen(
+            site: site,
+            videoId: 'v1',
+            preloadedDetail: series(count: 40),
+          ),
+        ),
+        GoRoute(
+          path: '/player',
+          builder: (_, state) {
+            played = state.extra as Map<String, dynamic>;
+            return const Scaffold(body: Text('播放页'));
+          },
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...sbTestOverrides(),
+          favoriteStorageProvider.overrideWithValue(FakeFavorites()),
+          historyStorageProvider.overrideWithValue(_History()),
+          sitesProvider.overrideWith((ref) => [site]),
+          similarTitlesProvider.overrideWith((ref, _) async => titles(4)),
+        ],
+        child: MaterialApp.router(
+          theme: AppTheme.dark,
+          routerConfig: router,
+          builder: (context, child) =>
+              SbRoot(startHint: false, mobile: true, child: child!),
+        ),
+      ),
+    );
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.takeException(), isNull);
+    expect(find.text('第30集'), findsOneWidget);
+    expect(find.text('第31集'), findsNothing);
+    await tester.ensureVisible(find.text('第03集'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.tap(find.text('第03集'));
+    await settle(tester);
+    expect(played!['initialEpisodeIndex'], 2);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+const otherSite = Site(
+  key: 'o',
+  name: '片源乙',
+  type: 3,
+  api: 'https://o.example/api',
+);
+
+/// 别的站点：搜得到同名影片，集数和本站不一样
+class _CrossApi extends CmsApi {
+  _CrossApi({this.episodes = const ['第03集', '第04集', '第05集', '第06集']})
+    : super(Dio());
+  final List<String> episodes;
+  final searches = <String>[];
+
+  @override
+  Future<VideoListResult> search({
+    required Site site,
+    required String keyword,
+    CancelToken? cancelToken,
+  }) async {
+    searches.add(site.name);
+    return VideoListResult(
+      items: [
+        VideoItem(
+          id: 'v2',
+          title: keyword,
+          cover: '',
+          siteKey: site.key,
+          year: '2025',
+        ),
+      ],
+      total: 1,
+      pageCount: 1,
+    );
+  }
+
+  @override
+  Future<CmsVideoDetail?> fetchVideoDetail({
+    required Site site,
+    required String videoId,
+    CancelToken? cancelToken,
+  }) async => CmsVideoDetail(
+    vodId: 'v2',
+    vodName: '北境来客',
+    vodPic: '',
+    vodContent: '',
+    vodYear: '2025',
+    vodPlayFrom: 'hd',
+    vodPlayUrl: [
+      for (final (i, name) in episodes.indexed)
+        '$name\$https://1.1.1.1/o/$i.m3u8',
+    ].join('#'),
+  );
+}

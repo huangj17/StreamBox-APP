@@ -84,6 +84,7 @@ List<LiveChannel> parseLiveM3u(String text, {required Uri base}) {
         url: url.toString(),
         logo: logo,
         tvgId: metadata['tvg-id'] ?? metadata['tvg-name'],
+        tvgName: metadata['tvg-name'],
         headers: Map.unmodifiable(headers),
       );
       if (seen.add(channel.identity)) result.add(channel);
@@ -95,5 +96,43 @@ List<LiveChannel> parseLiveM3u(String text, {required Uri base}) {
     }
   }
   if (result.isEmpty) throw const FormatException('订阅中没有可播放的 HTTP(S) 频道');
+  return List.unmodifiable(result);
+}
+
+/// 频道列表头里的节目单地址：`#EXTM3U x-tvg-url="..."`（也认 `url-tvg`、
+/// `tvg-url`），可以用逗号分隔多个。相对地址按订阅地址解析；只保留公网
+/// HTTP(S) 地址，按出现顺序去重，最多 4 个。没有时返回空列表（没有节目单）。
+List<String> parseLiveM3uEpgUrls(String text, {required Uri base}) {
+  String? header;
+  for (final raw in text.replaceFirst(RegExp(r'^\ufeff'), '').split('\n')) {
+    final line = raw.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#EXTM3U')) header = line;
+    break;
+  }
+  if (header == null) return const [];
+  final attributes = RegExp(
+    r'''([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))''',
+  ).allMatches(header.substring(7));
+  final result = <String>[];
+  for (final m in attributes) {
+    final name = m[1]!.toLowerCase();
+    if (name != 'x-tvg-url' && name != 'url-tvg' && name != 'tvg-url') {
+      continue;
+    }
+    for (final part in (m[2] ?? m[3] ?? m[4] ?? '').split(',')) {
+      final value = part.trim();
+      if (value.isEmpty) continue;
+      try {
+        final url = UrlPolicy.requireCatalogApiUrl(
+          base.resolve(value).toString(),
+        ).toString();
+        if (!result.contains(url)) result.add(url);
+      } on FormatException {
+        // 无效或指向本机 / 私网的节目单地址直接忽略：节目单是可选的
+      }
+      if (result.length >= 4) return List.unmodifiable(result);
+    }
+  }
   return List.unmodifiable(result);
 }

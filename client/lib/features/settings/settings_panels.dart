@@ -1,603 +1,389 @@
 part of 'settings_screen.dart';
 
-class _SidebarItem extends StatelessWidget {
-  final IconData icon;
-  final String label;
-  final bool isSelected;
-  final VoidCallback onTap;
-  final FocusNode? focusNode;
-  final bool autofocus;
+// ─────────────────────────── 播放 ───────────────────────────
 
-  const _SidebarItem({
-    required this.icon,
-    required this.label,
-    required this.isSelected,
-    required this.onTap,
-    this.focusNode,
-    this.autofocus = false,
-  });
+const _speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+String _speedLabel(double s) => '$s×';
+
+class _PlayerPanel extends ConsumerStatefulWidget {
+  const _PlayerPanel();
 
   @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: Semantics(
-        button: true,
-        selected: isSelected,
-        child: TvFocusable(
-          focusNode: focusNode,
-          autofocus: autofocus,
-          onActivate: onTap,
-          builder: (context, focused) => AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            constraints: const BoxConstraints(minHeight: 60),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-            decoration: BoxDecoration(
-              color: isSelected
-                  ? const Color(0xFF341A20)
-                  : focused
-                  ? const Color(0xFF333338)
-                  : Colors.transparent,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(
-                color: focused ? Colors.white : Colors.transparent,
-                width: 2,
-              ),
-            ),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  size: 23,
-                  color: isSelected
-                      ? const Color(0xFFFF5360)
-                      : focused
-                      ? Colors.white
-                      : AppColors.secondaryText,
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Text(
-                    label,
-                    style: AppTypography.body.copyWith(
-                      color: focused || isSelected
-                          ? Colors.white
-                          : AppColors.secondaryText,
-                      fontWeight: focused || isSelected
-                          ? FontWeight.w600
-                          : FontWeight.normal,
-                    ),
-                  ),
-                ),
-                if (isSelected)
-                  const Padding(
-                    padding: EdgeInsets.only(left: 6),
-                    child: Icon(
-                      Icons.circle,
-                      size: 6,
-                      color: Color(0xFFFF5360),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  ConsumerState<_PlayerPanel> createState() => _PlayerPanelState();
 }
 
-class _PlayerSettingsPanel extends ConsumerStatefulWidget {
-  const _PlayerSettingsPanel();
-
-  @override
-  ConsumerState<_PlayerSettingsPanel> createState() =>
-      _PlayerSettingsPanelState();
-}
-
-class _PlayerSettingsPanelState extends ConsumerState<_PlayerSettingsPanel> {
+class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
   @override
   Widget build(BuildContext context) {
     final storage = ref.watch(playerSettingsStorageProvider);
-
-    final isNative = PlatformService.isMobile || PlatformService.isTv;
-    final hwdecEnabled = isNative ? true : storage.hardwareDecode;
-
-    return ListView(
-      padding: const EdgeInsets.all(AppSpacing.lg),
+    // 手机和电视走系统播放器，始终硬解
+    final native = PlatformService.isMobile || PlatformService.isTv;
+    final hwdec = native || storage.hardwareDecode;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('播放器设置', style: AppTypography.headline2),
-        const SizedBox(height: AppSpacing.lg),
-
-        // 硬件解码开关 — TV 端 OK 切换；移动/TV 平台始终硬解时禁用
-        TvFocusable(
-          debugLabel: 'hwdec-toggle',
-          onActivate: isNative
-              ? null
-              : () => setState(() => storage.hardwareDecode = !hwdecEnabled),
-          builder: (context, focused) {
-            return _FocusableTile(
-              focused: focused,
-              icon: Icons.memory,
+        const SetHeader(title: '播放', lead: '这些设置对所有片源生效。'),
+        SetGroup(
+          children: [
+            SbSettingRow(
+              debugLabel: 'hwdec-toggle',
               title: '硬件解码',
-              subtitle: isNative
-                  ? '移动 / TV 端始终硬解'
-                  : hwdecEnabled
-                  ? '已开启（推荐）'
-                  : '已关闭（使用软件解码）',
-              trailing: ExcludeFocus(
-                child: Switch(
-                  value: hwdecEnabled,
-                  activeThumbColor: AppColors.netflixRed,
-                  activeTrackColor: AppColors.netflixRed.withAlpha(102),
-                  onChanged: isNative
-                      ? null
-                      : (v) => setState(() => storage.hardwareDecode = v),
-                ),
+              subtitle: native ? '手机和电视上始终使用硬件解码' : '更省电；个别片源花屏时可以关掉',
+              disabled: native,
+              trailing: SbSwitch(value: hwdec),
+              onPressed: native
+                  ? null
+                  : () => setState(() => storage.hardwareDecode = !hwdec),
+            ),
+            SbSettingRow(
+              debugLabel: 'speed-row',
+              title: '默认播放速度',
+              trailing: SbMiniSeg(
+                options: [for (final s in _speeds) _speedLabel(s)],
+                current: _speedLabel(storage.defaultSpeed),
               ),
-            );
-          },
+              onPressed: () => showSetChoice<double>(
+                context,
+                title: '默认播放速度',
+                lead: '每次开始播放时使用的速度，播放中仍可单独调整。',
+                options: _speeds,
+                selected: storage.defaultSpeed,
+                labelOf: _speedLabel,
+                debugPrefix: 'speed-',
+                onSelected: (v) {
+                  if (mounted) setState(() => storage.defaultSpeed = v);
+                },
+              ),
+            ),
+            SbSettingRow(
+              debugLabel: 'auto-next-toggle',
+              title: '自动播放下一集',
+              subtitle: '片尾倒计时结束后接着播下一集',
+              trailing: SbSwitch(value: storage.autoNext),
+              onPressed: () =>
+                  setState(() => storage.autoNext = !storage.autoNext),
+            ),
+            SbSettingRow(
+              debugLabel: 'skip-intro-toggle',
+              title: '跳过片头',
+              subtitle: '开头一分半内显示「跳过片头」，按 OK 直接跳到正片',
+              trailing: SbSwitch(value: storage.skipIntro),
+              onPressed: () =>
+                  setState(() => storage.skipIntro = !storage.skipIntro),
+            ),
+          ],
         ),
-        const Divider(color: AppColors.divider),
-
-        // 默认播放倍速 — 横向 Chip 行，方向键选择
-        _SpeedRow(
-          value: storage.defaultSpeed,
-          onChanged: (v) => setState(() => storage.defaultSpeed = v),
+        const SetGroupTitle('直播'),
+        SetGroup(
+          children: [
+            SbSettingRow(
+              debugLabel: 'live-up-row',
+              title: '上键换台',
+              subtitle: '也作用于频道 + 键；数字键随时可以直接换台',
+              trailing: SbMiniSeg(
+                options: const ['上一台', '下一台'],
+                current: storage.liveUpNext ? '下一台' : '上一台',
+              ),
+              onPressed: () => showSetChoice<bool>(
+                context,
+                title: '上键换台方向',
+                lead: '直播时按上键（或频道 + 键）换到哪个台。默认是上一台（台号变小）；下键和频道 − 键总是反方向。',
+                options: const [false, true],
+                selected: storage.liveUpNext,
+                labelOf: (v) => v ? '下一台' : '上一台',
+                debugPrefix: 'live-up-',
+                onSelected: (v) {
+                  if (mounted) setState(() => storage.liveUpNext = v);
+                },
+              ),
+            ),
+          ],
         ),
       ],
     );
   }
 }
 
-/// 设置页内带焦点高亮的一行
-class _FocusableTile extends StatelessWidget {
-  final bool focused;
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final Widget trailing;
+// ─────────────────────────── 外观 ───────────────────────────
 
-  const _FocusableTile({
-    required this.focused,
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.trailing,
-  });
+class _LookPanel extends ConsumerWidget {
+  const _LookPanel();
 
   @override
-  Widget build(BuildContext context) {
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 150),
-      padding: const EdgeInsets.symmetric(
-        horizontal: AppSpacing.sm,
-        vertical: AppSpacing.sm,
-      ),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(
-          color: focused ? AppColors.netflixRed : Colors.transparent,
-          width: 1,
+  Widget build(BuildContext context, WidgetRef ref) {
+    final look = ref.watch(appearanceProvider);
+    final notifier = ref.read(appearanceProvider.notifier);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SetHeader(title: '外观', lead: '液态玻璃会透出它下面的画面。效果越完整，越吃显卡性能。'),
+        SetGroup(
+          children: [
+            SbSettingRow(
+              debugLabel: 'look-glass',
+              title: '玻璃材质',
+              subtitle: '清透更通透，磨砂更易读',
+              trailing: SbMiniSeg(
+                options: [for (final m in GlassMaterial.values) m.label],
+                current: look.glass.label,
+              ),
+              onPressed: () => showSetChoice<GlassMaterial>(
+                context,
+                title: '玻璃材质',
+                lead: '清透更通透，磨砂在亮画面上更容易看清文字。',
+                options: GlassMaterial.values,
+                selected: look.glass,
+                labelOf: (m) => m.label,
+                debugPrefix: 'glass-',
+                onSelected: notifier.setGlass,
+              ),
+            ),
+            SbSettingRow(
+              debugLabel: 'look-fx',
+              title: '界面效果',
+              subtitle: look.fxSubtitle,
+              trailing: SbMiniSeg(
+                options: [for (final f in FxSetting.values) f.label],
+                current: look.fx.label,
+              ),
+              onPressed: () => showSetChoice<FxSetting>(
+                context,
+                title: '界面效果',
+                lead:
+                    '“自动”让电视和盒子用流畅、手机用均衡、电脑用完整。'
+                    '电视的显卡比手机弱很多，“流畅”看起来差别不大，换页和滚动更稳。',
+                options: FxSetting.values,
+                selected: look.fx,
+                labelOf: (f) => f.label,
+                descOf: (f) => f == FxSetting.auto
+                    ? '这台设备会用“${Appearance.autoTier().label}”'
+                    : look.copyWith(fx: f).tier.desc,
+                debugPrefix: 'fx-',
+                onSelected: notifier.setFx,
+              ),
+            ),
+            Builder(
+              builder: (context) {
+                // 系统「减少动态效果 / 移除动画」开着时界面已经按减少处理（见
+                // SbRoot），开关也要显示为开（原型把系统偏好写进开关）
+                final system =
+                    MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+                return SbSettingRow(
+                  debugLabel: 'look-reduce',
+                  title: '减少动态效果',
+                  subtitle: system ? '系统已开启“减少动态效果”，这里跟随系统' : '关闭倾斜、回弹和背景缓慢移动',
+                  trailing: SbSwitch(value: look.reduceMotion || system),
+                  onPressed: () {
+                    if (system) {
+                      SbToast.show(
+                        '要关闭请到系统设置里关掉“移除动画”',
+                        icon: Icons.info_outline_rounded,
+                        tone: SbTone.neutral,
+                      );
+                      return;
+                    }
+                    notifier.setReduceMotion(!look.reduceMotion);
+                  },
+                );
+              },
+            ),
+          ],
         ),
-        boxShadow: focused
-            ? [
-                BoxShadow(
-                  color: AppColors.netflixRed.withAlpha(80),
-                  blurRadius: 12,
-                  spreadRadius: 1,
-                ),
-              ]
-            : null,
-      ),
-      child: Row(
-        children: [
-          Icon(icon, color: AppColors.secondaryText, size: 24),
-          const SizedBox(width: AppSpacing.md),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: AppTypography.title),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  subtitle,
-                  style: AppTypography.caption.copyWith(
-                    color: AppColors.secondaryText,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          trailing,
-        ],
-      ),
+      ],
     );
   }
 }
 
-/// 倍速横向 Chip 行 — 替换原 DropdownButton（TV 上 Dropdown 体验差）
-class _SpeedRow extends StatelessWidget {
-  final double value;
-  final ValueChanged<double> onChanged;
+// ─────────────────────────── 封面补全 ───────────────────────────
 
-  const _SpeedRow({required this.value, required this.onChanged});
-
-  static const _speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+class _CoverPanel extends ConsumerStatefulWidget {
+  const _CoverPanel();
 
   @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(Icons.speed, color: AppColors.secondaryText, size: 24),
-              const SizedBox(width: AppSpacing.md),
-              Text('默认播放倍速', style: AppTypography.title),
-            ],
-          ),
-          const SizedBox(height: AppSpacing.sm),
-          Padding(
-            padding: const EdgeInsets.only(left: 36),
-            child: Wrap(
-              spacing: AppSpacing.sm,
-              runSpacing: AppSpacing.sm,
-              children: [
-                for (final s in _speeds)
-                  _SpeedChip(
-                    speed: s,
-                    selected: s == value,
-                    onActivate: () => onChanged(s),
-                  ),
-              ],
-            ),
-          ),
-        ],
+  ConsumerState<_CoverPanel> createState() => _CoverPanelState();
+}
+
+class _CoverPanelState extends ConsumerState<_CoverPanel> {
+  late String _key = ref.read(appSettingsStorageProvider).tmdbApiKey;
+
+  Future<void> _editKey() async {
+    await showSbSheet<void>(
+      context,
+      width: setSheetWidth(context, 820),
+      builder: (_) => _TmdbKeySheet(
+        initial: _key,
+        onChanged: (v) => ref.read(appSettingsStorageProvider).tmdbApiKey = v,
       ),
     );
-  }
-}
-
-class _SpeedChip extends StatelessWidget {
-  final double speed;
-  final bool selected;
-  final VoidCallback onActivate;
-
-  const _SpeedChip({
-    required this.speed,
-    required this.selected,
-    required this.onActivate,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return TvFocusable(
-      debugLabel: 'speed-${speed}x',
-      onActivate: onActivate,
-      builder: (context, focused) {
-        return AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-          decoration: BoxDecoration(
-            color: selected ? AppColors.netflixRed : AppColors.surface,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: focused
-                  ? AppColors.netflixRed
-                  : (selected ? AppColors.netflixRed : AppColors.divider),
-            ),
-            boxShadow: focused
-                ? [
-                    BoxShadow(
-                      color: AppColors.netflixRed.withAlpha(100),
-                      blurRadius: 10,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : null,
-          ),
-          child: Text(
-            '${speed}x',
-            style: AppTypography.caption.copyWith(
-              color: selected ? Colors.white : AppColors.primaryText,
-              fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// 封面补全面板：配置第三方封面查询（TMDB）
-class _CoverSettingsPanel extends ConsumerStatefulWidget {
-  const _CoverSettingsPanel();
-
-  @override
-  ConsumerState<_CoverSettingsPanel> createState() =>
-      _CoverSettingsPanelState();
-}
-
-class _CoverSettingsPanelState extends ConsumerState<_CoverSettingsPanel> {
-  late final TextEditingController _tmdbCtrl;
-  final FocusNode _tmdbFocus = FocusNode(debugLabel: 'tmdb-key');
-  bool _obscure = true;
-  bool _tmdbFocused = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final storage = ref.read(appSettingsStorageProvider);
-    _tmdbCtrl = TextEditingController(text: storage.tmdbApiKey);
-    _tmdbFocus.addListener(_onTmdbFocus);
-  }
-
-  @override
-  void dispose() {
-    _tmdbFocus.removeListener(_onTmdbFocus);
-    _tmdbFocus.dispose();
-    _tmdbCtrl.dispose();
-    super.dispose();
-  }
-
-  void _onTmdbFocus() {
-    if (_tmdbFocus.hasFocus == _tmdbFocused) return;
-    setState(() => _tmdbFocused = _tmdbFocus.hasFocus);
+    if (mounted) {
+      setState(() => _key = ref.read(appSettingsStorageProvider).tmdbApiKey);
+    }
   }
 
   Future<void> _clearCoverCache() async {
     await ref.read(coverCacheProvider).clearMisses();
     ref.read(coverCacheVersionProvider.notifier).state++;
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('封面缓存已清除，已自动重新拉取'),
-        duration: Duration(seconds: 2),
-      ),
-    );
+    SbToast.show('封面缓存已清除，正在重新获取', icon: Icons.refresh_rounded);
   }
 
   @override
   Widget build(BuildContext context) {
-    return ListView(
-      padding: const EdgeInsets.all(AppSpacing.lg),
+    final tail = _key.length <= 4 ? _key : _key.substring(_key.length - 4);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('封面补全', style: AppTypography.headline2),
-        const SizedBox(height: AppSpacing.sm),
-        Text(
-          '片源没有封面时，StreamBox 会按「豆瓣 → TMDB → Bing 图片」依次搜索。'
-          '豆瓣和 Bing 国内可直连、无需配置；TMDB 对海外片更精准但需要能访问 '
-          'themoviedb.org（国内常不通，建议留空跳过，或填 key 并配合代理）。'
-          '都查不到时使用渐变首字海报占位。',
-          style: AppTypography.body.copyWith(color: AppColors.secondaryText),
+        const SetHeader(
+          title: '封面补全',
+          lead:
+              '片源没有封面时，按「豆瓣 → TMDB → Bing 图片」依次搜索。豆瓣和 Bing '
+              '国内可以直连；TMDB 对海外片更准，但需要能访问 themoviedb.org。'
+              '都查不到时用片名渐变海报。',
         ),
-        const SizedBox(height: AppSpacing.xl),
-
-        Text('TMDB API Key', style: AppTypography.title),
-        const SizedBox(height: AppSpacing.xs),
-        Text(
-          '免费申请：https://www.themoviedb.org/settings/api',
-          style: AppTypography.caption.copyWith(color: AppColors.hintText),
-        ),
-        const SizedBox(height: AppSpacing.sm),
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(6),
-            boxShadow: _tmdbFocused
-                ? [
-                    BoxShadow(
-                      color: AppColors.netflixRed.withAlpha(100),
-                      blurRadius: 12,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : null,
-          ),
-          child: TextField(
-            controller: _tmdbCtrl,
-            focusNode: _tmdbFocus,
-            obscureText: _obscure,
-            style: AppTypography.body,
-            decoration: InputDecoration(
-              hintText: '粘贴 TMDB v3 API Key（32 位）',
-              hintStyle: AppTypography.body.copyWith(color: AppColors.hintText),
-              filled: true,
-              fillColor: AppColors.surface,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: BorderSide.none,
+        SetGroup(
+          children: [
+            SbSettingRow(
+              debugLabel: 'tmdb-key',
+              leading: const SetIcon(
+                icon: Icons.key_rounded,
+                color: Color(0xFF01B4E4),
               ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: BorderSide.none,
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(6),
-                borderSide: const BorderSide(
-                  color: AppColors.netflixRed,
-                  width: 1.5,
-                ),
-              ),
-              suffixIcon: ExcludeFocus(
-                child: IconButton(
-                  icon: Icon(
-                    _obscure ? Icons.visibility_off : Icons.visibility,
-                    color: AppColors.hintText,
-                    size: 20,
-                  ),
-                  onPressed: () => setState(() => _obscure = !_obscure),
-                ),
-              ),
+              title: 'TMDB API Key',
+              subtitle: _key.isEmpty ? '未填写 · 国内直连不通时留空即可' : '已填写 · 尾号 $tail',
+              trailing: SbValueTrailing(_key.isEmpty ? '填写' : '修改'),
+              onPressed: _editKey,
             ),
-            onChanged: (v) {
-              ref.read(appSettingsStorageProvider).tmdbApiKey = v;
-            },
-          ),
-        ),
-        const SizedBox(height: AppSpacing.sm),
-        Text(
-          '国内直连不通时留空即可，链路会跳过 TMDB 直接用豆瓣 / Bing。',
-          style: AppTypography.caption.copyWith(color: AppColors.hintText),
-        ),
-        const SizedBox(height: AppSpacing.xl),
-        const Divider(color: AppColors.divider),
-        const SizedBox(height: AppSpacing.lg),
-
-        Text('封面缓存', style: AppTypography.title),
-        const SizedBox(height: AppSpacing.xs),
-        Text(
-          '修改 API Key 后，先前查不到的封面会被缓存 24 小时。点击下方按钮立即清除，'
-          '页面会自动重试解析。',
-          style: AppTypography.caption.copyWith(color: AppColors.hintText),
-        ),
-        const SizedBox(height: AppSpacing.md),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: _ActionButton(
-            icon: Icons.refresh,
-            label: '清除封面缓存并重试',
-            onActivate: _clearCoverCache,
-          ),
+            SbSettingRow(
+              debugLabel: 'cover-clear',
+              leading: const SetIcon(icon: Icons.refresh_rounded),
+              title: '清除封面缓存并重试',
+              subtitle: '查不到的封面会缓存 24 小时；修改 Key 后可以立即重试',
+              onPressed: _clearCoverCache,
+            ),
+          ],
         ),
       ],
     );
   }
 }
 
-/// TV 焦点感知的次级按钮（图标 + 文本）
-class _ActionButton extends StatelessWidget {
-  final IconData? icon;
-  final String label;
-  final VoidCallback? onActivate;
-  final Widget? leading;
+class _TmdbKeySheet extends StatefulWidget {
+  const _TmdbKeySheet({required this.initial, required this.onChanged});
 
-  const _ActionButton({
-    this.icon,
-    required this.label,
-    required this.onActivate,
-    this.leading,
-  });
+  final String initial;
+  final ValueChanged<String> onChanged;
+
+  @override
+  State<_TmdbKeySheet> createState() => _TmdbKeySheetState();
+}
+
+class _TmdbKeySheetState extends State<_TmdbKeySheet> {
+  late final _controller = TextEditingController(text: widget.initial);
+  final _input = FocusNode(debugLabel: 'tmdb-key-input');
+  final _done = FocusNode(debugLabel: 'tmdb-key-done');
+  bool _obscure = true;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _input.dispose();
+    _done.dispose();
+    super.dispose();
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (_input.hasFocus && event.logicalKey == LogicalKeyboardKey.arrowDown) {
+      _done.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (!_input.hasFocus && event.logicalKey == LogicalKeyboardKey.arrowUp) {
+      _input.requestFocus();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
 
   @override
   Widget build(BuildContext context) {
-    return TvFocusable(
-      debugLabel: 'action-$label',
-      onActivate: onActivate,
-      builder: (context, focused) {
-        final disabled = onActivate == null;
-        return AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSpacing.md,
-            vertical: 10,
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _onKey,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SbSheetHeader(
+            title: 'TMDB API Key',
+            // 键盘弹出时收起说明，面板留在键盘上面
+            lead: keyboard
+                ? null
+                : '免费申请：themoviedb.org/settings/api。国内直连不通时留空即可，'
+                      '会直接使用豆瓣和 Bing。',
           ),
-          decoration: BoxDecoration(
-            color: AppColors.surface,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color: focused ? AppColors.netflixRed : Colors.transparent,
-              width: 1,
-            ),
-            boxShadow: focused
-                ? [
-                    BoxShadow(
-                      color: AppColors.netflixRed.withAlpha(100),
-                      blurRadius: 10,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : null,
+          SetTextField(
+            controller: _controller,
+            focusNode: _input,
+            autofocus: true,
+            obscure: _obscure,
+            hint: '粘贴 TMDB v3 API Key（32 位）',
+            textInputAction: TextInputAction.done,
+            onChanged: widget.onChanged,
+            onSubmitted: (_) => Navigator.of(context).pop(),
           ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
+          const SizedBox(height: 28),
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 16,
+            runSpacing: 16,
             children: [
-              if (leading != null) ...[
-                leading!,
-                const SizedBox(width: AppSpacing.sm),
-              ] else if (icon != null) ...[
-                Icon(
-                  icon,
-                  size: 18,
-                  color: disabled ? AppColors.hintText : AppColors.primaryText,
-                ),
-                const SizedBox(width: AppSpacing.sm),
-              ],
-              Text(
-                label,
-                style: AppTypography.body.copyWith(
-                  color: disabled ? AppColors.hintText : AppColors.primaryText,
-                  fontWeight: FontWeight.w500,
-                ),
+              SbButton(
+                label: _obscure ? '显示' : '隐藏',
+                icon: _obscure
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+                over: GlassOver.content,
+                onPressed: () => setState(() => _obscure = !_obscure),
+              ),
+              SbButton(
+                label: '清空',
+                over: GlassOver.content,
+                onPressed: () {
+                  _controller.clear();
+                  widget.onChanged('');
+                },
+              ),
+              SbButton(
+                label: '完成',
+                primary: true,
+                focusNode: _done,
+                over: GlassOver.content,
+                onPressed: () => Navigator.of(context).pop(),
               ),
             ],
           ),
-        );
-      },
-    );
-  }
-}
-
-class _SettingsTile extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final Widget trailing;
-
-  const _SettingsTile({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.trailing,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: AppSpacing.sm),
-      child: Row(
-        children: [
-          Icon(icon, color: AppColors.secondaryText, size: 24),
-          const SizedBox(width: AppSpacing.md),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: AppTypography.title),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  subtitle,
-                  style: AppTypography.caption.copyWith(
-                    color: AppColors.secondaryText,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          trailing,
         ],
       ),
     );
   }
 }
 
-/// 关于面板
-class _AboutPanel extends StatefulWidget {
+// ─────────────────────────── 关于 ───────────────────────────
+
+class _AboutPanel extends ConsumerStatefulWidget {
   const _AboutPanel();
 
   @override
-  State<_AboutPanel> createState() => _AboutPanelState();
+  ConsumerState<_AboutPanel> createState() => _AboutPanelState();
 }
 
-class _AboutPanelState extends State<_AboutPanel> {
+class _AboutPanelState extends ConsumerState<_AboutPanel> {
   int _imageCacheBytes = 0;
   int _tempCacheBytes = 0;
   bool _loading = true;
   bool _clearing = false;
-  String _version = '0.2.0';
+  String? _version;
 
   @override
   void initState() {
@@ -617,17 +403,14 @@ class _AboutPanelState extends State<_AboutPanel> {
 
   Future<void> _calcCacheSize() async {
     setState(() => _loading = true);
-
-    int imageBytes = 0;
-    int tempBytes = 0;
-
+    var imageBytes = 0;
+    var tempBytes = 0;
     try {
       // 图片缓存（cached_network_image 使用 flutter_cache_manager）
       imageBytes = await _dirSize(await _imageCacheDirectory());
     } catch (error) {
       debugPrint('计算图片缓存失败: $error');
     }
-
     try {
       // 应用文档目录中的 Hive 临时文件（.lock）
       final docDir = await getApplicationDocumentsDirectory();
@@ -640,7 +423,6 @@ class _AboutPanelState extends State<_AboutPanel> {
     } catch (error) {
       debugPrint('计算临时文件失败: $error');
     }
-
     if (mounted) {
       setState(() {
         _imageCacheBytes = imageBytes;
@@ -651,15 +433,13 @@ class _AboutPanelState extends State<_AboutPanel> {
   }
 
   Future<int> _dirSize(Directory dir) async {
-    int total = 0;
+    var total = 0;
     try {
       await for (final entity in dir.list(
         recursive: true,
         followLinks: false,
       )) {
-        if (entity is File) {
-          total += await entity.length();
-        }
+        if (entity is File) total += await entity.length();
       }
     } catch (error) {
       debugPrint('遍历缓存目录失败: $error');
@@ -685,7 +465,6 @@ class _AboutPanelState extends State<_AboutPanel> {
 
   Future<void> _clearCache() async {
     setState(() => _clearing = true);
-
     try {
       // ResolvableCover 使用专用 CacheManager；只清它的目录，避免误删
       // video_player、插件或系统放在临时目录中的活跃文件。
@@ -693,112 +472,111 @@ class _AboutPanelState extends State<_AboutPanel> {
     } catch (error) {
       debugPrint('清除图片缓存失败: $error');
     }
-
-    // 重新计算
     await _calcCacheSize();
-
     if (mounted) {
       setState(() => _clearing = false);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('缓存已清除')));
+      SbToast.show('缓存已清除', icon: Icons.cleaning_services_outlined);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final totalBytes = _imageCacheBytes + _tempCacheBytes;
-
-    return ListView(
-      padding: const EdgeInsets.all(AppSpacing.lg),
+    final update = ref.watch(appUpdateProvider.select((s) => s.supported));
+    final total = _imageCacheBytes + _tempCacheBytes;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // App 信息
-        Center(
-          child: Column(
+        const SetHeader(title: '关于', lead: 'StreamBox · 电视优先的影视播放器'),
+        SetGroup(
+          padding: const EdgeInsets.fromLTRB(30, 26, 30, 26),
+          children: [
+            _Kv([
+              ('版本', _version == null ? '—' : 'v$_version'),
+              ('片源', '苹果 CMS 接口；JAR 插件站点只在 Android 设备显示'),
+              ('播放', '电脑使用 media_kit，手机和电视使用系统播放器'),
+              ('界面', '1920 × 1080 设计画布，按屏幕等比缩放'),
+            ]),
+          ],
+        ),
+        if (update) ...[
+          const SetGroupTitle('应用更新'),
+          const SetGroup(children: [AppUpdateCard()]),
+        ],
+        const SetGroupTitle('存储'),
+        SetGroup(
+          children: [
+            SbSettingRow(
+              debugLabel: 'cache-clear',
+              leading: const SetIcon(icon: Icons.cleaning_services_outlined),
+              title: '图片缓存',
+              subtitle: _loading
+                  ? '正在计算缓存大小…'
+                  : _imageCacheBytes > 0
+                  ? '已占用 ${_formatSize(total)} · 图片 ${_formatSize(_imageCacheBytes)}'
+                  : '已占用 ${_formatSize(total)}',
+              disabled: _loading || _clearing,
+              trailing: SbValueTrailing(
+                _clearing ? '清除中…' : '清除缓存',
+                chevron: false,
+              ),
+              onPressed: _clearing || _loading ? null : _clearCache,
+            ),
+          ],
+        ),
+        const SetGroupTitle('遥控器与键盘'),
+        const Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            SetKeycap('方向键', '移动焦点'),
+            SetKeycap('OK', '选择'),
+            SetKeycap('长按 OK / 菜单键', '片子的快捷操作'),
+            SetKeycap('返回', '逐层返回，首页连按两次退出'),
+            SetKeycap('菜单键', '当前页面的更多操作'),
+            SetKeycap('数字键', '直播时直接换到对应台号'),
+            SetKeycap('语音键 / 搜索键', '说出片名直接搜索'),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 关于页的键值表（`.kv`）
+class _Kv extends StatelessWidget {
+  const _Kv(this.rows);
+  final List<(String, String)> rows;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      for (var i = 0; i < rows.length; i++)
+        Padding(
+          padding: EdgeInsets.only(top: i == 0 ? 0 : 14),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'StreamBox',
-                style: AppTypography.display.copyWith(
-                  color: AppColors.netflixRed,
+              SizedBox(
+                width: 96,
+                child: Text(
+                  rows[i].$1,
+                  style: SbText.label.copyWith(
+                    fontWeight: FontWeight.w400,
+                    color: SbColors.text3,
+                  ),
                 ),
               ),
-              const SizedBox(height: AppSpacing.md),
-              Text(
-                'v$_version',
-                style: AppTypography.headline2.copyWith(
-                  color: AppColors.secondaryText,
-                ),
-              ),
-              const SizedBox(height: AppSpacing.lg),
-              Text(
-                'Netflix 风格流媒体播放器',
-                style: AppTypography.body.copyWith(
-                  color: AppColors.secondaryText,
-                ),
-              ),
-              const SizedBox(height: AppSpacing.sm),
-              Text(
-                '基于苹果 CMS API + media_kit',
-                style: AppTypography.caption.copyWith(
-                  color: AppColors.hintText,
+              const SizedBox(width: 30),
+              Expanded(
+                child: Text(
+                  rows[i].$2,
+                  style: SbText.label.copyWith(fontWeight: FontWeight.w400),
                 ),
               ),
             ],
           ),
         ),
-
-        const SizedBox(height: AppSpacing.xxl),
-        const Divider(color: AppColors.divider),
-        const SizedBox(height: AppSpacing.lg),
-
-        const AppUpdateCard(),
-
-        // 缓存管理
-        Text('存储', style: AppTypography.headline2),
-        const SizedBox(height: AppSpacing.lg),
-
-        _SettingsTile(
-          icon: Icons.cached,
-          title: '缓存大小',
-          subtitle: _loading ? '计算中...' : _formatSize(totalBytes),
-          trailing: _ActionButton(
-            label: _clearing ? '清除中...' : '清除缓存',
-            leading: _clearing
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: AppColors.netflixRed,
-                    ),
-                  )
-                : const Icon(
-                    Icons.delete_sweep_outlined,
-                    size: 18,
-                    color: AppColors.primaryText,
-                  ),
-            onActivate: _clearing || _loading ? null : _clearCache,
-          ),
-        ),
-
-        if (!_loading && _imageCacheBytes > 0) ...[
-          Padding(
-            padding: const EdgeInsets.only(left: 40),
-            child: Text(
-              '图片缓存: ${_formatSize(_imageCacheBytes)}',
-              style: AppTypography.caption.copyWith(color: AppColors.hintText),
-            ),
-          ),
-        ],
-
-        const SizedBox(height: AppSpacing.xxl),
-        Center(
-          child: Text(
-            'Built with Flutter',
-            style: AppTypography.caption.copyWith(color: AppColors.hintText),
-          ),
-        ),
-      ],
-    );
-  }
+    ],
+  );
 }

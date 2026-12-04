@@ -1,47 +1,68 @@
 import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_typography.dart';
-import '../../core/platform/platform_service.dart';
-import '../../core/network/url_policy.dart';
+
 import '../../core/network/source_error_message.dart';
+import '../../core/network/url_policy.dart';
+import '../../core/platform/platform_service.dart';
+import '../../data/lan/phone_input_server.dart';
 import '../../data/local/source_storage.dart';
 import '../../data/models/site.dart';
 import '../../data/models/source_health.dart';
 import '../../data/models/warehouse.dart';
 import '../../data/sources/source_parser.dart';
+import '../../ui/controls.dart';
+import '../../ui/design_canvas.dart';
+import '../../ui/focus.dart';
+import '../../ui/glass.dart';
+import '../../ui/layout.dart';
+import '../../ui/overlays.dart';
+import '../../ui/tokens.dart';
 import '../../widgets/tv_focus.dart';
 import '../home/providers/categories_provider.dart';
-import 'providers/source_provider.dart';
+import '../settings/settings_kit.dart';
+import '../shared/phone_input_sheet.dart';
+import 'home_source_picker.dart';
 import 'providers/source_library_provider.dart';
+import 'providers/source_provider.dart';
+
 part 'source_manage_widgets.dart';
 part 'source_group_widgets.dart';
 part 'source_sync_widgets.dart';
 
+const _sourceLead = '配置目录决定首页和搜索里能看到哪些站点，几份配置里重复的片源已自动合并。';
+
+/// 配置源管理（v3）。
+///
+/// - 设置 › 配置源里以 [embedded] 方式嵌入（外面的设置窗口负责滚动和返回键）。
+/// - `/source` 单独推入时自带深色玻璃窗口和返回按钮。
+///
+/// 从上到下：首页片源 / 添加配置源 → 配置源分组标签 → 当前分组的操作、仓库、
+/// 站点列表 → 异常片源筛选。每个站点只有一个遥控器停留点，OK 打开管理面板。
 class SourceManagePage extends ConsumerStatefulWidget {
   final bool embedded;
+
+  /// 进入内容区时请求这个节点：焦点会被转到当前分组标签上
   final FocusNode? entryFocusNode;
-  final VoidCallback? onBackToNavigation;
+
   const SourceManagePage({
     super.key,
     this.embedded = false,
     this.entryFocusNode,
-    this.onBackToNavigation,
   });
+
   @override
   ConsumerState<SourceManagePage> createState() => _SourceManagePageState();
 }
 
 class _SourceManagePageState extends ConsumerState<SourceManagePage> {
   bool _loading = false;
-  String? _statusMessage;
-  bool _statusError = false;
-  Timer? _statusTimer;
   String? _selectedGroup;
   final _addFocus = FocusNode(debugLabel: 'add-source');
-  final _groupFocus = FocusNode(debugLabel: 'source-group-builtin');
+  final _groupFocus = FocusNode(debugLabel: 'source-entry');
   final _groupNodes = <String, FocusNode>{};
   final _catalogRetryFocus = FocusNode(debugLabel: 'source-catalog-retry');
 
@@ -77,7 +98,6 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
 
   @override
   void dispose() {
-    _statusTimer?.cancel();
     _entryFocus.removeListener(_routeEntryFocus);
     for (final node in _groupNodes.values) {
       node.dispose();
@@ -88,26 +108,42 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
     super.dispose();
   }
 
-  void _setStatus(String message, {bool error = false}) {
+  void _toast(String message, {bool error = false}) {
     if (!mounted) return;
-    _statusTimer?.cancel();
-    setState(() {
-      _statusMessage = message;
-      _statusError = error;
-    });
-    _statusTimer = Timer(const Duration(seconds: 4), () {
-      if (mounted) setState(() => _statusMessage = null);
-    });
+    SbToast.show(
+      message,
+      icon: error ? Icons.error_outline_rounded : Icons.check_rounded,
+      tone: error ? SbTone.bad : SbTone.ok,
+    );
   }
 
+  /// 添加配置源：电视上先弹二维码（手机粘贴地址，电视自动收到），也可以
+  /// 改用电视输入；手机上直接输入。
   Future<void> _openAddSourceDialog() async {
-    final url = await showDialog<String>(
-      context: context,
-      builder: (_) => const _AddSourceDialog(),
-    );
-    if (mounted) {
-      _addFocus.requestFocus();
+    String? url;
+    if (!DesignMetrics.of(context).mobile) {
+      final phone = await showPhoneInputSheet(
+        context,
+        kind: PhoneInputKind.source,
+        fallbackTitle: '在电视上输入地址',
+        fallbackSubtitle: '用遥控器或键盘输入，也可以粘贴',
+      );
+      if (!mounted) return;
+      if (phone == null) {
+        _addFocus.requestFocus();
+        return;
+      }
+      url = phone.text;
     }
+    if (url == null) {
+      url = await showSbSheet<String>(
+        context,
+        width: setSheetWidth(context, 860),
+        builder: (_) => const _AddSourceSheet(),
+      );
+      url = url?.trim();
+    }
+    if (mounted) _addFocus.requestFocus();
     if (!mounted || url == null || url.isEmpty) return;
     try {
       if (SourceParser.isCmsApiUrl(url)) {
@@ -124,11 +160,8 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
       await ref.read(sourceLibraryProvider.notifier).add(url);
       if (!mounted) return;
       final group = ref.read(sourceLibraryProvider).groups[url];
-      setState(() {
-        _selectedGroup = url;
-        _statusMessage = null;
-      });
-      // A failed group already shows its error beside the retry action.
+      setState(() => _selectedGroup = url);
+      // 加载失败的分组会在重试按钮旁显示原因，这里不再重复提示
       if (group?.error == null) {
         final library = ref.read(sourceLibraryProvider);
         final imported =
@@ -140,10 +173,10 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
         final shared = imported
             .where((id) => library.originsFor(id).length > 1)
             .length;
-        _setStatus('配置源已添加 · ${imported.length - shared} 个新增 · $shared 个重复已合并');
+        _toast('配置源已添加 · ${imported.length - shared} 个新增 · $shared 个重复已合并');
       }
     } catch (error) {
-      _setStatus('添加失败：${sourceErrorMessage(error)}', error: true);
+      _toast('添加失败：${sourceErrorMessage(error)}', error: true);
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -195,184 +228,210 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
     final showCatalogError =
         catalogError?.error != null &&
         !groups.any((group) => SourceStorage.isBuiltIn(group.url));
-    final body = LayoutBuilder(
-      builder: (context, constraints) {
-        final compact = !PlatformService.isTv && constraints.maxWidth < 620;
-        final header = Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (widget.embedded)
+          const SetHeader(title: '配置源', lead: _sourceLead)
+        else
+          Padding(
+            padding: const EdgeInsets.only(bottom: 28),
+            child: Text(_sourceLead, style: SbText.body.copyWith(height: 1.5)),
+          ),
+        SetGroup(
           children: [
-            if (!compact)
-              Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 24,
-                runSpacing: 16,
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('片源管理', style: AppTypography.headline1),
-                      const SizedBox(height: 6),
-                      Text('重复片源已合并，选择首页内容和搜索范围', style: AppTypography.body),
-                    ],
-                  ),
-                  _SourceButton(
-                    label: _loading ? '正在添加…' : '添加配置源',
-                    icon: Icons.add_rounded,
-                    primary: true,
-                    focusNode: _addFocus,
-                    onActivate: _loading ? null : _openAddSourceDialog,
-                  ),
-                ],
-              ),
-            if (!compact) const SizedBox(height: 20),
-            _SourceOverview(home: home, enabled: library.activeSites.length),
-            if (compact) ...[
-              const SizedBox(height: 12),
-              _SourceButton(
-                label: _loading ? '正在添加…' : '添加配置源',
-                icon: Icons.add_rounded,
-                primary: true,
-                focusNode: _addFocus,
-                onActivate: _loading ? null : _openAddSourceDialog,
-              ),
-            ],
-            SizedBox(height: compact ? 16 : 20),
-            if (showCatalogError) ...[
-              Text(
-                '配置目录：${catalogError!.error}',
-                style: _sourceBody(context).copyWith(color: AppColors.warning),
-              ),
-              const SizedBox(height: 8),
-              _SourceButton(
-                label: catalogError.loading ? '正在更新目录…' : '重试配置目录',
-                icon: Icons.sync_rounded,
-                focusNode: _catalogRetryFocus,
-                onActivate: catalogError.loading
-                    ? null
-                    : () => ref
-                          .read(sourceLibraryProvider.notifier)
-                          .refresh(SourceStorage.officialUrl),
-              ),
-              const SizedBox(height: 16),
-            ],
-            // Eager children keep off-screen groups reachable with a D-pad.
-            if (groups.isNotEmpty)
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.all(3),
-                child: Row(
-                  children: [
-                    for (var index = 0; index < groups.length; index++) ...[
-                      if (index > 0) const SizedBox(width: 12),
-                      _SourceButton(
-                        key: ValueKey(groups[index].url),
-                        label: groups[index].name,
-                        icon: Icons.folder_outlined,
-                        selected: selected?.url == groups[index].url,
-                        focusNode: _groupNodes[groups[index].url],
-                        onActivate: () => setState(() {
-                          _selectedGroup = groups[index].url;
-                        }),
-                      ),
-                    ],
-                  ],
+            SbSettingRow(
+              debugLabel: 'source-home',
+              leading: const SetIcon(
+                icon: Icons.home_rounded,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF6AA8FF), Color(0xFF7A5CFF)],
                 ),
               ),
-            SizedBox(height: compact ? 16 : 20),
+              title: '首页片源',
+              subtitle: '${library.activeSites.length} 个片源已启用 · 搜索汇总所有已启用片源',
+              trailing: SbValueTrailing(home?.name ?? '暂无可用片源'),
+              disabled: library.activeSites.isEmpty,
+              onPressed: library.activeSites.isEmpty
+                  ? null
+                  : () => showHomeSourcePicker(context),
+            ),
+            SbSettingRow(
+              focusNode: _addFocus,
+              leading: const SetIcon(icon: Icons.add_rounded),
+              title: _loading ? '正在添加…' : '添加配置源',
+              subtitle: '支持 CMS 接口、TVBox 配置和 OuonnkiTV 片源列表',
+              disabled: _loading,
+              trailing: const Icon(Icons.chevron_right_rounded, size: 30),
+              onPressed: _loading ? null : _openAddSourceDialog,
+            ),
           ],
-        );
-        final contents = _SourceGroupContents(
+        ),
+        if (showCatalogError) ...[
+          const SizedBox(height: 24),
+          Text(
+            '配置目录：${catalogError!.error}',
+            style: SbText.sub.copyWith(color: SbColors.warn),
+          ),
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SbButton(
+              label: catalogError.loading ? '正在更新目录…' : '重试配置目录',
+              icon: Icons.sync_rounded,
+              height: 60,
+              over: GlassOver.content,
+              focusNode: _catalogRetryFocus,
+              onPressed: catalogError.loading
+                  ? null
+                  : () => ref
+                        .read(sourceLibraryProvider.notifier)
+                        .refresh(SourceStorage.officialUrl),
+            ),
+          ),
+        ],
+        if (groups.isNotEmpty) ...[
+          const SetGroupTitle('配置源分组'),
+          // 不懒加载：屏幕外的分组也要能用方向键走到
+          SbRevealOnFocus(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                children: [
+                  for (var index = 0; index < groups.length; index++) ...[
+                    if (index > 0) const SizedBox(width: 14),
+                    SbChip(
+                      key: ValueKey(groups[index].url),
+                      label: groups[index].name,
+                      icon: Icons.folder_outlined,
+                      on: selected?.url == groups[index].url,
+                      trailing: selected?.url == groups[index].url
+                          ? const Icon(Icons.check_rounded, size: 24)
+                          : null,
+                      over: GlassOver.content,
+                      focusNode: _groupNodes[groups[index].url],
+                      onPressed: () => setState(() {
+                        _selectedGroup = groups[index].url;
+                      }),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 24),
+        _SourceGroupContents(
           key: ValueKey(selected?.url),
           group: selected,
           checking: checking,
           onCheck: () => ref.read(sourceHealthProvider.notifier).refreshAll(),
           onRemoved: () {
             if (!mounted) return;
-            setState(() {
-              _selectedGroup = null;
-            });
+            setState(() => _selectedGroup = null);
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (mounted) _requestGroupFocus();
             });
           },
-          onBackToNavigation: widget.onBackToNavigation,
-        );
-        return _SourceDensity(
-          compact: compact,
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(
-              compact ? 16 : 32,
-              compact ? 12 : 24,
-              compact ? 16 : 32,
-              12,
-            ),
-            child: Column(
-              children: [
-                Expanded(
-                  child: compact || constraints.maxHeight < 520
-                      ? SingleChildScrollView(
-                          child: Column(children: [header, contents]),
-                        )
-                      : Column(
-                          children: [
-                            header,
-                            Expanded(
-                              child: SingleChildScrollView(child: contents),
-                            ),
-                          ],
-                        ),
-                ),
-                if (!compact && PlatformService.needsFocusSystem)
-                  const _RemoteHelp(),
-              ],
-            ),
-          ),
-        );
-      },
+        ),
+      ],
     );
-    final withStatus = Focus(
+
+    final content = widget.embedded ? body : _standalone(context, body);
+    return Focus(
       focusNode: _entryFocus,
       skipTraversal: true,
       autofocus: !widget.embedded && PlatformService.needsFocusSystem,
-      child: Stack(
+      child: content,
+    );
+  }
+
+  /// `/source` 单独打开：深色玻璃窗口（手机为单列整页）
+  Widget _standalone(BuildContext context, Widget body) {
+    final header = Row(
+      children: [
+        SbRoundButton(
+          icon: Icons.arrow_back_rounded,
+          size: 56,
+          tooltip: '返回',
+          debugLabel: 'source-back',
+          over: context.design.compact ? GlassOver.backdrop : GlassOver.content,
+          onPressed: () => Navigator.maybePop(context),
+        ),
+        const SizedBox(width: 20),
+        Expanded(
+          child: Text(
+            '配置源管理',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: SbText.h1,
+          ),
+        ),
+      ],
+    );
+    if (context.design.compact) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          body,
-          if (_statusMessage != null)
-            Positioned(
-              bottom: 64,
-              left: 24,
-              right: 24,
-              child: Semantics(
-                liveRegion: true,
-                child: _StatusBanner(
-                  text: _statusMessage!,
-                  error: _statusError,
+          Padding(
+            padding: const EdgeInsets.fromLTRB(40, 60, 40, 0),
+            child: header,
+          ),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(40, 28, 40, 80),
+              child: body,
+            ),
+          ),
+        ],
+      );
+    }
+    final size = context.design.size;
+    final width = math.min(1500.0, size.width - 2 * SbSize.safeX);
+    return Stack(
+      children: [
+        Positioned(
+          top: 60,
+          bottom: 60,
+          left: (size.width - width) / 2,
+          width: width,
+          // 玻璃只做背景（切换界面效果时玻璃内部会重建，内容不受影响）
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              const Glass(dark: true, radius: 52),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(52),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(44, 40, 56, 0),
+                      child: Row(
+                        children: [
+                          Expanded(child: header),
+                          const SbKeyHints([('OK', '管理'), ('返回', '上一级')]),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(56, 28, 56, 120),
+                        child: body,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ),
-        ],
-      ),
-    );
-    if (widget.embedded) return withStatus;
-    return Scaffold(
-      appBar: AppBar(title: const Text('配置源管理')),
-      body: SafeArea(
-        child: Focus(
-          canRequestFocus: false,
-          onKeyEvent: (_, event) {
-            if (event is KeyDownEvent &&
-                (event.logicalKey == LogicalKeyboardKey.escape ||
-                    event.logicalKey == LogicalKeyboardKey.browserBack ||
-                    event.logicalKey == LogicalKeyboardKey.gameButtonB)) {
-              Navigator.maybePop(context);
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
-          child: withStatus,
+            ],
+          ),
         ),
-      ),
+      ],
     );
   }
 }

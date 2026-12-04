@@ -69,6 +69,13 @@ class AggregateDetailState {
   final Set<String> checking;
   final int completed;
   final String? initialSelection;
+
+  /// 按需跨站查找（[CrossSiteNotifier]）：正在按片名搜其他站点
+  final bool searching;
+
+  /// 跨站查找已经搜过的站点数 / 要搜的站点数
+  final int searched;
+  final int searchTotal;
   const AggregateDetailState({
     required this.candidates,
     this.resolved = const [],
@@ -76,7 +83,13 @@ class AggregateDetailState {
     this.checking = const {},
     this.completed = 0,
     this.initialSelection,
+    this.searching = false,
+    this.searched = 0,
+    this.searchTotal = 0,
   });
+
+  ResolvedVideoSource? resolvedOf(String identity) =>
+      resolved.where((s) => s.identity == identity).firstOrNull;
 
   bool get loading => completed < candidates.length;
   String? get firstAvailableIdentity {
@@ -105,18 +118,25 @@ class AggregateDetailState {
   }
 
   AggregateDetailState copyWith({
+    List<VideoItem>? candidates,
     List<ResolvedVideoSource>? resolved,
     Map<String, String>? failures,
     Set<String>? checking,
     int? completed,
     String? initialSelection,
+    bool? searching,
+    int? searched,
+    int? searchTotal,
   }) => AggregateDetailState(
-    candidates: candidates,
+    candidates: candidates ?? this.candidates,
     resolved: resolved ?? this.resolved,
     failures: failures ?? this.failures,
     checking: checking ?? this.checking,
     completed: completed ?? this.completed,
     initialSelection: initialSelection ?? this.initialSelection,
+    searching: searching ?? this.searching,
+    searched: searched ?? this.searched,
+    searchTotal: searchTotal ?? this.searchTotal,
   );
 }
 
@@ -126,6 +146,7 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
   final double Function(Site) scoreSource;
   final String? preferredSiteIdentity;
   final _tokens = <String, CancelToken>{};
+  final _inflight = <String, Future<void>>{};
   static const perSourceBudget = Duration(seconds: 6);
 
   AggregateDetailNotifier({
@@ -193,7 +214,48 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
 
   Future<void> retry(VideoItem video) => _fetch(video);
 
-  Future<void> _fetch(VideoItem video) async {
+  /// 取这个片源的详情（已经取到就直接用；正在取就等它）。取不到返回 null。
+  Future<ResolvedVideoSource?> resolve(VideoItem video) async {
+    final id = videoSourceIdentity(video);
+    final done = state.resolvedOf(id);
+    if (done != null) return done;
+    await _fetch(video);
+    return mounted ? state.resolvedOf(id) : null;
+  }
+
+  /// 加入一个已经取到详情的片源（播放器里换过去的站点、详情页自己的站点）
+  void adopt(ResolvedVideoSource source) {
+    if (!mounted) return;
+    final id = source.identity;
+    state = state.copyWith(
+      candidates: state.candidates.any((v) => videoSourceIdentity(v) == id)
+          ? null
+          : List.unmodifiable([...state.candidates, source.video]),
+      resolved: [...state.resolved.where((s) => s.identity != id), source],
+      failures: {...state.failures}..remove(id),
+    );
+  }
+
+  /// 加入新找到的候选（不取详情）
+  void addCandidate(VideoItem video) {
+    if (!mounted) return;
+    final id = videoSourceIdentity(video);
+    if (state.candidates.any((v) => videoSourceIdentity(v) == id)) return;
+    state = state.copyWith(
+      candidates: List.unmodifiable([...state.candidates, video]),
+    );
+  }
+
+  Future<void> _fetch(VideoItem video) {
+    final id = videoSourceIdentity(video);
+    if (!mounted) return Future.value();
+    // 回调不能返回 remove 的结果（那是这个 future 自己，会互相等死）
+    return _inflight[id] ??= _load(video).whenComplete(() {
+      _inflight.remove(id);
+    });
+  }
+
+  Future<void> _load(VideoItem video) async {
     final id = videoSourceIdentity(video);
     if (!mounted || _tokens.containsKey(id)) return;
     final site = sites[video.siteKey];

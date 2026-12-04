@@ -48,6 +48,12 @@ class MediaKitEngine implements VideoEngine {
   final _errorCtrl = StreamController<String>.broadcast();
   final _qualitiesCtrl = StreamController<List<VideoQuality>>.broadcast();
   final _currentQualityCtrl = StreamController<VideoQuality>.broadcast();
+  final _subtitlesCtrl = StreamController<List<SubtitleChoice>>.broadcast();
+  final _currentSubtitleCtrl = StreamController<SubtitleChoice?>.broadcast();
+
+  // 字幕 id → 原始 SubtitleTrack（setSubtitleTrack 需要原始对象）
+  final Map<String, SubtitleTrack> _subtitleById = {};
+  List<SubtitleChoice> _subtitles = const [];
 
   // 画质 id → 原始 VideoTrack（setVideoTrack 需要原始对象）
   final Map<String, VideoTrack> _trackById = {};
@@ -149,9 +155,27 @@ class MediaKitEngine implements VideoEngine {
           .toList();
       usable.sort((a, b) => (b.h ?? 0).compareTo(a.h ?? 0));
       _qualitiesCtrl.add(usable.map(_toQuality).toList(growable: false));
+
+      _subtitleById.clear();
+      final subs = <SubtitleChoice>[];
+      for (final t in tracks.subtitle) {
+        if (t.id == 'auto' || t.id == 'no') continue;
+        _subtitleById[t.id] = t;
+        subs.add(
+          SubtitleChoice(id: t.id, label: _subtitleLabel(t, subs.length)),
+        );
+      }
+      _subtitles = List.unmodifiable(subs);
+      _subtitlesCtrl.add(_subtitles);
     });
 
     _trackSub = _player.stream.track.listen((track) {
+      final sid = track.subtitle.id;
+      _currentSubtitleCtrl.add(
+        sid == 'no' || sid == 'auto'
+            ? null
+            : _subtitles.where((c) => c.id == sid).firstOrNull,
+      );
       final v = track.video;
       if (v.id == 'auto' || v.id == 'no') {
         _selectedBitrate = null;
@@ -262,6 +286,45 @@ class MediaKitEngine implements VideoEngine {
       _player.setVolume((v01.clamp(0.0, 1.0)) * 100);
 
   @override
+  Stream<List<SubtitleChoice>> get subtitlesStream => _subtitlesCtrl.stream;
+
+  @override
+  Stream<SubtitleChoice?> get currentSubtitleStream =>
+      _currentSubtitleCtrl.stream;
+
+  @override
+  Future<void> setSubtitle(SubtitleChoice? s) async {
+    final track = s == null ? null : _subtitleById[s.id];
+    await _player.setSubtitleTrack(track ?? SubtitleTrack.no());
+  }
+
+  /// 字幕名：片源写了标题就用标题，否则按语言代码翻成中文
+  static String _subtitleLabel(SubtitleTrack t, int index) {
+    final title = t.title?.trim() ?? '';
+    if (title.isNotEmpty) return title;
+    final lang = (t.language ?? '').trim().toLowerCase();
+    const names = {
+      'chi': '中文',
+      'zho': '中文',
+      'zh': '中文',
+      'chs': '简体中文',
+      'cht': '繁体中文',
+      'zh-cn': '简体中文',
+      'zh-hans': '简体中文',
+      'zh-tw': '繁体中文',
+      'zh-hant': '繁体中文',
+      'eng': '英文',
+      'en': '英文',
+      'jpn': '日文',
+      'ja': '日文',
+      'kor': '韩文',
+      'ko': '韩文',
+    };
+    return names[lang] ??
+        (lang.isNotEmpty ? lang.toUpperCase() : '字幕 ${index + 1}');
+  }
+
+  @override
   Future<void> setQuality(VideoQuality q) async {
     _selectedBitrate = q.bitrate;
     await _applyDynamicCacheTuning();
@@ -298,6 +361,8 @@ class MediaKitEngine implements VideoEngine {
     await _errorCtrl.close();
     await _qualitiesCtrl.close();
     await _currentQualityCtrl.close();
+    await _subtitlesCtrl.close();
+    await _currentSubtitleCtrl.close();
     await _player.dispose();
   }
 }

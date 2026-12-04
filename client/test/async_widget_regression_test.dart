@@ -1,56 +1,67 @@
 import 'dart:async';
 
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/cover/cover_resolver.dart';
 import 'package:streambox/data/cover/providers.dart';
-import 'package:streambox/data/models/category.dart';
-import 'package:streambox/data/models/site.dart';
 import 'package:streambox/data/models/video_item.dart';
-import 'package:streambox/data/models/video_list_result.dart';
-import 'package:streambox/data/sources/cms_api.dart';
-import 'package:streambox/features/home/category_detail_screen.dart';
-import 'package:streambox/features/home/providers/categories_provider.dart';
-import 'package:streambox/features/home/widgets/hero_banner.dart';
+import 'package:streambox/features/home/widgets/home_feature.dart';
 import 'package:streambox/widgets/resolvable_cover.dart';
 
 void main() {
-  testWidgets('hero clamps its index when replacement items are shorter', (
+  testWidgets('home feature swaps to a replacement title without errors', (
     tester,
   ) async {
-    final items = ValueNotifier<List<VideoItem>>(
-      List.generate(5, (index) => _video('$index')),
-    );
-    addTearDown(items.dispose);
+    final item = ValueNotifier<VideoItem?>(_video('0'));
+    addTearDown(item.dispose);
+    final nodes = List.generate(3, (_) => FocusNode());
+    addTearDown(() {
+      for (final n in nodes) {
+        n.dispose();
+      }
+    });
 
     await tester.pumpWidget(
       ProviderScope(
+        overrides: [coverResolverProvider.overrideWithValue(_NoCover())],
         child: MaterialApp(
-          home: ValueListenableBuilder<List<VideoItem>>(
-            valueListenable: items,
-            builder: (context, value, _) => HeroBanner(
-              items: value,
-              autoPlayInterval: const Duration(milliseconds: 10),
-              onItemFocused: (_) {},
-              onItemSelected: (_) {},
-              onItemPlay: (_) async {},
+          home: Material(
+            child: ValueListenableBuilder<VideoItem?>(
+              valueListenable: item,
+              builder: (context, value, _) => HomeFeature(
+                video: value,
+                playNode: nodes[0],
+                infoNode: nodes[1],
+                favNode: nodes[2],
+                onPlay: () {},
+                onInfo: () {},
+                onFavorite: () {},
+                onMenu: (_) {},
+              ),
             ),
           ),
         ),
       ),
     );
-    for (var i = 0; i < 4; i++) {
-      await tester.pump(const Duration(milliseconds: 11));
-    }
+    expect(find.text('Title 0'), findsOneWidget);
 
-    items.value = [_video('replacement')];
-    await tester.pump();
+    // 快速连换：旧标题淡出时又换了一次，最后停在最新的那部
+    item.value = _video('1');
+    await tester.pump(const Duration(milliseconds: 40));
+    item.value = _video('replacement');
+    await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
     expect(find.text('Title replacement'), findsOneWidget);
+    expect(find.text('Title 0'), findsNothing);
+    expect(find.text('Title 1'), findsNothing);
+
+    // 数据没了：回到骨架，按钮收起
+    item.value = null;
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.text('播放'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -96,37 +107,6 @@ void main() {
       'https://images.example/new.jpg',
     );
   });
-
-  testWidgets('category load failures show an explicit retry action', (
-    tester,
-  ) async {
-    await tester.pumpWidget(
-      ProviderScope(
-        overrides: [cmsApiProvider.overrideWithValue(_FailingCmsApi())],
-        child: const MaterialApp(
-          home: CategoryDetailScreen(
-            category: Category(
-              id: 'movies',
-              name: '电影',
-              siteKey: 'site',
-              type: CategoryType.dynamic,
-            ),
-            site: Site(
-              key: 'site',
-              name: 'Site',
-              type: 3,
-              api: 'https://cms.example/api',
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pump();
-
-    expect(find.text('加载失败，请检查网络或片源状态'), findsOneWidget);
-    expect(find.text('重试'), findsOneWidget);
-    expect(find.text('暂无内容'), findsNothing);
-  });
 }
 
 VideoItem _video(String id) => VideoItem(
@@ -148,14 +128,7 @@ class _ControlledCoverResolver implements CoverResolver {
   }
 }
 
-class _FailingCmsApi extends CmsApi {
-  _FailingCmsApi() : super(Dio());
-
+class _NoCover extends CoverResolver {
   @override
-  Future<VideoListResult> fetchVideoList({
-    required Site site,
-    required String categoryId,
-    int page = 1,
-    String? year,
-  }) => Future.error(StateError('offline'));
+  Future<ResolvedCover?> resolve(String title, String? year) async => null;
 }

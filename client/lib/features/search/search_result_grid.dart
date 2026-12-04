@@ -5,83 +5,116 @@ _VideoIdentity _videoIdentity(VideoItem video) => video.aggregateKey == null
     ? (site: video.siteKey, id: video.id)
     : (site: 'aggregate', id: video.aggregateKey!);
 
-/// Explicit row/column navigation also reaches cells outside the lazy viewport.
-/// Keys include the source so equal video IDs from different sites stay distinct.
-class _SearchResultGrid extends ConsumerStatefulWidget {
-  final List<VideoItem> items;
-  final String? query;
-  final VoidCallback onExit;
-  final VoidCallback onTop;
-  final ValueChanged<VideoItem> onSelected;
+/// 搜索结果网格（`#sGrid`）：按片子合并，结果陆续到达时只追加、不重建已有
+/// 卡片，焦点不会因此丢失；新到的卡片上浮、放大、淡入（原型 `resultsPaint`）。
+/// 方向键按行列走，懒加载外的行也能到达。
+class _SearchResultGrid extends StatefulWidget {
   const _SearchResultGrid({
     super.key,
     required this.items,
     required this.query,
-    required this.onExit,
+    required this.columns,
+    required this.cardWidth,
+    required this.cardHeight,
+    required this.colGap,
+    required this.rowGap,
+    required this.padding,
+    required this.badgeOf,
+    required this.onOpen,
+    required this.onPlay,
+    required this.onMenu,
+    required this.onFocused,
     required this.onTop,
-    required this.onSelected,
   });
 
+  final List<VideoItem> items;
+  final String query;
+  final int columns;
+  final double cardWidth;
+  final double cardHeight;
+  final double colGap;
+  final double rowGap;
+  final EdgeInsets padding;
+  final String Function(VideoItem video) badgeOf;
+  final ValueChanged<VideoItem> onOpen;
+  final ValueChanged<VideoItem> onPlay;
+
+  /// 菜单键 / 长按 OK：[from] 是卡片的 context，菜单从卡片放大出来
+  final void Function(VideoItem video, BuildContext from) onMenu;
+  final ValueChanged<VideoItem> onFocused;
+
+  /// 第一行按上键
+  final VoidCallback onTop;
+
   @override
-  ConsumerState<_SearchResultGrid> createState() => _SearchResultGridState();
+  State<_SearchResultGrid> createState() => _SearchResultGridState();
 }
 
-class _SearchResultGridState extends ConsumerState<_SearchResultGrid> {
+class _SearchResultGridState extends State<_SearchResultGrid> {
   final _scroll = ScrollController();
   final _nodes = <_VideoIdentity, FocusNode>{};
   late List<VideoItem> _items;
   _VideoIdentity? _current;
-  int _columns = 1;
-  double _rowExtent = 300;
   int _focusEpoch = 0;
+
+  /// 这一批新到、还没播过入场的卡片 → 在这一批里的序号（错开 15ms）
+  final _fresh = <_VideoIdentity, int>{};
+
+  bool get hasItems => _items.isNotEmpty;
 
   void _readItems() {
     final seen = <_VideoIdentity>{};
-    _items = widget.items
-        .where((video) => seen.add(_videoIdentity(video)))
-        .toList();
+    _items = widget.items.where((v) => seen.add(_videoIdentity(v))).toList();
+  }
+
+  /// 记下新到的卡片；上一批没建出来（在屏幕外）的不再补播
+  void _markFresh(Set<_VideoIdentity> before) {
+    _fresh.clear();
+    for (final v in _items) {
+      final id = _videoIdentity(v);
+      if (!before.contains(id)) _fresh[id] = _fresh.length;
+    }
   }
 
   @override
   void initState() {
     super.initState();
     _readItems();
+    _markFresh(const {});
   }
 
   @override
-  void didUpdateWidget(covariant _SearchResultGrid oldWidget) {
-    super.didUpdateWidget(oldWidget);
+  void didUpdateWidget(covariant _SearchResultGrid old) {
+    super.didUpdateWidget(old);
     final focused = _nodes[_current]?.hasFocus == true;
-    final previousIndex = _items.indexWhere(
-      (video) => _videoIdentity(video) == _current,
-    );
+    final previous = _items.indexWhere((v) => _videoIdentity(v) == _current);
+    final before = {for (final v in _items) _videoIdentity(v)};
     _readItems();
-    if (oldWidget.query != widget.query) {
+    _markFresh(old.query != widget.query ? const {} : before);
+    if (old.query != widget.query) {
       _focusEpoch++;
       _current = null;
       if (_scroll.hasClients) _scroll.jumpTo(0);
-    } else if (_current != null) {
-      final nextIndex = _items.indexWhere(
-        (video) => _videoIdentity(video) == _current,
-      );
-      if (focused && nextIndex != previousIndex) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
-          if (nextIndex < 0) {
-            widget.onExit();
-          } else {
-            _focusIndex(nextIndex);
-          }
-        });
-      }
+      return;
     }
+    if (_current == null || !focused) return;
+    final next = _items.indexWhere((v) => _videoIdentity(v) == _current);
+    if (next == previous) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (next < 0) {
+        widget.onTop();
+      } else {
+        _focusIndex(next);
+      }
+    });
   }
 
   @override
   void dispose() {
     _scroll.dispose();
-    for (final node in _nodes.values) {
-      node.dispose();
+    for (final n in _nodes.values) {
+      n.dispose();
     }
     super.dispose();
   }
@@ -91,11 +124,14 @@ class _SearchResultGridState extends ConsumerState<_SearchResultGrid> {
     () => FocusNode(debugLabel: 'search-video-${video.siteKey}-${video.id}'),
   );
 
+  void scrollToTop() {
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+  }
+
+  /// 落在上次的卡片上（默认第一张）
   void focusCurrent() {
-    final index = _items.indexWhere(
-      (video) => _videoIdentity(video) == _current,
-    );
-    _focusIndex(index < 0 ? 0 : index);
+    final i = _items.indexWhere((v) => _videoIdentity(v) == _current);
+    _focusIndex(i < 0 ? 0 : i);
   }
 
   void _focusIndex(int index) {
@@ -105,45 +141,49 @@ class _SearchResultGridState extends ConsumerState<_SearchResultGrid> {
     final node = _node(video);
     _current = _videoIdentity(video);
     final epoch = ++_focusEpoch;
-    if (node.context != null) {
+    if (_isLive(node)) {
       node.requestFocus();
       return;
     }
     if (_scroll.hasClients) {
-      final offset = (index ~/ _columns) * _rowExtent;
+      final row = index ~/ widget.columns;
+      final offset = row * (widget.cardHeight + widget.rowGap);
       _scroll.jumpTo(offset.clamp(0, _scroll.position.maxScrollExtent));
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && epoch == _focusEpoch && node.context != null) {
+      if (mounted && epoch == _focusEpoch && _isLive(node)) {
         node.requestFocus();
       }
     });
   }
 
-  KeyEventResult _move(int index, KeyEvent event) {
-    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+  KeyEventResult _move(int index, KeyEvent e) {
+    if (e is! KeyDownEvent && e is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
-    final key = event.logicalKey;
+    final n = widget.columns;
+    final key = e.logicalKey;
     if (key == LogicalKeyboardKey.arrowLeft) {
-      if (index % _columns == 0) {
-        widget.onExit();
-      } else {
-        _focusIndex(index - 1);
-      }
+      // 第一列按左交给页面：回到键盘
+      if (index % n == 0) return KeyEventResult.ignored;
+      _focusIndex(index - 1);
     } else if (key == LogicalKeyboardKey.arrowRight) {
-      if (index % _columns < _columns - 1 && index + 1 < _items.length) {
+      if (index % n < n - 1 && index + 1 < _items.length) {
         _focusIndex(index + 1);
+      } else {
+        SbFocusRegistry.nudgePrimary(TraversalDirection.right);
       }
     } else if (key == LogicalKeyboardKey.arrowUp) {
-      if (index < _columns) {
+      if (index < n) {
         widget.onTop();
       } else {
-        _focusIndex(index - _columns);
+        _focusIndex(index - n);
       }
     } else if (key == LogicalKeyboardKey.arrowDown) {
-      if (index ~/ _columns < (_items.length - 1) ~/ _columns) {
-        _focusIndex((index + _columns).clamp(0, _items.length - 1));
+      if (index ~/ n < (_items.length - 1) ~/ n) {
+        _focusIndex(math.min(index + n, _items.length - 1));
+      } else {
+        SbFocusRegistry.nudgePrimary(TraversalDirection.down);
       }
     } else {
       return KeyEventResult.ignored;
@@ -151,179 +191,138 @@ class _SearchResultGridState extends ConsumerState<_SearchResultGrid> {
     return KeyEventResult.handled;
   }
 
+  static String? _subtitle(VideoItem v) {
+    final parts = [
+      v.mediaType ?? v.category,
+      v.year,
+    ].whereType<String>().map((s) => s.trim()).where((s) => s.isNotEmpty);
+    return parts.isEmpty ? null : parts.join('  ');
+  }
+
   @override
   Widget build(BuildContext context) {
-    final sourceNames = {
-      for (final site in ref.watch(sitesProvider)) site.key: site.name,
-    };
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth - 8;
-        const gap = 16.0;
-        const minCardWidth = 200.0;
-        const minFittedCardWidth = 120.0;
-        const maxColumns = 6;
-        final scale = MediaQuery.textScalerOf(context);
-        final infoHeight = scale.scale(18) * 2.6 + scale.scale(15) * 1.4 + 24;
-        double cardWidthFor(int columns) =>
-            (width - gap * (columns - 1)) / columns;
-        double heightFor(int columns) =>
-            (cardWidthFor(columns) - 4) * 1.5 + infoHeight;
-        _columns = ((width + gap) / (minCardWidth + gap)).floor().clamp(
-          2,
-          maxColumns,
-        );
-        // A whole card, title included, must fit the viewport on short TV
-        // layouts (960x540 logical), otherwise the title is never visible.
-        final viewportHeight = constraints.maxHeight - 24;
-        while (viewportHeight.isFinite &&
-            _columns < maxColumns &&
-            heightFor(_columns) > viewportHeight &&
-            cardWidthFor(_columns + 1) >= minFittedCardWidth) {
-          _columns++;
-        }
-        final height = heightFor(_columns);
-        _rowExtent = height + gap;
-        return GridView.builder(
-          key: const ValueKey('search-result-grid'),
-          controller: _scroll,
-          padding: const EdgeInsets.fromLTRB(4, 4, 4, 20),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: _columns,
-            mainAxisExtent: height,
-            crossAxisSpacing: gap,
-            mainAxisSpacing: gap,
-          ),
-          itemCount: _items.length,
-          findChildIndexCallback: (key) {
-            if (key is! ValueKey<_VideoIdentity>) return null;
-            final index = _items.indexWhere(
-              (video) => _videoIdentity(video) == key.value,
-            );
-            return index < 0 ? null : index;
-          },
-          itemBuilder: (context, index) {
-            final video = _items[index];
-            final identity = _videoIdentity(video);
-            return Focus(
-              key: ValueKey(identity),
-              canRequestFocus: false,
-              onKeyEvent: (_, event) => _move(index, event),
-              child: Semantics(
-                button: true,
-                label:
-                    '${video.title}，${video.sources.length > 1 ? '${video.sources.map((v) => v.siteKey).toSet().length} 个片源' : sourceNames[video.siteKey] ?? ''}，确认查看详情',
-                child: TvFocusable(
-                  focusNode: _node(video),
-                  onActivate: () => widget.onSelected(video),
-                  onFocusChange: (focused) {
-                    if (focused) _current = identity;
-                  },
-                  builder: (context, focused) => MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 140),
-                      clipBehavior: Clip.antiAlias,
-                      decoration: BoxDecoration(
-                        color: focused
-                            ? const Color(0xFF34343B)
-                            : const Color(0xFF1C1C20),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: focused ? Colors.white : Colors.transparent,
-                          width: 2,
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Expanded(
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                ResolvableCover(
-                                  directUrl: video.cover,
-                                  title: video.title,
-                                  year: video.year,
-                                  seed: '${video.siteKey}:${video.id}',
-                                  memCacheWidth: 400,
-                                ),
-                                if (video.remarks?.isNotEmpty == true)
-                                  Positioned(
-                                    top: 8,
-                                    right: 8,
-                                    left: 8,
-                                    child: Align(
-                                      alignment: Alignment.centerRight,
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 8,
-                                          vertical: 4,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: Colors.black.withAlpha(190),
-                                          borderRadius: BorderRadius.circular(
-                                            6,
-                                          ),
-                                        ),
-                                        child: Text(
-                                          video.remarks!,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: AppTypography.caption.copyWith(
-                                            color: Colors.white,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                SizedBox(
-                                  height: scale.scale(18) * 2.6,
-                                  child: Text(
-                                    video.title,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: AppTypography.body.copyWith(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w600,
-                                      height: 1.3,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  widget.query == null
-                                      ? (video.year ?? '最近更新')
-                                      : video.sources.length > 1
-                                      ? '${video.year ?? ''} · ${video.sources.map((v) => v.siteKey).toSet().length} 个片源'
-                                      : sourceNames[video.siteKey] ?? '未知片源',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: AppTypography.caption.copyWith(
-                                    fontSize: 15,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
+    return GridView.builder(
+      key: const ValueKey('search-result-grid'),
+      controller: _scroll,
+      padding: widget.padding,
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: widget.columns,
+        mainAxisExtent: widget.cardHeight,
+        crossAxisSpacing: widget.colGap,
+        mainAxisSpacing: widget.rowGap,
+      ),
+      itemCount: _items.length,
+      findChildIndexCallback: (key) {
+        if (key is! ValueKey<_VideoIdentity>) return null;
+        final i = _items.indexWhere((v) => _videoIdentity(v) == key.value);
+        return i < 0 ? null : i;
+      },
+      itemBuilder: (context, index) {
+        final video = _items[index];
+        final identity = _videoIdentity(video);
+        final badge = widget.badgeOf(video);
+        // 只在第一次建出来时播；滚出去再回来不重播
+        final order = _fresh.remove(identity);
+        return SbRevealOnFocus(
+          key: ValueKey(identity),
+          padStart: widget.padding.top,
+          padEnd: 80,
+          child: _ArriveIn(
+            play: order != null && !context.sbReduceMotion,
+            delay: Duration(milliseconds: math.min(order ?? 0, 6) * 15),
+            child: Semantics(
+              label: '${video.title}，$badge',
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: Builder(
+                  builder: (cardCtx) => SbPosterCard.poster(
+                    title: video.title,
+                    imageUrl: video.cover,
+                    year: video.year,
+                    subtitle: _subtitle(video),
+                    badge: badge,
+                    width: widget.cardWidth,
+                    height: widget.cardHeight,
+                    titleSize: 22,
+                    focusNode: _node(video),
+                    onPressed: () => widget.onOpen(video),
+                    onPlay: () => widget.onPlay(video),
+                    onMenu: () => widget.onMenu(video, cardCtx),
+                    onFocusChange: (f) {
+                      if (!f) return;
+                      _current = identity;
+                      widget.onFocused(video);
+                    },
+                    onKeyEvent: (_, e) => _move(index, e),
                   ),
                 ),
               ),
-            );
-          },
+            ),
+          ),
         );
       },
     );
   }
+}
+
+/// 新到的结果卡片上浮、放大、淡入（0.3 秒，原型 `gsap.from(c, {y: 30,
+/// scale: .9})`）。播不播、等多久在第一次建出来时定下，之后重建不影响。结构
+/// 始终不变（不播或播完也包着 Opacity / Transform），子树不会被重建。只用位移、
+/// 缩放和透明度，三档效果都保留；减少动态效果时不播。
+class _ArriveIn extends StatefulWidget {
+  const _ArriveIn({
+    required this.play,
+    required this.delay,
+    required this.child,
+  });
+
+  final bool play;
+  final Duration delay;
+  final Widget child;
+
+  @override
+  State<_ArriveIn> createState() => _ArriveInState();
+}
+
+class _ArriveInState extends State<_ArriveIn>
+    with SingleTickerProviderStateMixin {
+  static const _run = 300;
+  late final int _wait = widget.delay.inMilliseconds;
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: Duration(milliseconds: _run + _wait),
+    value: widget.play ? 0 : 1,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.play) _c.forward();
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _c,
+    builder: (context, child) {
+      final t = _c.value >= 1
+          ? 1.0
+          : SbMotion.expoOut.transform(
+              ((_c.value * (_run + _wait) - _wait) / _run).clamp(0.0, 1.0),
+            );
+      return Opacity(
+        opacity: t,
+        child: Transform.translate(
+          offset: Offset(0, 30 * (1 - t)),
+          child: Transform.scale(scale: .9 + .1 * t, child: child),
+        ),
+      );
+    },
+    child: widget.child,
+  );
 }

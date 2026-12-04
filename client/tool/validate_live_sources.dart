@@ -23,6 +23,9 @@ void main(List<String> args) {
       stdout.writeln(
         '${item.isEnabled ? '启用' : '停用'} · ${item.id} · ${item.name} · ${item.url}',
       );
+      for (final epg in item.epgUrls) {
+        stdout.writeln('    节目单 · $epg');
+      }
     }
   } catch (error) {
     stderr.writeln('校验失败：$error');

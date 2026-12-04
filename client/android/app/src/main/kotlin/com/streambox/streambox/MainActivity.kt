@@ -1,10 +1,13 @@
 package com.streambox.streambox
 
 import android.app.UiModeManager
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.net.TrafficStats
 import android.os.Process
+import android.speech.RecognizerIntent
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -13,6 +16,9 @@ import com.streambox.streambox.update.AppUpdateInstaller
 
 class MainActivity : FlutterActivity() {
     private var updates: AppUpdateInstaller? = null
+
+    /** 正在等系统语音识别返回的调用（同一时间只有一个） */
+    private var voiceResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -24,6 +30,32 @@ class MainActivity : FlutterActivity() {
         updates = AppUpdateInstaller(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.streambox/updates")
             .setMethodCallHandler { call, result -> updates?.handle(call, result) ?: result.notImplemented() }
+
+        // 语音搜索：调起系统语音识别（RecognizerIntent），返回识别出的第一句话；
+        // 用户取消或没听清时返回 null。录音由识别 App 自己负责，本应用不需要录音权限。
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.streambox/voice",
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "available" -> result.success(voiceIntent(null).resolveActivity(packageManager) != null)
+                "listen" -> {
+                    if (voiceResult != null) {
+                        result.error("busy", "正在识别", null)
+                    } else {
+                        try {
+                            voiceResult = result
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(voiceIntent(call.argument<String>("prompt")), REQ_VOICE)
+                        } catch (e: ActivityNotFoundException) {
+                            voiceResult = null
+                            result.error("unavailable", "这台设备没有语音识别", null)
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -62,6 +94,32 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun voiceIntent(prompt: String?) =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (prompt != null) putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+        }
+
+    @Deprecated("FlutterActivity 仍通过 onActivityResult 回传结果")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_VOICE) {
+            val pending = voiceResult
+            voiceResult = null
+            val text =
+                if (resultCode == RESULT_OK) {
+                    data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                } else {
+                    null
+                }
+            pending?.success(text)
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onResume() {
         super.onResume()
         updates?.onResume()
@@ -73,8 +131,13 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        voiceResult = null
         updates?.close()
         updates = null
         super.onDestroy()
+    }
+
+    private companion object {
+        const val REQ_VOICE = 0x5B01
     }
 }

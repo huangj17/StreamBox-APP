@@ -7,6 +7,9 @@ class PlayerSettingsStorage {
   // 存储 key
   static const _keyHardwareDecode = 'hardware_decode';
   static const _keyDefaultSpeed = 'default_speed';
+  static const _keyAutoNext = 'auto_next';
+  static const _keySkipIntro = 'skip_intro';
+  static const _keyLiveUpNext = 'live_up_next';
 
   late Box _box;
 
@@ -23,4 +26,16 @@ class PlayerSettingsStorage {
   double get defaultSpeed =>
       (_box.get(_keyDefaultSpeed, defaultValue: 1.0) as num).toDouble();
   set defaultSpeed(double value) => _box.put(_keyDefaultSpeed, value);
+
+  /// 片尾自动播放下一集（默认开启）：关掉后不出倒计时卡片，播完显示播完面板
+  bool get autoNext => _box.get(_keyAutoNext, defaultValue: true) as bool;
+  set autoNext(bool value) => _box.put(_keyAutoNext, value);
+
+  /// 开头出现「跳过片头」按钮（默认开启）
+  bool get skipIntro => _box.get(_keySkipIntro, defaultValue: true) as bool;
+  set skipIntro(bool value) => _box.put(_keySkipIntro, value);
+
+  /// 直播里上键 / 频道 + 换到下一台（台号变大）。默认 false：换到上一台
+  bool get liveUpNext => _box.get(_keyLiveUpNext, defaultValue: false) as bool;
+  set liveUpNext(bool value) => _box.put(_keyLiveUpNext, value);
 }

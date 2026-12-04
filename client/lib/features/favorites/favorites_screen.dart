@@ -1,149 +1,119 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../core/theme/app_colors.dart';
-import '../../core/theme/app_spacing.dart';
-import '../../core/theme/app_typography.dart';
-import '../../core/util/site_navigation.dart';
-import '../../data/models/video_item.dart';
-import '../home/providers/categories_provider.dart';
-import '../home/widgets/video_card.dart';
 
-/// 收藏列表页
+import '../../data/models/video_item.dart';
+import '../../ui/cards.dart';
+import '../../ui/controls.dart';
+import '../../ui/layout.dart';
+import '../../ui/tokens.dart';
+import '../home/providers/categories_provider.dart';
+import '../mine/mine_screen.dart' show mineEmptyFav;
+import '../mine/mine_widgets.dart';
+import '../shared/title_actions.dart';
+
+/// 收藏（v3 样式）。主入口已经合并进「我的」（`/favorites` 重定向到 `/mine`）；
+/// 这里保留给设置页等嵌入使用（[embedded]）。
+///
+/// 卡片：OK → 详情，播放键 → 直接播放，长按 OK / 菜单键 → 快捷菜单（可取消收藏）。
 class FavoritesScreen extends ConsumerWidget {
   final bool embedded;
   const FavoritesScreen({super.key, this.embedded = false});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final favorites = ref.watch(favoritesProvider);
-    final items = favorites.map(VideoItem.fromFavorite).toList();
-
-    final body = items.isEmpty
-        ? Center(
-            child: Text(
-              '暂无收藏内容',
-              style: AppTypography.body.copyWith(
-                color: AppColors.secondaryText,
-              ),
-            ),
-          )
-        : _FavoritesGrid(
-            items: items,
-            onItemSelected: (video) => _navigateToDetail(context, ref, video),
-          );
-
-    if (embedded) {
-      return Column(
-        children: [
-          if (items.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.all(AppSpacing.md),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  TextButton(
-                    onPressed: () => _confirmClearAll(context, ref),
-                    child: Text(
-                      '清空',
-                      style: AppTypography.body.copyWith(
-                        color: AppColors.error,
-                      ),
-                    ),
+    final items = ref
+        .watch(favoritesProvider)
+        .map(VideoItem.fromFavorite)
+        .toList();
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SizedBox(
+          height: 72,
+          child: Row(
+            children: [
+              MineSectionTitle('我的收藏', note: '${items.length} 部'),
+              const Spacer(),
+              if (items.isNotEmpty)
+                Builder(
+                  builder: (ctx) => SbButton(
+                    label: '清空收藏',
+                    icon: Icons.heart_broken_rounded,
+                    debugLabel: 'fav-clear',
+                    ensureVisible: false,
+                    onPressed: () =>
+                        confirmClearFavorites(context, ref, from: ctx),
                   ),
-                ],
-              ),
-            ),
-          Expanded(child: body),
-        ],
-      );
-    }
-
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: items.isEmpty
+              ? const Align(
+                  alignment: Alignment.topLeft,
+                  child: Padding(
+                    padding: EdgeInsets.only(top: 20),
+                    child: MineEmptyText(mineEmptyFav),
+                  ),
+                )
+              : _FavoritesGrid(items: items),
+        ),
+      ],
+    );
+    if (embedded) return content;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('我的收藏'),
-        actions: [
-          if (items.isNotEmpty)
-            TextButton(
-              onPressed: () => _confirmClearAll(context, ref),
-              child: Text(
-                '清空',
-                style: AppTypography.body.copyWith(color: AppColors.error),
-              ),
-            ),
-        ],
-      ),
-      body: body,
-    );
-  }
-
-  void _navigateToDetail(BuildContext context, WidgetRef ref, VideoItem video) {
-    navigateToVideoDetail(
-      context,
-      ref,
-      siteKey: video.siteKey,
-      videoId: video.id,
-      title: video.title,
-    );
-  }
-
-  void _confirmClearAll(BuildContext context, WidgetRef ref) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: AppColors.surface,
-        title: const Text('清空收藏'),
-        content: const Text('确定要清空全部收藏吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () {
-              ref.read(favoriteStorageProvider).clearAll();
-              ref.invalidate(favoritesProvider);
-              Navigator.pop(ctx);
-            },
-            child: Text('清空', style: TextStyle(color: AppColors.error)),
-          ),
-        ],
+      body: Padding(
+        padding: const EdgeInsets.fromLTRB(SbSize.gutter, 96, SbSize.gutter, 0),
+        child: content,
       ),
     );
   }
 }
 
-class _FavoritesGrid extends StatelessWidget {
+class _FavoritesGrid extends ConsumerWidget {
+  const _FavoritesGrid({required this.items});
   final List<VideoItem> items;
-  final void Function(VideoItem) onItemSelected;
-
-  const _FavoritesGrid({required this.items, required this.onItemSelected});
 
   @override
-  Widget build(BuildContext context) {
-    final width = MediaQuery.of(context).size.width;
-    final crossAxisCount = AppSpacing.gridColumns(width);
-
-    return GridView.builder(
-      padding: const EdgeInsets.fromLTRB(
-        AppSpacing.xl,
-        AppSpacing.xl,
-        AppSpacing.xl,
-        AppSpacing.xxl,
-      ),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: crossAxisCount,
-        childAspectRatio: AppSpacing.cardWidth / AppSpacing.cardHeight,
-        crossAxisSpacing: AppSpacing.md,
-        mainAxisSpacing: AppSpacing.md + 40,
-      ),
-      itemCount: items.length,
-      itemBuilder: (context, index) {
-        final video = items[index];
-        return VideoCard(
-          video: video,
-          autofocus: index == 0,
-          onSelected: () => onItemSelected(video),
-          onFocused: () {},
+  Widget build(BuildContext context, WidgetRef ref) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        const w = SbSize.gridPosterW, gap = 40.0;
+        final cols = ((c.maxWidth + gap) / (w + gap)).floor().clamp(1, 12);
+        return GridView.builder(
+          clipBehavior: Clip.hardEdge,
+          padding: const EdgeInsets.fromLTRB(0, 30, 0, 120),
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: cols,
+            crossAxisSpacing: gap,
+            mainAxisSpacing: 60,
+            childAspectRatio: 2 / 3,
+          ),
+          itemCount: items.length,
+          itemBuilder: (context, i) {
+            final v = items[i];
+            return SbRevealOnFocus(
+              padStart: 30,
+              padEnd: 90,
+              child: LayoutBuilder(
+                builder: (cellCtx, cell) => SbPosterCard.poster(
+                  title: v.title,
+                  imageUrl: v.cover,
+                  year: v.year,
+                  subtitle: v.year,
+                  width: cell.maxWidth,
+                  height: cell.maxHeight,
+                  titleSize: 22,
+                  debugLabel: 'fav-card-$i',
+                  onPressed: () => openTitle(context, ref, v),
+                  onPlay: () => playTitle(context, ref, v),
+                  onMenu: () => showTitleMenu(context, ref, v, from: cellCtx),
+                ),
+              ),
+            );
+          },
         );
       },
     );

@@ -1,12 +1,12 @@
 part of 'source_manage_page.dart';
 
-/// One group at a time; every source has one remote-control stop.
+/// 当前分组：片源数量、同步状态、操作按钮、仓库和站点列表。
+/// 每个站点只有一个遥控器停留点。
 class _SourceGroupContents extends ConsumerStatefulWidget {
   final SourceGroup? group;
   final bool checking;
   final VoidCallback onCheck;
   final VoidCallback onRemoved;
-  final VoidCallback? onBackToNavigation;
 
   const _SourceGroupContents({
     super.key,
@@ -14,7 +14,6 @@ class _SourceGroupContents extends ConsumerStatefulWidget {
     required this.checking,
     required this.onCheck,
     required this.onRemoved,
-    this.onBackToNavigation,
   });
 
   @override
@@ -38,8 +37,9 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
   }
 
   Future<void> _showSyncDetails(SourceGroup group) async {
-    await showDialog<void>(
-      context: context,
+    await showSbSheet<void>(
+      context,
+      width: setSheetWidth(context, 980),
       builder: (_) => _SourceSyncDetails(url: group.url),
     );
     if (mounted) {
@@ -54,42 +54,37 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
 
   Future<void> _remove(SourceGroup group) async {
     final origin = FocusManager.instance.primaryFocus;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => _SourceDialog(
-        title: '移除配置源？',
-        subtitle: '移除「${group.name}」，其他配置仍包含的片源会保留。',
-        children: [
-          _SourceButton(
-            label: '保留配置源',
-            icon: Icons.arrow_back_rounded,
-            autofocus: true,
-            onActivate: () => Navigator.pop(context, false),
-          ),
-          const SizedBox(height: 12),
-          _SourceButton(
-            label: '确认移除',
-            icon: Icons.delete_outline,
-            onActivate: () => Navigator.pop(context, true),
-          ),
-        ],
-      ),
+    final confirmed = await showSetConfirm(
+      context,
+      title: '移除配置源？',
+      lead: '移除「${group.name}」，其他配置仍包含的片源会保留。',
+      confirmLabel: '确认移除',
+      cancelLabel: '保留配置源',
+      destructive: true,
     );
     if (!mounted) return;
     origin?.requestFocus();
-    if (confirmed != true) return;
+    if (!confirmed) return;
     try {
       await ref.read(sourceLibraryProvider.notifier).remove(group.url);
-      // Removing the group can already have unmounted this contents widget.
+      // 移除分组时这个组件可能已经被卸载
       widget.onRemoved();
     } catch (error) {
       if (mounted) setState(() => _error = '移除失败：$error');
     }
   }
 
+  void _focusActions() {
+    if (_updateFocus.context != null) {
+      _updateFocus.requestFocus();
+    } else {
+      _filterFocus.requestFocus();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    final compact = _sourceCompact(context);
+    final compact = context.design.compact;
     final library = ref.watch(sourceLibraryProvider);
     final health = ref.watch(sourceHealthProvider);
     final home = ref.watch(homeSitesProvider).firstOrNull;
@@ -120,130 +115,86 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
             ) ??
             false);
     final loading = group?.loading ?? false;
+    final buttonHeight = compact ? SbSize.button : 60.0;
+
+    final actions = <Widget>[
+      if (group != null && (builtIn || group.error != null))
+        SbButton(
+          focusNode: _detailsFocus,
+          label: builtIn ? '同步详情' : '错误详情',
+          icon: Icons.info_outline_rounded,
+          height: buttonHeight,
+          over: GlassOver.content,
+          onPressed: () => _showSyncDetails(group),
+        ),
+      if (!compact || sites.isNotEmpty)
+        SbButton(
+          debugLabel: 'source-action-检测全部',
+          label: widget.checking ? '检测中…' : '检测全部',
+          icon: Icons.network_check_rounded,
+          height: buttonHeight,
+          over: GlassOver.content,
+          onPressed: widget.checking ? null : widget.onCheck,
+        ),
+      if (group != null)
+        SbButton(
+          key: const ValueKey('source-refresh'),
+          focusNode: _updateFocus,
+          label: loading
+              ? '更新中…'
+              : compact && group.needsInitialSync && group.error != null
+              ? '重试更新'
+              : builtIn
+              ? (compact ? '更新片源' : '立即更新')
+              : '更新配置',
+          icon: Icons.sync_rounded,
+          primary: group.needsInitialSync && group.error != null,
+          height: buttonHeight,
+          over: GlassOver.content,
+          onPressed: loading ? null : refresh,
+        ),
+      if (!builtIn)
+        SbButton(
+          debugLabel: 'source-action-移除',
+          label: '移除',
+          icon: Icons.delete_outline_rounded,
+          height: buttonHeight,
+          over: GlassOver.content,
+          onPressed: () => _remove(group),
+        ),
+    ];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (compact) ...[
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '${sites.length} 个片源',
-                  style: _sourceTitle(context),
-                ),
-              ),
-              if (group != null && (builtIn || group.error != null))
-                IconButton(
-                  focusNode: _detailsFocus,
-                  tooltip: builtIn ? '同步详情' : '错误详情',
-                  icon: const Icon(Icons.info_outline_rounded, size: 22),
-                  onPressed: () => _showSyncDetails(group),
-                ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              if (group != null)
-                Expanded(
-                  child: _SourceButton(
-                    key: const ValueKey('source-refresh'),
-                    focusNode: _updateFocus,
-                    label: loading
-                        ? '更新中…'
-                        : group.needsInitialSync && group.error != null
-                        ? '重试更新'
-                        : builtIn
-                        ? '更新片源'
-                        : '更新配置',
-                    icon: Icons.sync_rounded,
-                    primary: group.needsInitialSync && group.error != null,
-                    onActivate: loading ? null : refresh,
-                  ),
-                ),
-              if (sites.isNotEmpty) ...[
-                if (group != null) const SizedBox(width: 8),
-                Expanded(
-                  child: _SourceButton(
-                    label: widget.checking ? '检测中…' : '检测全部',
-                    icon: Icons.refresh_rounded,
-                    onActivate: widget.checking ? null : widget.onCheck,
-                  ),
-                ),
-              ],
-              if (!builtIn) ...[
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: '移除配置源',
-                  icon: const Icon(Icons.delete_outline),
-                  onPressed: () => _remove(group),
-                ),
-              ],
-            ],
-          ),
-        ] else
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 16,
-            runSpacing: 12,
-            children: [
-              Text('${sites.length} 个片源', style: AppTypography.title),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (group != null && (builtIn || group.error != null))
-                    _SourceButton(
-                      focusNode: _detailsFocus,
-                      label: builtIn ? '详情' : '错误详情',
-                      icon: Icons.info_outline_rounded,
-                      onActivate: () => _showSyncDetails(group),
-                    ),
-                  _SourceButton(
-                    label: widget.checking ? '检测中…' : '检测全部',
-                    icon: Icons.refresh_rounded,
-                    onActivate: widget.checking ? null : widget.onCheck,
-                  ),
-                  if (group != null)
-                    _SourceButton(
-                      key: const ValueKey('source-refresh'),
-                      focusNode: _updateFocus,
-                      label: loading
-                          ? '更新中…'
-                          : builtIn
-                          ? '立即更新'
-                          : '更新配置',
-                      icon: Icons.sync_rounded,
-                      onActivate: loading ? null : refresh,
-                    ),
-                  if (!builtIn)
-                    _SourceButton(
-                      label: '移除',
-                      icon: Icons.delete_outline_rounded,
-                      onActivate: () => _remove(group),
-                    ),
-                ],
-              ),
-            ],
-          ),
+        Text('${sites.length} 个片源', style: SbText.rowTitle),
+        const SizedBox(height: 6),
+        Text(
+          PlatformService.isMobile
+              ? '点按启用或停用；长按设为首页片源、重新检测'
+              : '按 OK 启用或停用；按菜单键（或长按 OK）设为首页片源、重新检测',
+          style: SbText.sub.copyWith(color: SbColors.text3),
+        ),
         if (builtIn && group != null) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           _SourceSyncSummary(group: group),
+        ],
+        if (actions.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          Wrap(spacing: 16, runSpacing: 16, children: actions),
         ],
         if ((!builtIn && group.error != null) || _error != null)
           Padding(
-            padding: const EdgeInsets.only(top: 12),
+            padding: const EdgeInsets.only(top: 16),
             child: Text(
               _error ?? group!.error!,
               maxLines: 3,
               overflow: TextOverflow.ellipsis,
-              style: _sourceBody(context).copyWith(color: AppColors.warning),
+              style: SbText.sub.copyWith(color: SbColors.warn),
             ),
           ),
         if (group != null && group.warehouses.isNotEmpty) ...[
-          const SizedBox(height: 16),
+          const SizedBox(height: 24),
           _WarehousePicker(
             warehouses: group.warehouses,
             selectedUrl: group.warehouseUrl,
@@ -253,27 +204,31 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
                 .selectWarehouse(group.url, url),
           ),
         ],
-        const SizedBox(height: 16),
-        // Keep source order stable when a background health check completes.
-        for (final site in visible) ...[
-          _SiteRow(
-            key: ValueKey(site.identity),
-            site: site,
-            origins: library
-                .originsFor(site.identity)
-                .map((g) => g.name)
-                .toList(),
-            health: health[site.api],
-            home: home?.identity == site.identity,
-            officiallyDisabled: library.isOfficiallyDisabled(site.identity),
-            onBackToNavigation: widget.onBackToNavigation,
-            onUpToActions: site == visible.first ? () => _focusActions() : null,
-            onRestoreFallback: () {
-              if (mounted) _focusActions();
-            },
+        const SizedBox(height: 24),
+        // 后台检测完成时保持站点顺序不变
+        if (visible.isNotEmpty)
+          SetGroup(
+            children: [
+              for (final site in visible)
+                _SiteRow(
+                  key: ValueKey(site.identity),
+                  site: site,
+                  origins: library
+                      .originsFor(site.identity)
+                      .map((g) => g.name)
+                      .toList(),
+                  health: health[site.api],
+                  home: home?.identity == site.identity,
+                  officiallyDisabled: library.isOfficiallyDisabled(
+                    site.identity,
+                  ),
+                  onUpToActions: site == visible.first ? _focusActions : null,
+                  onRestoreFallback: () {
+                    if (mounted) _focusActions();
+                  },
+                ),
+            ],
           ),
-          const SizedBox(height: 10),
-        ],
         if (visible.isEmpty &&
             (builtIn ||
                 loading ||
@@ -281,23 +236,24 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
                 group.warehouses.isNotEmpty))
           Container(
             padding: EdgeInsets.symmetric(
-              horizontal: compact ? 16 : 24,
-              vertical: compact ? 24 : 32,
+              horizontal: 32,
+              vertical: compact ? 32 : 40,
             ),
             decoration: BoxDecoration(
-              color: AppColors.cardBackground,
-              borderRadius: BorderRadius.circular(16),
+              color: SbColors.faint,
+              borderRadius: BorderRadius.circular(30),
+              border: Border.all(color: const Color(0x14FFFFFF)),
             ),
             child: Column(
               children: [
                 Icon(
                   loading
-                      ? Icons.hourglass_empty
+                      ? Icons.hourglass_empty_rounded
                       : Icons.video_library_outlined,
-                  size: 36,
-                  color: AppColors.secondaryText,
+                  size: 40,
+                  color: SbColors.text3,
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 14),
                 Text(
                   loading
                       ? '正在加载片源…'
@@ -315,47 +271,48 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
                             : '尚未获取官方片源，请选择「立即更新」'
                       : '这里还没有片源',
                   textAlign: TextAlign.center,
-                  style: _sourceBody(context),
+                  style: SbText.body,
                 ),
                 if (!loading && group == null)
-                  const Text('使用上方「添加配置源」开始', style: AppTypography.body),
+                  Text(
+                    '使用上方「添加配置源」开始',
+                    textAlign: TextAlign.center,
+                    style: SbText.sub,
+                  ),
               ],
             ),
           ),
         if (!compact || sites.isNotEmpty) ...[
-          const SizedBox(height: 8),
+          const SizedBox(height: 24),
           Align(
             alignment: Alignment.centerLeft,
-            child: _SourceButton(
+            child: SbButton(
               focusNode: _filterFocus,
               label: _showProblems ? '显示全部片源' : '异常片源（${problems.length}）',
-              icon: _showProblems ? Icons.list_rounded : Icons.tune_rounded,
-              selected: _showProblems,
-              onActivate: () => setState(() => _showProblems = !_showProblems),
+              icon: _showProblems
+                  ? Icons.list_rounded
+                  : Icons.report_gmailerrorred_rounded,
+              primary: _showProblems,
+              height: buttonHeight,
+              over: GlassOver.content,
+              onPressed: () => setState(() => _showProblems = !_showProblems),
             ),
           ),
         ],
-        const SizedBox(height: 16),
       ],
     );
   }
-
-  void _focusActions() {
-    if (_updateFocus.context != null) {
-      _updateFocus.requestFocus();
-    } else {
-      _filterFocus.requestFocus();
-    }
-  }
 }
 
-class _SiteRow extends StatefulWidget {
+/// 站点行（`.set-row`）：彩色字母图标、站点名、健康状态，右侧是启用开关。
+/// OK 直接启用 / 停用（原型 `srcToggle`）；菜单键或长按 OK 打开管理面板
+/// （设为首页、启用 / 停用、重新检测）。
+class _SiteRow extends ConsumerStatefulWidget {
   final Site site;
   final SourceHealth? health;
   final bool home;
   final bool officiallyDisabled;
   final List<String> origins;
-  final VoidCallback? onBackToNavigation;
   final VoidCallback? onUpToActions;
   final VoidCallback onRestoreFallback;
 
@@ -367,23 +324,22 @@ class _SiteRow extends StatefulWidget {
     this.officiallyDisabled = false,
     this.origins = const [],
     required this.onRestoreFallback,
-    this.onBackToNavigation,
     this.onUpToActions,
   });
 
   @override
-  State<_SiteRow> createState() => _SiteRowState();
+  ConsumerState<_SiteRow> createState() => _SiteRowState();
 }
 
-class _SiteRowState extends State<_SiteRow> {
+class _SiteRowState extends ConsumerState<_SiteRow> {
+  bool _toggling = false;
   late final _focus = FocusNode(debugLabel: 'source-row-${widget.site.key}');
 
   @override
   void didUpdateWidget(covariant _SiteRow oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!_focus.hasFocus) return;
-    // A retained keyed row can move without a focus change after an OTA update.
-    // Wait for layout, and only scroll if it actually left the viewport.
+    // 后台更新后行的位置可能变了但焦点没变：等布局完成，只在离开可视区时滚动
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_focus.hasFocus) return;
       final scrollable = Scrollable.maybeOf(context);
@@ -418,11 +374,41 @@ class _SiteRowState extends State<_SiteRow> {
     super.dispose();
   }
 
+  /// OK：直接启用 / 停用。不能启用的片源原地回弹并说明原因
+  Future<void> _toggle() async {
+    final site = widget.site;
+    if (!site.isSupported || widget.officiallyDisabled) {
+      SbFocusRegistry.nudgePrimary(TraversalDirection.right);
+      SbToast.show(
+        widget.officiallyDisabled ? '该片源已由官方停用' : '这个片源的接口格式暂不支持，不能启用',
+        icon: Icons.info_outline_rounded,
+        tone: SbTone.neutral,
+      );
+      return;
+    }
+    if (_toggling) return;
+    _toggling = true;
+    try {
+      await ref
+          .read(sourceLibraryProvider.notifier)
+          .setEnabled(site, !site.isEnabled);
+    } catch (error) {
+      SbToast.show(
+        '操作失败：$error',
+        icon: Icons.error_outline_rounded,
+        tone: SbTone.bad,
+      );
+    } finally {
+      _toggling = false;
+    }
+  }
+
   Future<void> _manage() async {
     final fallback = widget.onRestoreFallback;
-    await showDialog<void>(
-      context: context,
-      builder: (_) => _SiteActionsDialog(identity: widget.site.identity),
+    await showSbSheet<void>(
+      context,
+      width: setSheetWidth(context, 820),
+      builder: (_) => _SiteActionsSheet(identity: widget.site.identity),
     );
     if (mounted) {
       _focus.requestFocus();
@@ -434,9 +420,51 @@ class _SiteRowState extends State<_SiteRow> {
   @override
   Widget build(BuildContext context) {
     final site = widget.site;
-    final compact = _sourceCompact(context);
-    return Focus(
-      canRequestFocus: false,
+    final status = !site.isSupported
+        ? const _StatusLabel('暂不兼容', tone: SbDotTone.warn)
+        : site.isBuiltinSpider
+        ? const _StatusLabel('内置插件')
+        : site.isJar
+        ? const _StatusLabel('Android 本机插件')
+        : SourceHealthBadge(
+            widget.health ?? SourceHealth.unverified(message: '尚未检测'),
+          );
+    return SbSettingRow(
+      focusNode: _focus,
+      leading: widget.home
+          ? const SetIcon(
+              icon: Icons.home_rounded,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFF6AA8FF), Color(0xFF7A5CFF)],
+              ),
+            )
+          : SetIcon(
+              letter: _siteLetter(site),
+              color: site.isSupported
+                  ? _siteColor(site)
+                  : const Color(0x33FFFFFF),
+            ),
+      title: site.name,
+      subtitleWidget: Wrap(
+        spacing: 16,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          status,
+          if (widget.home) const Text('首页使用中'),
+          if (widget.origins.length > 1)
+            Text('来自 ${widget.origins.length} 份配置 · 重复已合并'),
+        ],
+      ),
+      trailing: widget.officiallyDisabled
+          ? const SbValueTrailing('官方已停用')
+          : !site.isSupported
+          ? const SbValueTrailing('不能启用')
+          : SbSwitch(value: site.isEnabled),
+      onPressed: _toggle,
+      onMenu: _manage,
       onKeyEvent: (_, event) {
         if (event is KeyDownEvent &&
             event.logicalKey == LogicalKeyboardKey.arrowUp &&
@@ -444,145 +472,22 @@ class _SiteRowState extends State<_SiteRow> {
           widget.onUpToActions!();
           return KeyEventResult.handled;
         }
-        if (event is KeyDownEvent &&
-            event.logicalKey == LogicalKeyboardKey.arrowLeft &&
-            widget.onBackToNavigation != null) {
-          widget.onBackToNavigation!();
-          return KeyEventResult.handled;
-        }
         return KeyEventResult.ignored;
       },
-      child: Semantics(
-        button: true,
-        label:
-            '${site.name}，${widget.home ? '首页片源，' : ''}'
-            '${site.isEnabled ? '已启用' : '已停用'}，确认管理',
-        child: TvFocusable(
-          focusNode: _focus,
-          onActivate: _manage,
-          builder: (context, focused) => AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
-            padding: EdgeInsets.all(compact ? 12 : 14),
-            decoration: BoxDecoration(
-              color: focused
-                  ? const Color(0xFF303036)
-                  : AppColors.cardBackground,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: focused
-                    ? Colors.white
-                    : widget.home
-                    ? AppColors.netflixRed.withAlpha(110)
-                    : const Color(0xFF29292D),
-                width: 2,
-              ),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: compact ? 38 : 48,
-                  height: compact ? 38 : 48,
-                  decoration: BoxDecoration(
-                    color: widget.home
-                        ? AppColors.netflixRed.withAlpha(30)
-                        : AppColors.surface,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Icon(
-                    widget.home ? Icons.home_rounded : Icons.dns_outlined,
-                    color: widget.home
-                        ? const Color(0xFFFF5360)
-                        : AppColors.secondaryText,
-                    size: 25,
-                  ),
-                ),
-                SizedBox(width: compact ? 12 : 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        site.name,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: _sourceTitle(context).copyWith(
-                          color: AppColors.primaryText,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      if (widget.origins.length > 1) ...[
-                        Text(
-                          '来自 ${widget.origins.length} 份配置 · 重复已合并',
-                          style: _sourceBody(context),
-                        ),
-                        const SizedBox(height: 6),
-                      ],
-                      Wrap(
-                        spacing: 10,
-                        runSpacing: 6,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          if (!site.isSupported)
-                            const _InfoChip('暂不兼容', AppColors.warning)
-                          else if (site.isBuiltinSpider)
-                            const _InfoChip('内置插件', AppColors.secondaryText)
-                          else if (site.isJar)
-                            const _InfoChip(
-                              'Android 本机插件',
-                              AppColors.secondaryText,
-                            )
-                          else
-                            SourceHealthBadge(
-                              widget.health ??
-                                  SourceHealth.unverified(message: '尚未检测'),
-                            ),
-                          Text(
-                            widget.officiallyDisabled
-                                ? '官方已停用'
-                                : widget.home
-                                ? '首页使用中'
-                                : site.isEnabled
-                                ? '已启用'
-                                : '已停用',
-                            style: AppTypography.caption.copyWith(
-                              fontSize: compact ? 13 : 16,
-                              color: widget.home
-                                  ? const Color(0xFFFF7079)
-                                  : AppColors.secondaryText,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                if (MediaQuery.sizeOf(context).width >= 1100)
-                  Text(focused ? '确认管理' : '管理', style: AppTypography.body),
-                const SizedBox(width: 8),
-                const Icon(
-                  Icons.chevron_right_rounded,
-                  color: AppColors.secondaryText,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
 
-class _SiteActionsDialog extends ConsumerStatefulWidget {
+/// 站点管理面板：设为首页、启用 / 停用、重新检测。
+class _SiteActionsSheet extends ConsumerStatefulWidget {
   final String identity;
-  const _SiteActionsDialog({required this.identity});
+  const _SiteActionsSheet({required this.identity});
 
   @override
-  ConsumerState<_SiteActionsDialog> createState() => _SiteActionsDialogState();
+  ConsumerState<_SiteActionsSheet> createState() => _SiteActionsSheetState();
 }
 
-class _SiteActionsDialogState extends ConsumerState<_SiteActionsDialog> {
+class _SiteActionsSheetState extends ConsumerState<_SiteActionsSheet> {
   bool _saving = false;
   String? _error;
 
@@ -602,19 +507,24 @@ class _SiteActionsDialogState extends ConsumerState<_SiteActionsDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final site = ref
-        .watch(sourceLibraryProvider)
-        .allSites
+    final library = ref.watch(sourceLibraryProvider);
+    final site = library.allSites
         .where((site) => site.identity == widget.identity)
         .firstOrNull;
     if (site == null) {
-      return _SourceDialog(
-        title: '片源已移除',
+      return Column(
+        key: const ValueKey('source-site-sheet'),
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _SourceButton(
+          const SbSheetHeader(title: '片源已移除', lead: '这个片源已不在任何配置里。'),
+          SbButton(
             label: '返回',
             autofocus: true,
-            onActivate: () => Navigator.pop(context),
+            expand: true,
+            over: GlassOver.content,
+            debugLabel: 'source-action-返回',
+            onPressed: () => Navigator.pop(context),
           ),
         ],
       );
@@ -623,82 +533,108 @@ class _SiteActionsDialogState extends ConsumerState<_SiteActionsDialog> {
     final home =
         ref.watch(homeSitesProvider).firstOrNull?.identity == site.identity;
     final controller = ref.read(sourceLibraryProvider.notifier);
-    final officiallyDisabled = ref
-        .watch(sourceLibraryProvider)
-        .isOfficiallyDisabled(site.identity);
+    final officiallyDisabled = library.isOfficiallyDisabled(site.identity);
     final canUse =
         site.isSupported &&
         !officiallyDisabled &&
         health?.status != SourceHealthStatus.unavailable;
-    return _SourceDialog(
-      title: site.name,
-      subtitle: officiallyDisabled
-          ? '该片源已由官方停用，后续配置恢复后可继续使用'
-          : !site.isSupported
-          ? '该接口格式或协议暂不支持'
-          : site.isBuiltinSpider
-          ? '由应用内置插件运行，所有设备可用'
-          : site.isJar
-          ? '由当前 Android 设备运行，选择内容时加载插件'
-          : health?.message ?? '尚未检测，可以先检测片源是否可用',
+    final canToggle = site.isSupported && !officiallyDisabled && !_saving;
+    final canCheck =
+        !site.isJar && site.isSupported && !(health?.isPending ?? false);
+    return Column(
+      key: const ValueKey('source-site-sheet'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _SourceButton(
-          label: home ? '首页使用中' : '设为首页片源',
-          icon: Icons.home_outlined,
-          autofocus: true,
-          selected: home,
-          onActivate: !canUse || home || _saving
-              ? null
-              : () => _save(() => controller.selectHome(site)),
-        ),
-        const SizedBox(height: 12),
-        _SourceButton(
-          label: officiallyDisabled
-              ? '官方已停用'
+        SbSheetHeader(
+          title: site.name,
+          lead: officiallyDisabled
+              ? '该片源已由官方停用，后续配置恢复后可继续使用'
               : !site.isSupported
-              ? '暂不支持启用'
-              : site.isEnabled
-              ? '停用此片源'
-              : '启用此片源',
-          icon: site.isEnabled
-              ? Icons.toggle_on_outlined
-              : Icons.toggle_off_outlined,
-          onActivate: !site.isSupported || officiallyDisabled || _saving
-              ? null
-              : () => _save(() => controller.setEnabled(site, !site.isEnabled)),
+              ? '该接口格式或协议暂不支持'
+              : site.isBuiltinSpider
+              ? '由应用内置插件运行，所有设备可用'
+              : site.isJar
+              ? '由当前 Android 设备运行，选择内容时加载插件'
+              : health?.message ?? '尚未检测，可以先检测片源是否可用',
         ),
-        const SizedBox(height: 12),
-        _SourceButton(
-          label: health?.status == SourceHealthStatus.queued
-              ? '等待检测'
-              : health?.status == SourceHealthStatus.checking
-              ? '检测中…'
-              : '重新检测',
-          icon: Icons.refresh_rounded,
-          onActivate:
-              site.isJar || !site.isSupported || (health?.isPending ?? false)
-              ? null
-              : () => ref.read(sourceHealthProvider.notifier).refreshUrls([
-                  site.api,
-                ]),
+        SbOptionList(
+          children: [
+            SbOptionRow(
+              icon: Icons.home_outlined,
+              title: home ? '首页使用中' : '设为首页片源',
+              subtitle: '首页展示一个片源，搜索汇总所有已启用片源',
+              selected: home,
+              // 已是首页片源时第一行不可用，焦点放到「停用 / 启用」上
+              autofocus: !home,
+              disabled: !canUse || home || _saving,
+              debugLabel: 'source-action-设为首页片源',
+              onPressed: !canUse || home || _saving
+                  ? null
+                  : () => _save(() => controller.selectHome(site)),
+            ),
+            SbOptionRow(
+              icon: site.isEnabled
+                  ? Icons.toggle_on_outlined
+                  : Icons.toggle_off_outlined,
+              title: officiallyDisabled
+                  ? '官方已停用'
+                  : !site.isSupported
+                  ? '暂不支持启用'
+                  : site.isEnabled
+                  ? '停用此片源'
+                  : '启用此片源',
+              subtitle: site.isEnabled ? '当前已启用，参与搜索' : '当前已停用，不参与搜索',
+              showCheck: false,
+              autofocus: home,
+              disabled: !canToggle,
+              debugLabel: 'source-action-启停',
+              onPressed: canToggle
+                  ? () => _save(
+                      () => controller.setEnabled(site, !site.isEnabled),
+                    )
+                  : null,
+            ),
+            SbOptionRow(
+              icon: Icons.network_check_rounded,
+              title: health?.status == SourceHealthStatus.queued
+                  ? '等待检测'
+                  : health?.status == SourceHealthStatus.checking
+                  ? '检测中…'
+                  : '重新检测',
+              showCheck: false,
+              disabled: !canCheck,
+              debugLabel: 'source-action-重新检测',
+              trailing: health == null || site.isJar || !site.isSupported
+                  ? null
+                  : SourceHealthBadge(health),
+              onPressed: canCheck
+                  ? () => ref.read(sourceHealthProvider.notifier).refreshUrls([
+                      site.api,
+                    ])
+                  : null,
+            ),
+          ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 22),
         Text(
-          '配置来源：${ref.watch(sourceLibraryProvider).originsFor(site.identity).map((g) => g.name).join('、')}',
-          style: AppTypography.body,
+          '配置来源：${library.originsFor(site.identity).map((g) => g.name).join('、')}',
+          style: SbText.sub.copyWith(color: SbColors.text2),
         ),
-        const SizedBox(height: 8),
-        const Text('首页展示一个片源，搜索汇总所有已启用片源。', style: AppTypography.body),
-        if (_error != null)
-          Text(
-            _error!,
-            style: AppTypography.body.copyWith(color: AppColors.warning),
+        if (_error != null) ...[
+          const SizedBox(height: 10),
+          Text(_error!, style: SbText.sub.copyWith(color: SbColors.bad)),
+        ],
+        const SizedBox(height: 24),
+        Align(
+          alignment: Alignment.centerRight,
+          child: SbButton(
+            label: '完成',
+            icon: Icons.check_rounded,
+            over: GlassOver.content,
+            debugLabel: 'source-action-完成',
+            onPressed: () => Navigator.pop(context),
           ),
-        const SizedBox(height: 20),
-        _SourceButton(
-          label: '完成',
-          icon: Icons.check_rounded,
-          onActivate: () => Navigator.pop(context),
         ),
       ],
     );
