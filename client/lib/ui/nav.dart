@@ -316,15 +316,21 @@ class _SbNavState extends State<SbNav> with TickerProviderStateMixin {
           child: Glass(
             height: SbSize.navHeight,
             radius: SbSize.navHeight / 2,
-            child: AnimatedSize(
-              // 减少动态效果时也不能是 0：AnimatedSize 时长为 0 会在自己的
-              // performLayout 里改尺寸，debug 下断言失败
-              duration: reduce
-                  ? const Duration(milliseconds: 1)
-                  : const Duration(milliseconds: 340),
-              curve: SbMotion.expoOut,
-              alignment: Alignment.center,
-              child: _open ? _full(context) : _mini(context),
+            // 玻璃里的 Stack 默认贴顶对齐，内容（展开时高 60、收起时 48）
+            // 要在 76 高的水滴里垂直居中（原型 `.orn { align-items: center }`）；
+            // widthFactor: 1 让宽度仍跟着内容走，不撑满整行
+            child: Center(
+              widthFactor: 1,
+              child: AnimatedSize(
+                // 减少动态效果时也不能是 0：AnimatedSize 时长为 0 会在自己的
+                // performLayout 里改尺寸，debug 下断言失败
+                duration: reduce
+                    ? const Duration(milliseconds: 1)
+                    : const Duration(milliseconds: 340),
+                curve: SbMotion.expoOut,
+                alignment: Alignment.center,
+                child: _open ? _full(context) : _mini(context),
+              ),
             ),
           ),
         ),
