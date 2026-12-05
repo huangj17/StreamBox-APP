@@ -479,6 +479,123 @@ void main() {
 
   String? toast() => SbToast.current.value?.message;
 
+  const phone = Size(390, 844);
+
+  testWidgets('竖屏节目单：手机横屏节目卡转为竖屏后焦点回到原频道', (tester) async {
+    await pumpApp(
+      tester,
+      size: const Size(844, 390),
+      mobile: true,
+      guide: true,
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'live:epg:0');
+    tester.view.physicalSize = phone;
+    await settle(tester);
+    expect(find.byType(LiveEpgSlot), findsNothing);
+    expect(focus(), 'live:channel:1');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'live:channel:1:guide');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏节目单：触摸频道旁的入口查看后两档，预约、取消、返回及播放当前档', (tester) async {
+    await pumpApp(tester, size: phone, mobile: true, scale: 1.3, guide: true);
+    final secondGuide = find.text('节目单').hitTestable().at(1);
+    await tester.tap(secondGuide);
+    await settle(tester);
+    expect(find.text('测试频道 2 · 节目单'), findsOneWidget);
+    expect(find.text('节目 2-2').hitTestable(), findsOneWidget);
+    expect(focus(), 'live:guide:0');
+    await tester.tap(find.text('节目 2-1'));
+    await settle(tester);
+    expect(storage.reservationItems.single.title, '节目 2-1');
+    expect(storage.reservationItems.single.channel, '测试频道 2');
+    expect(find.textContaining('已预约 · 取消预约'), findsOneWidget);
+    await tester.tap(find.textContaining('已预约 · 取消预约'));
+    await settle(tester);
+    expect(storage.reservationItems, isEmpty);
+    expect(engines, isEmpty);
+    await tester.tap(find.text('返回频道列表'));
+    await settle(tester);
+    expect(focus(), 'live:channel:1');
+    await tester.tap(secondGuide);
+    await settle(tester);
+    await tester.tap(find.textContaining('正在播出 · 全屏观看'));
+    await settle(tester);
+    expect(engines.single.opens.single, endsWith('/1.m3u8'));
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'live:channel:1');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏节目单：方向键和确认键查看、预约及取消，系统返回恢复频道焦点', (tester) async {
+    await pumpApp(tester, size: phone, mobile: true, guide: true);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'live:channel:1:guide');
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'live:channel:1');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'live:guide:0');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'live:guide:2');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems.single.title, '节目 2-2');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems, isEmpty);
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(focus(), 'live:channel:1');
+    // 快捷菜单也要打开竖屏浮层，而非请求宽屏预览里的槽位。
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'live:menu:epg');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'live:guide:0');
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'live:channel:1');
+    expect(engines, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏节目单：开播临界点不能预约旧档，节目耗尽可返回，无数据的频道仍可播放', (tester) async {
+    await pumpApp(tester, size: phone, mobile: true, guide: true);
+    await tester.tap(find.text('节目单').hitTestable().first);
+    await settle(tester);
+    clock = programme(1, 1).start;
+    await tester.tap(find.text('节目 1-1'));
+    await settle(tester);
+    expect(storage.reservationItems, isEmpty);
+    expect(find.text('节目 1-3'), findsOneWidget);
+    // 刚选中的同一档现在正在播出，焦点应随节目移到第一行。
+    expect(focus(), 'live:guide:0');
+    await tester.tap(find.text('节目 1-3'));
+    await settle(tester);
+    expect(focus(), 'live:guide:2');
+    clock = programme(1, 3).start;
+    await tester.pump(const Duration(seconds: 30));
+    await settle(tester);
+    expect(focus(), 'live:guide:0');
+    clock = programme(1, 3).stop;
+    await tester.pump(const Duration(seconds: 30));
+    await settle(tester);
+    expect(find.text('暂无节目单'), findsOneWidget);
+    expect(focus(), 'live:guide:back');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'live:channel:0');
+    expect(find.text('节目单'), findsNothing);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'live:channel:0');
+    await tester.tap(find.text('测试频道 1'));
+    await settle(tester);
+    expect(engines.single.opens.single, endsWith('/0.m3u8'));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'TV: 节目单：频道行显示正在播出；右键进入（预览先切台），左右移动大标题跟随，OK 预约 / 取消预约带铃铛，左键或返回回到频道',
     (tester) async {
@@ -934,6 +1051,355 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  LiveNotifier live(WidgetTester tester) => ProviderScope.containerOf(
+    tester.element(find.byType(LiveScreen, skipOffstage: false)),
+    listen: false,
+  ).read(liveProvider.notifier);
+
+  LivePlaylist playlist(List<LiveChannel> channels) =>
+      LivePlaylist(channels: channels, updatedAt: DateTime.now());
+
+  testWidgets('竖屏节目单：后台重读同一清单不关闭浮层，保留节目焦点及预约操作', (tester) async {
+    final channels = liveChannels(count: 3);
+    await pumpApp(
+      tester,
+      size: phone,
+      mobile: true,
+      guide: true,
+      channels: channels,
+    );
+    await tester.tap(find.text('节目单').at(1));
+    await settle(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'live:guide:1');
+    final url = storage.selection!;
+    storage.cacheData[url] = LivePlaylist(
+      channels: [for (final c in channels) LiveChannel.fromJson(c.toJson())],
+      epgUrls: storage.cacheData[url]!.epgUrls,
+      updatedAt: DateTime.now(),
+    );
+    repository.catalogResponse = () async => const LiveSourceCatalog([]);
+    await live(tester).syncCatalog(force: true);
+    await settle(tester);
+    expect(find.text('测试频道 2 · 节目单'), findsOneWidget);
+    expect(focus(), 'live:guide:1');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems.single.title, '节目 2-1');
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'live:channel:1');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏节目单：重排改名仍在原频道，可预约更新后的节目并用新地址观看', (tester) async {
+    final channels = liveChannels(count: 3);
+    channels[1] = LiveChannel.fromJson({
+      ...channels[1].toJson(),
+      'tvgId': 'station-b',
+    });
+    await pumpApp(
+      tester,
+      size: phone,
+      mobile: true,
+      guide: true,
+      channels: channels,
+    );
+    await tester.tap(find.text('节目单').at(1));
+    await settle(tester);
+    final updated = LiveChannel.fromJson({
+      ...channels[1].toJson(),
+      'name': '更新后的频道',
+      'url': 'https://new.example/b',
+      'headers': {'Referer': 'new'},
+    });
+    repository.epg = (channel) => channel.tvgId == updated.tvgId
+        ? [
+            for (final p in guideFor(channels[1])!)
+              EpgProgramme(title: '新${p.title}', start: p.start, stop: p.stop),
+          ]
+        : guideFor(channel);
+    repository.response = (_) async => LivePlaylist(
+      channels: [channels[0], channels[2], updated],
+      epgUrls: storage.cacheData[storage.selection!]!.epgUrls,
+      updatedAt: DateTime.now(),
+    );
+    await live(tester).refresh(storage.selection!);
+    await settle(tester);
+    expect(find.text('更新后的频道 · 节目单'), findsOneWidget);
+    expect(find.text('节目 2-1'), findsNothing);
+    await tester.tap(find.text('新节目 2-1'));
+    await settle(tester);
+    expect(storage.reservationItems.single.title, '新节目 2-1');
+    expect(storage.reservationItems.single.channel, updated.name);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems, isEmpty);
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(engines.single.opens.single, updated.url);
+    expect(engines.single.headers.single, updated.headers);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'live:channel:2');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏节目单：原频道移除即关闭，不在旧位置的另一频道预约或播放', (tester) async {
+    final channels = liveChannels(count: 3);
+    await pumpApp(
+      tester,
+      size: phone,
+      mobile: true,
+      guide: true,
+      channels: channels,
+    );
+    await tester.tap(find.text('节目单').at(1));
+    await settle(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'live:guide:1');
+    repository.response = (_) async => playlist([channels[0], channels[2]]);
+    await live(tester).refresh(storage.selection!);
+    await settle(tester);
+    expect(find.byType(LiveCompactGuideSheet), findsNothing);
+    expect(storage.reservationItems, isEmpty);
+    expect(engines, isEmpty);
+    expect(focus(), 'live:channel:0');
+    await watch(tester);
+    expect(engines.single.opens.single, channels[0].url);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('竖屏节目单：切换订阅关闭旧节目单，焦点落在新订阅记忆的频道', (tester) async {
+    final channels = liveChannels(count: 4);
+    await pumpApp(
+      tester,
+      size: phone,
+      mobile: true,
+      guide: true,
+      channels: channels,
+    );
+    await tester.tap(find.text('节目单').at(1));
+    await settle(tester);
+    expect(find.text('测试频道 2 · 节目单'), findsOneWidget);
+    final other = storage.items[1].url;
+    await storage.rememberChannel(other, channels.last);
+    await live(tester).select(other);
+    await settle(tester);
+    expect(find.byType(LiveCompactGuideSheet), findsNothing);
+    expect(focus(), 'live:channel:3');
+    expect(storage.reservationItems, isEmpty);
+    expect(engines, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final viaSettings in [false, true]) {
+    testWidgets('TV: 同步重建目录不重播，${viaSettings ? '设置回来续播' : '返回聚焦'}重排后的 B 台', (
+      tester,
+    ) async {
+      final channels = liveChannels(count: 4);
+      await pumpApp(tester, channels: channels);
+      await watch(tester);
+      await key(tester, LogicalKeyboardKey.channelDown);
+      final playingB = engines.last;
+      expect(playingB.opens.single, channels[1].url);
+      // Real catalog sync decodes the cached channels into fresh instances.
+      // Don't publish progress: the route result, not stored history, owns B.
+      storage.cacheData[storage.selection!] = playlist([
+        for (final i in [3, 0, 1, 2])
+          LiveChannel.fromJson(channels[i].toJson()),
+      ]);
+      repository.catalogResponse = () async => const LiveSourceCatalog([]);
+      await live(tester).syncCatalog(force: true);
+      await settle(tester);
+      expect(engines, hasLength(2));
+      expect(playingB.disposed, isFalse);
+      if (viaSettings) {
+        await openSettings(tester);
+        await key(tester, LogicalKeyboardKey.escape);
+        expect(focus(), 'livePlayer:root');
+        expect(engines, hasLength(3));
+        expect(engines.last.opens.single, channels[1].url);
+      }
+      await key(tester, LogicalKeyboardKey.escape);
+      expect(focus(), 'live:channel:2');
+      expect(find.text('上次在看 · ngo5 IPTV · IPv4'), findsOneWidget);
+      await watch(tester);
+      expect(engines.last.opens.single, channels[1].url);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final leaveEarly in [false, true]) {
+    testWidgets('TV: 稳定订阅迁移中${leaveEarly ? '提前返回仍恢复 B' : '丢弃旧 open 并按新线路重试'}', (
+      tester,
+    ) async {
+      final old = [
+        liveChannels().first,
+        const LiveChannel(
+          name: 'B',
+          group: '旧组',
+          tvgId: 'b',
+          url: 'https://old.example/b',
+        ),
+      ];
+      await pumpApp(tester, managed: true, channels: old);
+      await watch(tester);
+      final lateOpen = Completer<void>();
+      nextOpen = lateOpen;
+      await key(tester, LogicalKeyboardKey.channelDown);
+      expect(engines.last.opens.single, old.last.url);
+      final moved = LiveSubscription(
+        name: '迁移后',
+        url: storage.items[1].url,
+        id: storage.items.first.id,
+      );
+      // The target URL used to belong to another subscription, whose fetch
+      // (possibly via its own mirror) may finish after the move.
+      final oldDownload = Completer<LivePlaylist>();
+      repository.response = (_) => oldDownload.future;
+      final stale = live(tester).refresh(moved.url);
+      // Fake storage does not migrate caches. Seed the same epoch-marked cache
+      // that real LiveStorage.applyCatalog copies across the stable ID.
+      storage.cacheData[moved.url] = LivePlaylist(
+        channels: old,
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(0),
+      );
+      repository.catalogResponse = () async => LiveSourceCatalog([moved]);
+      final download = Completer<LivePlaylist>();
+      repository.response = (_) => download.future;
+      await live(tester).syncCatalog(force: true);
+      await settle(tester);
+      expect(repository.requests.last, moved.url);
+      expect(engines.every((e) => e.disposed), isTrue);
+      expect(find.text('返回频道列表'), findsOneWidget);
+      lateOpen.completeError(StateError('旧流的迟到错误'));
+      oldDownload.complete(playlist([old.first]));
+      await stale;
+      await settle(tester);
+      expect(engines, hasLength(2));
+      expect(find.text('返回频道列表'), findsOneWidget);
+      if (leaveEarly) {
+        await tester.binding.handlePopRoute();
+        await settle(tester);
+        expect(find.text('返回频道列表'), findsNothing);
+      }
+      const current = LiveChannel(
+        name: 'B 新闻',
+        group: '新闻',
+        tvgId: 'b',
+        url: 'https://new.example/b',
+        headers: {'Referer': 'new'},
+      );
+      const alternate = LiveChannel(
+        name: 'B 新闻',
+        group: '新闻',
+        tvgId: 'b',
+        url: 'https://new.example/b2',
+      );
+      download.complete(
+        playlist([old.first, liveChannels()[2], current, alternate]),
+      );
+      await settle(tester);
+      if (leaveEarly) {
+        expect(engines, hasLength(2));
+        expect(focus(), 'live:channel:2');
+        await watch(tester);
+      }
+      expect(engines, hasLength(3));
+      expect(engines.last.opens.single, current.url);
+      expect(engines.last.headers.single, current.headers);
+      engines.last.errors.add('新线路失败');
+      await settle(tester);
+      expect(engines.last.opens.single, alternate.url);
+      engines.last.errors.add('备用线路失败');
+      await settle(tester);
+      expect(focus(), 'livePlayer:retry');
+      await key(tester, LogicalKeyboardKey.select);
+      expect(engines.last.opens.single, alternate.url);
+      await ready(tester);
+      expect(storage.last, {moved.url: alternate.identity});
+      expect(storage.playedUrl, moved.url);
+      await key(tester, LogicalKeyboardKey.escape);
+      expect(focus(), 'live:channel:2');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('TV: 同一帧退出和更新清单，最后频道与失败标记按台映射而不按旧下标', (tester) async {
+    final old = liveChannels(count: 3);
+    await pumpApp(tester, channels: old);
+    await watch(tester);
+    engines.last.errors.add('A 台不可用');
+    await settle(tester);
+    await key(tester, LogicalKeyboardKey.channelDown);
+    final response = Completer<LivePlaylist>();
+    repository.response = (_) => response.future;
+    final refresh = live(tester).refresh(storage.selection!);
+    // The pop result has been captured but the underlying page is still hidden.
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    response.complete(playlist([old[1], old[2], old[0]]));
+    await refresh;
+    await settle(tester);
+    expect(engines, hasLength(2));
+    expect(focus(), 'live:channel:0');
+    final rows = tester.widgetList<LiveChannelRow>(find.byType(LiveChannelRow));
+    expect(rows.singleWhere((r) => r.current).station, 0);
+    expect(rows.singleWhere((r) => r.failed).station, 2);
+    await watch(tester);
+    expect(engines.last.opens.single, old[1].url);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV: 刷新识别变更的请求头，当前台消失时只切到有效频道，空清单关闭浮层和播放器', (tester) async {
+    final old = liveChannels(count: 2);
+    await pumpApp(tester, channels: old);
+    await watch(tester);
+    await key(tester, LogicalKeyboardKey.channelDown);
+    final url = storage.selection!;
+    final updated = LiveChannel.fromJson({
+      ...old.last.toJson(),
+      'headers': {'User-Agent': 'new'},
+    });
+    repository.response = (_) async => playlist([old.first, updated]);
+    await live(tester).refresh(url);
+    await settle(tester);
+    expect(engines, hasLength(3));
+    expect(engines.last.opens.single, updated.url);
+    expect(engines.last.headers.single, updated.headers);
+    repository.response = (_) async => playlist([old.first]);
+    await live(tester).refresh(url);
+    await settle(tester);
+    expect(engines, hasLength(4));
+    expect(engines.last.opens.single, old.first.url);
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(focus(), 'livePlayer:menu:channels');
+    repository.response = (_) async => playlist([]);
+    await live(tester).refresh(url);
+    await settle(tester);
+    expect(find.text('播放设置'), findsNothing);
+    expect(find.text('暂无可用频道'), findsOneWidget);
+    expect(focus(), 'live:stateAction');
+    expect(engines.every((e) => e.disposed), isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV: 切到另一订阅时不把旧播放器的台或迟到错误写入新订阅', (tester) async {
+    final channels = liveChannels(count: 3);
+    await pumpApp(tester, channels: channels);
+    await watch(tester);
+    final lateOpen = Completer<void>();
+    nextOpen = lateOpen;
+    await key(tester, LogicalKeyboardKey.channelDown);
+    final other = storage.items[1].url;
+    await storage.rememberChannel(other, channels[2]);
+    await live(tester).select(other);
+    await settle(tester);
+    lateOpen.completeError(StateError('旧订阅的迟到错误'));
+    await settle(tester);
+    expect(engines.every((e) => e.disposed), isTrue);
+    expect(focus(), 'live:channel:2');
+    await watch(tester);
+    expect(engines.last.opens.single, channels[2].url);
+    expect(tester.takeException(), isNull);
+  });
 
   // ───────────────────────── 直播设置 ─────────────────────────
 

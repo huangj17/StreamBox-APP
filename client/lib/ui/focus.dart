@@ -20,7 +20,7 @@ abstract final class SbKeys {
       k == LogicalKeyboardKey.browserBack ||
       k == LogicalKeyboardKey.gameButtonB;
 
-  /// 返回键在根部才处理退格：输入框会先消费它
+  /// 焦点不在输入框时，根组件才把退格当作返回键。
   static bool isBackspace(LogicalKeyboardKey k) =>
       k == LogicalKeyboardKey.backspace;
 

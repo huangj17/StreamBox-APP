@@ -85,6 +85,7 @@ class DetailSources {
 class DetailScreen extends ConsumerStatefulWidget {
   final Site site;
   final String videoId;
+  final VideoItem? listing;
   final CmsVideoDetail? preloadedDetail;
 
   /// 聚合详情页的片源入口
@@ -105,6 +106,7 @@ class DetailScreen extends ConsumerStatefulWidget {
     super.key,
     required this.site,
     required this.videoId,
+    this.listing,
     this.preloadedDetail,
     this.sources,
     this.defaultGroupIndex = 0,
@@ -195,6 +197,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
           return _DetailContent(
             site: widget.site,
             vod: vod,
+            crossSite: slot.crossSite ?? _queryFor(vod),
             sources: slot,
             defaultGroupIndex: widget.defaultGroupIndex,
             onPlaybackResumeChanged: widget.onPlaybackResumeChanged,
@@ -208,9 +211,12 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     );
   }
 
+  CrossSiteQuery _queryFor(CmsVideoDetail vod) =>
+      CrossSiteQuery.fromDetail(widget.site, vod, listing: widget.listing);
+
   /// 单站详情：片源行能换到按需查到的其他站点
   Widget _crossSite(CmsVideoDetail vod) {
-    final query = _query ??= CrossSiteQuery.fromDetail(widget.site, vod);
+    final query = _query ??= _queryFor(vod);
     final provider = crossSiteProvider(query);
     final cross = ref.watch(provider);
     final other = _other;
@@ -225,6 +231,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
     return _DetailContent(
       site: other?.site ?? widget.site,
       vod: other?.detail ?? vod,
+      crossSite: query,
       defaultGroupIndex: other?.recommendedGroup ?? widget.defaultGroupIndex,
       onPlaybackResumeChanged: (r) {
         _resume = r;
@@ -252,7 +259,6 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
               linesFirst: true,
               open: (lines) => _openSources(query, lines),
               adopt: _adopt,
-              crossSite: query,
             ),
     );
   }
@@ -323,7 +329,9 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
   void _adopt(SourceSwitchResume resume) {
     final query = _query;
     if (query == null) return;
-    ref.read(crossSiteProvider(query).notifier).adopt(resume.source);
+    if (!ref.read(crossSiteProvider(query).notifier).adopt(resume.source)) {
+      return;
+    }
     setState(() {
       _other = resume.source.identity == query.identity ? null : resume.source;
       _resume = resume;
@@ -334,6 +342,7 @@ class _DetailScreenState extends ConsumerState<DetailScreen> {
 class _DetailContent extends ConsumerStatefulWidget {
   final Site site;
   final CmsVideoDetail vod;
+  final CrossSiteQuery crossSite;
   final DetailSources? sources;
   final int defaultGroupIndex;
   final ValueChanged<PlaybackResume>? onPlaybackResumeChanged;
@@ -344,6 +353,7 @@ class _DetailContent extends ConsumerStatefulWidget {
   const _DetailContent({
     required this.site,
     required this.vod,
+    required this.crossSite,
     this.sources,
     this.defaultGroupIndex = 0,
     this.onPlaybackResumeChanged,
@@ -725,7 +735,7 @@ class _DetailContentState extends ConsumerState<_DetailContent>
         'initialEpisodeIndex': episodeIndex,
         'initialPositionMs': positionMs,
         'category': widget.vod.vodClass,
-        'crossSite': ?widget.sources?.crossSite,
+        'crossSite': widget.crossSite,
       },
     );
 

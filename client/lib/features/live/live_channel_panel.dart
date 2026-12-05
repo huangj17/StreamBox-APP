@@ -42,6 +42,7 @@ class LiveChannelRail extends StatefulWidget {
     this.onPlay,
     this.onRight,
     this.onRightStation,
+    this.onOpenGuide,
     this.programmeOf,
     this.keyHook,
     this.over = GlassOver.backdrop,
@@ -82,6 +83,9 @@ class LiveChannelRail extends StatefulWidget {
   /// 在某个台上按右键，返回 true 表示处理了（直播页：进入节目单）。
   /// 先于 [onRight]。
   final bool Function(int station)? onRightStation;
+
+  /// 单列频道页：频道名仍然直接播放，节目单是行末独立按钮。
+  final ValueChanged<int>? onOpenGuide;
 
   /// 台正在播出的节目（没有节目单时为 null，行里显示分组 / 线路数）
   final LiveRowProgramme? Function(int station)? programmeOf;
@@ -273,6 +277,7 @@ class LiveChannelRailState extends State<LiveChannelRail> {
               onLeft: focusGroups,
               onRight: widget.onRight,
               onRightStation: widget.onRightStation,
+              onOpenGuide: widget.onOpenGuide,
               programmeOf: widget.programmeOf,
               keyHook: widget.keyHook,
             ),
@@ -286,7 +291,6 @@ class LiveChannelRailState extends State<LiveChannelRail> {
 /// 频道行高 96，行间距 6
 const _rowHeight = 96.0;
 const _rowGap = 6.0;
-const _extent = _rowHeight + _rowGap;
 const _padTop = 6.0;
 
 class _ChannelList extends StatefulWidget {
@@ -306,6 +310,7 @@ class _ChannelList extends StatefulWidget {
     this.onPlay,
     this.onRight,
     this.onRightStation,
+    this.onOpenGuide,
     this.programmeOf,
     this.keyHook,
   });
@@ -324,6 +329,7 @@ class _ChannelList extends StatefulWidget {
   final ValueChanged<int>? onPlay;
   final VoidCallback? onRight;
   final bool Function(int station)? onRightStation;
+  final ValueChanged<int>? onOpenGuide;
   final LiveRowProgramme? Function(int station)? programmeOf;
   final LiveKeyHook? keyHook;
 
@@ -334,6 +340,7 @@ class _ChannelList extends StatefulWidget {
 class _ChannelListState extends State<_ChannelList> {
   final _scroll = ScrollController();
   final _nodes = <int, FocusNode>{};
+  final _guideNodes = <int, FocusNode>{};
   int _index = 0;
 
   /// 在这一组里停留过的位置（切换分组后清空）
@@ -341,10 +348,19 @@ class _ChannelListState extends State<_ChannelList> {
 
   int get index => _index;
 
-  bool get hasFocus => _nodes.values.any((n) => n.hasFocus);
+  // 竖屏行同时显示频道、当前节目和进度；系统字号放大时滚动步长也要随行高调整。
+  double get _height => widget.onOpenGuide == null
+      ? _rowHeight
+      : math.max(
+          _rowHeight,
+          MediaQuery.textScalerOf(context).scale(_rowHeight),
+        );
+  double get _extent => _height + _rowGap;
+
+  bool get hasFocus => focusedStation != null;
 
   int? get focusedStation {
-    for (final e in _nodes.entries) {
+    for (final e in [..._nodes.entries, ..._guideNodes.entries]) {
       if (e.value.hasFocus && e.key < widget.stations.length) {
         return widget.stations[e.key];
       }
@@ -389,7 +405,7 @@ class _ChannelListState extends State<_ChannelList> {
   @override
   void dispose() {
     _scroll.dispose();
-    for (final node in _nodes.values) {
+    for (final node in [..._nodes.values, ..._guideNodes.values]) {
       node.dispose();
     }
     super.dispose();
@@ -402,7 +418,7 @@ class _ChannelListState extends State<_ChannelList> {
     if (!_scroll.hasClients) return;
     final p = _scroll.position;
     final top = _padTop + index * _extent;
-    final bottom = top + _rowHeight;
+    final bottom = top + _height;
     double? target;
     if (top < p.pixels + 10) {
       target = top - 10;
@@ -483,7 +499,13 @@ class _ChannelListState extends State<_ChannelList> {
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowLeft) {
-      if (event is KeyDownEvent) widget.onLeft();
+      if (event is KeyDownEvent) {
+        if (_guideNodes[_index]?.hasFocus ?? false) {
+          focusAt(_index);
+        } else {
+          widget.onLeft();
+        }
+      }
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowRight &&
@@ -514,33 +536,66 @@ class _ChannelListState extends State<_ChannelList> {
         itemExtent: _extent,
         itemBuilder: (context, index) {
           final station = widget.stations[index];
+          final programme = widget.programmeOf?.call(station);
+          void focused() {
+            _index = index;
+            _memory = index;
+            widget.onFocusStation?.call(station);
+          }
+
+          final row = LiveChannelRow(
+            catalog: widget.catalog,
+            station: station,
+            numberWidth: width,
+            height: _height,
+            showGroup: widget.showGroup,
+            current: station == widget.current,
+            failed: widget.failed.contains(station),
+            programme: programme,
+            focusNode: _nodes.putIfAbsent(
+              index,
+              () => FocusNode(debugLabel: '${widget.label}:$index'),
+            ),
+            onFocus: focused,
+            onPressed: () => widget.onActivate(station),
+            onMenu: widget.onMenu == null
+                ? null
+                : () => widget.onMenu!(station),
+            onPlay: widget.onPlay == null
+                ? null
+                : () => widget.onPlay!(station),
+            keyHook: widget.keyHook,
+          );
+          final showGuide = widget.onOpenGuide != null && programme != null;
+          if (!showGuide && (_guideNodes[index]?.hasFocus ?? false)) {
+            liveAfterFrame((_) {
+              if (mounted && _index == index) focusAt(index);
+            });
+          }
           return Align(
             alignment: Alignment.topCenter,
-            child: LiveChannelRow(
-              catalog: widget.catalog,
-              station: station,
-              numberWidth: width,
-              showGroup: widget.showGroup,
-              current: station == widget.current,
-              failed: widget.failed.contains(station),
-              programme: widget.programmeOf?.call(station),
-              focusNode: _nodes.putIfAbsent(
-                index,
-                () => FocusNode(debugLabel: '${widget.label}:$index'),
-              ),
-              onFocus: () {
-                _index = index;
-                _memory = index;
-                widget.onFocusStation?.call(station);
-              },
-              onPressed: () => widget.onActivate(station),
-              onMenu: widget.onMenu == null
-                  ? null
-                  : () => widget.onMenu!(station),
-              onPlay: widget.onPlay == null
-                  ? null
-                  : () => widget.onPlay!(station),
-              keyHook: widget.keyHook,
+            child: Row(
+              children: [
+                Expanded(child: row),
+                if (showGuide) ...[
+                  const SizedBox(width: 14),
+                  SbButton(
+                    label: '节目单',
+                    height: 88,
+                    over: GlassOver.glass,
+                    ensureVisible: false,
+                    focusNode: _guideNodes.putIfAbsent(
+                      index,
+                      () =>
+                          FocusNode(debugLabel: '${widget.label}:$index:guide'),
+                    ),
+                    onFocusChange: (hasFocus) {
+                      if (hasFocus) focused();
+                    },
+                    onPressed: () => widget.onOpenGuide!(station),
+                  ),
+                ],
+              ],
             ),
           );
         },
@@ -559,6 +614,7 @@ class LiveChannelRow extends StatelessWidget {
     required this.numberWidth,
     required this.focusNode,
     required this.onPressed,
+    this.height = _rowHeight,
     this.showGroup = true,
     this.current = false,
     this.failed = false,
@@ -574,6 +630,7 @@ class LiveChannelRow extends StatelessWidget {
   final int numberWidth;
   final FocusNode focusNode;
   final VoidCallback onPressed;
+  final double height;
   final bool showGroup;
   final bool current;
   final bool failed;
@@ -593,7 +650,7 @@ class LiveChannelRow extends StatelessWidget {
     ].join(' · ');
     return SbFocusRow(
       focusNode: focusNode,
-      height: _rowHeight,
+      height: height,
       radius: 26,
       scale: 1.03,
       padding: const EdgeInsets.symmetric(horizontal: 20),

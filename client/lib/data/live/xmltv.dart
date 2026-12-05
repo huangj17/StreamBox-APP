@@ -123,8 +123,7 @@ String epgNormalize(String value) {
   return s;
 }
 
-/// XMLTV 时间：`20261204190000 +0800`（秒和时区都可以省略；省略时区时按本机
-/// 时区——国内节目单省略时区时基本都是北京时间，和设备时区一致）。
+/// XMLTV 时间：`20261204190000 +0800`。秒和时区都可以省略；默认时区为 UTC。
 DateTime? parseXmltvTime(String raw) {
   final m = RegExp(
     r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2})?',
@@ -135,11 +134,8 @@ DateTime? parseXmltvTime(String raw) {
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
   if (hour > 23 || minute > 59 || second > 59) return null;
   final zone = m[7];
-  if (zone == null) {
-    return DateTime(year, month, day, hour, minute, second).toUtc();
-  }
   final utc = DateTime.utc(year, month, day, hour, minute, second);
-  if (zone == 'Z' || zone == 'UTC' || zone == 'GMT') return utc;
+  if (zone == null || zone == 'Z' || zone == 'UTC' || zone == 'GMT') return utc;
   final digits = zone.replaceAll(':', '');
   final offset = Duration(
     hours: int.parse(digits.substring(1, 3)),

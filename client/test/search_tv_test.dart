@@ -374,6 +374,17 @@ void main() {
       tester.widget<TextField>(find.byType(TextField)).controller!.text,
       '庆余年',
     );
+    // 实体退格交给输入框，不当成遥控器返回；删选区和空框时也不关闭浮层。
+    final controller = tester
+        .widget<TextField>(find.byType(TextField))
+        .controller!;
+    await key(tester, LogicalKeyboardKey.backspace);
+    expect(controller.text, '庆余');
+    controller.selection = const TextSelection(baseOffset: 0, extentOffset: 2);
+    await key(tester, LogicalKeyboardKey.backspace);
+    await key(tester, LogicalKeyboardKey.backspace);
+    expect(controller.text, isEmpty);
+    expect(focus(), 'search-input');
     await key(tester, LogicalKeyboardKey.escape);
     expect(find.byType(TextField), findsNothing);
     expect(focus(), 'search-key-ime');
@@ -828,7 +839,7 @@ void main() {
     await key(tester, LogicalKeyboardKey.arrowDown);
     expect(focus(), 'search-video-source-0');
     await key(tester, LogicalKeyboardKey.contextMenu);
-    expect(find.text('在详情里选择站点'), findsOneWidget);
+    expect(find.text('在详情里选择片源'), findsOneWidget);
     expect(find.text('查看详情'), findsOneWidget);
     expect(find.text('加入收藏'), findsOneWidget);
     expect(focus(), 'menu-play');
@@ -837,6 +848,45 @@ void main() {
     router.pop();
     await settle(tester);
     expect(focus(), 'search-video-source-0');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('同站两个 ID 只算一个站点，确认键、播放键和菜单都保留备用候选', (tester) async {
+    await pumpSearch(tester, initialKeyword: '测试影片');
+    final first = videos(1).single;
+    final backup = VideoItem(
+      id: 'backup',
+      title: first.title,
+      cover: '',
+      siteKey: first.siteKey,
+      year: first.year,
+    );
+    search.complete(aggregateVideos([first, backup]));
+    await settle(tester);
+    expect(find.text('1 个站点'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    for (final entry in ['确认', '播放', '菜单播放', '菜单详情']) {
+      if (entry.startsWith('菜单')) {
+        await key(tester, LogicalKeyboardKey.contextMenu);
+        expect(focus(), 'menu-play');
+        expect(find.text('在详情里选择片源'), findsOneWidget);
+        if (entry == '菜单详情') {
+          await key(tester, LogicalKeyboardKey.arrowDown);
+          expect(focus(), 'menu-info');
+        }
+      }
+      await key(
+        tester,
+        entry == '播放'
+            ? LogicalKeyboardKey.mediaPlayPause
+            : LogicalKeyboardKey.select,
+      );
+      expect(find.text('聚合详情页 · 2 个片源'), findsOneWidget, reason: entry);
+      router.pop();
+      await settle(tester);
+      expect(focus(), 'search-video-source-0');
+    }
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

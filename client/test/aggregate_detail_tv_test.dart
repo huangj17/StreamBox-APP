@@ -15,6 +15,7 @@ import 'package:streambox/data/models/playback_resume.dart';
 import 'package:streambox/data/sources/cms_api.dart';
 import 'package:streambox/features/detail/aggregate_detail_screen.dart';
 import 'package:streambox/features/detail/providers/aggregate_detail_provider.dart';
+import 'package:streambox/features/detail/providers/cross_site_provider.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/ui/root.dart';
 
@@ -80,6 +81,48 @@ ResolvedVideoSource resolved(
 );
 
 void main() {
+  testWidgets('TV: 同站两个 ID 可分别选择；播放沿用所选 ID 的详情做换源校验', (tester) async {
+    const backup = VideoItem(
+      id: 'backup',
+      title: '沙丘',
+      cover: '',
+      siteKey: 'a',
+    );
+    final state = AggregateDetailState(
+      candidates: [va, backup],
+      resolved: [resolved(a, va), resolved(a, backup)],
+      completed: 2,
+      initialSelection: 'a:a-video',
+    );
+    Map<String, dynamic>? played;
+    await pumpDetail(
+      tester,
+      state,
+      history: _History(),
+      onPlay: (data) => played = data,
+    );
+    expect(find.textContaining('1 个站点 · 2 个片源'), findsOneWidget);
+    await toSource(tester);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.textContaining('片源甲 · 片源 1'), findsOneWidget);
+    expect(find.textContaining('片源甲 · 片源 2'), findsOneWidget);
+    expect(focus(), 'detail-source-a:a-video');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'detail-source-a:backup');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'detail-source-switch');
+    await toPlay(tester);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(played!['videoId'], 'backup');
+    final query = played!['crossSite'] as CrossSiteQuery;
+    expect(query.identity, 'a:backup');
+    expect(query.detail?.vodYear, '2021');
+    expect(query.known.map((v) => v.id), ['a-video', 'backup']);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2)); // 换源后预热 DNS 的超时
+  });
+
   for (final position in [123456, 0]) {
     testWidgets('TV: 跨源按名称定位第5集并保留 $position 毫秒，覆盖目标旧记录', (tester) async {
       final state = AggregateDetailState(
@@ -461,7 +504,10 @@ Future<GoRouter> pumpDetail(
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  final video = va.withSources('a:a-video', [va, vb]);
+  final video = state.candidates.first.withSources(
+    'a:a-video',
+    state.candidates,
+  );
   final view = _View(video, state);
   final router = GoRouter(
     initialLocation: '/',

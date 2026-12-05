@@ -28,6 +28,8 @@ class ResolvedVideoSource {
   });
 
   String get identity => videoSourceIdentity(video);
+  VideoWorkFacts? get work =>
+      VideoWorkFacts(video).merge(VideoWorkFacts.fromDetail(detail));
   int get playableEpisodes => detail.episodeGroups.fold<int>(0, (best, group) {
     final count = group.where((ep) => canPlayEpisode(site, ep)).length;
     return count > best ? count : best;
@@ -145,6 +147,9 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
   final Map<String, Site> sites;
   final double Function(Site) scoreSource;
   final String? preferredSiteIdentity;
+  VideoWorkFacts? _work;
+  VideoWorkFacts? get work => _work;
+  final bool _hasOrigin;
   final _tokens = <String, CancelToken>{};
   final _inflight = <String, Future<void>>{};
   static const perSourceBudget = Duration(seconds: 6);
@@ -155,7 +160,10 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
     required this.scoreSource,
     this.preferredSiteIdentity,
     required List<VideoItem> candidates,
-  }) : super(
+    VideoWorkFacts? origin,
+  }) : _work = origin ?? _groupFacts(candidates),
+       _hasOrigin = origin != null,
+       super(
          AggregateDetailState(
            candidates: List.unmodifiable([
              ...candidates.where(
@@ -171,6 +179,16 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
            ]),
          ),
        );
+
+  // 聚合列表已按同一作品分组；首条缺少的年份、类型或豆瓣 ID 可能在其他条目上。
+  static VideoWorkFacts? _groupFacts(List<VideoItem> candidates) {
+    VideoWorkFacts? work;
+    for (final item in candidates) {
+      final facts = VideoWorkFacts(item);
+      work = work == null ? facts : work.merge(facts) ?? work;
+    }
+    return work;
+  }
 
   Future<void> load() async {
     if (!mounted) return;
@@ -206,10 +224,38 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
   }
 
   void _selectInitial() {
-    if (state.initialSelection == null &&
-        state.firstAvailableIdentity != null) {
-      state = state.copyWith(initialSelection: state.firstAvailableIdentity);
+    if (state.initialSelection != null ||
+        state.firstAvailableIdentity == null) {
+      return;
     }
+    // 首批详情并发返回，按候选顺序（不是网络返回顺序）确定原作，拒绝详情才暴露的冲突。
+    final accepted = <ResolvedVideoSource>[];
+    final failures = {...state.failures};
+    for (final video in state.candidates) {
+      final source = state.resolvedOf(videoSourceIdentity(video));
+      if (source == null) continue;
+      if (_checkWork(source, remember: true)) {
+        accepted.add(source);
+      } else {
+        failures[source.identity] = _workMismatch;
+      }
+    }
+    state = state.copyWith(
+      resolved: accepted,
+      failures: failures,
+      initialSelection: accepted.firstOrNull?.identity,
+    );
+  }
+
+  static const _workMismatch = '此片源的影片信息与原作不匹配';
+
+  bool _checkWork(ResolvedVideoSource source, {required bool remember}) {
+    final facts = source.work;
+    if (facts == null) return false;
+    final combined = _work == null ? facts : _work!.merge(facts);
+    if (combined == null) return false;
+    if (remember) _work = combined;
+    return true;
   }
 
   Future<void> retry(VideoItem video) => _fetch(video);
@@ -224,8 +270,8 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
   }
 
   /// 加入一个已经取到详情的片源（播放器里换过去的站点、详情页自己的站点）
-  void adopt(ResolvedVideoSource source) {
-    if (!mounted) return;
+  bool adopt(ResolvedVideoSource source) {
+    if (!mounted || !_checkWork(source, remember: true)) return false;
     final id = source.identity;
     state = state.copyWith(
       candidates: state.candidates.any((v) => videoSourceIdentity(v) == id)
@@ -234,15 +280,19 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
       resolved: [...state.resolved.where((s) => s.identity != id), source],
       failures: {...state.failures}..remove(id),
     );
+    return true;
   }
 
   /// 加入新找到的候选（不取详情）
-  void addCandidate(VideoItem video) {
+  void addCandidates(Iterable<VideoItem> videos) {
     if (!mounted) return;
-    final id = videoSourceIdentity(video);
-    if (state.candidates.any((v) => videoSourceIdentity(v) == id)) return;
+    final seen = state.candidates.map(videoSourceIdentity).toSet();
+    final added = videos
+        .where((v) => seen.add(videoSourceIdentity(v)))
+        .toList();
+    if (added.isEmpty) return;
     state = state.copyWith(
-      candidates: List.unmodifiable([...state.candidates, video]),
+      candidates: List.unmodifiable([...state.candidates, ...added]),
     );
   }
 
@@ -282,19 +332,6 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
           );
       if (!mounted) return;
       if (detail == null) throw const FormatException('该片源未找到影片');
-      final actual = VideoItem(
-        id: detail.vodId,
-        title: detail.vodName,
-        cover: detail.vodPic,
-        siteKey: site.key,
-        year: detail.vodYear,
-        category: detail.vodClass,
-        mediaType: detail.mediaType,
-        doubanId: detail.vodDoubanId,
-      );
-      if (!videoMetadataCompatible(video, actual)) {
-        throw const FormatException('详情与搜索结果不匹配');
-      }
       final resolved = ResolvedVideoSource(
         video: video,
         site: site,
@@ -304,6 +341,12 @@ class AggregateDetailNotifier extends StateNotifier<AggregateDetailState> {
       );
       if (resolved.playableEpisodes == 0) {
         throw const FormatException('没有当前播放器支持的线路');
+      }
+      if (!_checkWork(
+        resolved,
+        remember: _hasOrigin || state.initialSelection != null,
+      )) {
+        throw const FormatException(_workMismatch);
       }
       state = state.copyWith(
         resolved: [...state.resolved.where((s) => s.identity != id), resolved],

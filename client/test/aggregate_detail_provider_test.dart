@@ -38,12 +38,13 @@ final candidates = List.generate(
 );
 
 CmsVideoDetail detail({
+  String id = 'movie',
   int episodes = 1,
   String title = '沙丘',
   String year = '2021',
   bool parse = false,
 }) => CmsVideoDetail(
-  vodId: 'movie',
+  vodId: id,
   vodName: title,
   vodPic: '',
   vodContent: '',
@@ -184,6 +185,65 @@ void main() {
     expect(notifier.state.initialSelection, '3:movie');
   });
 
+  test('同站首个 ID 下架，首页片源可回退到同站第二个 ID', () async {
+    final api = ControlledApi();
+    const backup = VideoItem(
+      id: 'backup',
+      title: '沙丘',
+      cover: '',
+      siteKey: '0',
+      year: '2021',
+    );
+    final notifier = AggregateDetailNotifier(
+      api: api,
+      sites: {'0': sites.first},
+      scoreSource: (_) => 0,
+      candidates: [candidates.first, backup],
+      preferredSiteIdentity: sites.first.identity,
+    );
+    addTearDown(notifier.dispose);
+    final loading = notifier.load();
+    api.pending['0']!.complete(null);
+    await Future<void>.delayed(Duration.zero);
+    api.pending['0']!.complete(detail(id: 'backup'));
+    await loading;
+    expect(api.requestedIds, ['movie', 'backup']);
+    expect(notifier.state.failures.keys, ['0:movie']);
+    expect(notifier.state.initialSelection, '0:backup');
+  });
+
+  test('列表仅有豆瓣 ID，详情才出现年份冲突，初选和手动重试都以原作为准', () async {
+    final api = ControlledApi();
+    final items = [
+      for (final site in sites.take(2))
+        VideoItem(
+          id: 'movie',
+          title: '沙丘',
+          cover: '',
+          siteKey: site.key,
+          doubanId: '100',
+        ),
+    ];
+    final notifier = AggregateDetailNotifier(
+      api: api,
+      sites: {for (final site in sites) site.key: site},
+      scoreSource: (_) => 0,
+      candidates: items,
+    );
+    addTearDown(notifier.dispose);
+    final loading = notifier.load();
+    api.pending['1']!.complete(detail(year: '2024'));
+    await Future<void>.delayed(Duration.zero);
+    api.pending['0']!.complete(detail(year: '1998'));
+    await loading;
+    expect(notifier.state.initialSelection, '0:movie');
+    expect(notifier.state.ranked.map((s) => s.identity), ['0:movie']);
+    final retry = notifier.resolve(items.last);
+    api.pending['1']!.complete(detail(year: '2024'));
+    expect(await retry, isNull);
+    expect(notifier.state.failures['1:movie'], contains('原作不匹配'));
+  });
+
   test('失败源可重试，退出取消详情请求且迟到结果不写状态', () async {
     final api = ControlledApi();
     final notifier = AggregateDetailNotifier(
@@ -232,12 +292,14 @@ class ControlledApi extends CmsApi {
   ControlledApi() : super(Dio());
   final pending = <String, Completer<CmsVideoDetail?>>{};
   final tokens = <String, CancelToken>{};
+  final requestedIds = <String>[];
   @override
   Future<CmsVideoDetail?> fetchVideoDetail({
     required Site site,
     required String videoId,
     CancelToken? cancelToken,
   }) {
+    requestedIds.add(videoId);
     tokens[site.key] = cancelToken!;
     return (pending[site.key] = Completer<CmsVideoDetail?>()).future;
   }

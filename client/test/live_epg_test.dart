@@ -11,6 +11,7 @@ import 'package:streambox/data/live/m3u_parser.dart';
 import 'package:streambox/data/live/xmltv.dart';
 import 'package:streambox/data/local/live_storage.dart';
 import 'package:streambox/data/models/live_channel.dart';
+import 'package:streambox/data/models/live_source_catalog.dart';
 import 'package:streambox/features/live/providers/live_epg_provider.dart';
 import 'package:streambox/features/live/providers/live_provider.dart';
 
@@ -154,9 +155,25 @@ void main() {
         DateTime.utc(2026, 12, 4, 11),
       );
       expect(parseXmltvTime('20261204110000Z'), DateTime.utc(2026, 12, 4, 11));
-      expect(parseXmltvTime('202612041900'), DateTime(2026, 12, 4, 19).toUtc());
+      expect(parseXmltvTime('202612041900'), DateTime.utc(2026, 12, 4, 19));
       expect(parseXmltvTime('20261340190000 +0800'), isNull);
       expect(parseXmltvTime('tomorrow'), isNull);
+    });
+
+    test('同一份节目单可混用无时区 UTC 与显式偏移，不错判正在播出或预约时间', () {
+      final station = channel('CCTV-1');
+      final epg = parseXmltv(
+        '''<tv>
+        <programme channel="CCTV-1" start="20261204110000" stop="20261204120000"><title>新闻</title></programme>
+        <programme channel="CCTV-1" start="20261204200000 +0800" stop="20261204210000 +0800"><title>访谈</title></programme>
+        </tv>''',
+        epgLookupsFor([station]),
+        now: now,
+      );
+      final guide = epg.nowNext(station, now)!;
+      expect(guide.now.title, '新闻');
+      expect(guide.now.progressAt(now), .5);
+      expect(guide.next.single.start, DateTime.utc(2026, 12, 4, 12));
     });
 
     test('只留下匹配上的频道和时间窗口里的节目，按时间排序、补结束时间', () {
@@ -302,6 +319,85 @@ void main() {
         now: now,
       );
       expect(requests, ['https://a.example/e.xml.gz']);
+    });
+
+    test('前四个配置地址失效：第五个可用；仅缺台时继续到不重复的 M3U 后备', () async {
+      final configured = List.generate(5, (i) => 'https://guide.example/$i');
+      final sub = LiveSourceCatalog.fromJson([
+        {
+          'id': 'test',
+          'name': '测试订阅',
+          'url': 'https://playlist.example/list.m3u',
+          'epgUrls': configured,
+        },
+      ]).subscriptions.single;
+      final headers = List.generate(4, (i) => 'https://fallback.example/$i');
+      final requests = <String>[];
+      final repo = LiveRepository(
+        dioFor((options) {
+          final url = options.uri.toString();
+          requests.add(url);
+          if (url == sub.url) {
+            return ResponseBody.fromString(
+              '#EXTM3U x-tvg-url="${[configured.first, ...headers].join(',')}"\n'
+              '#EXTINF:-1,CCTV-1\nhttps://video.example/1\n'
+              '#EXTINF:-1,湖南卫视\nhttps://video.example/2',
+              200,
+            );
+          }
+          if (url == configured.last) {
+            return ResponseBody.fromString(only('CCTV-1'), 200);
+          }
+          if (url == headers.first) {
+            return ResponseBody.fromString(
+              xmltv.replaceAll('焦点访谈', '后备节目'),
+              200,
+            );
+          }
+          return ResponseBody.fromString('', 503);
+        }),
+      );
+      final m3u = await repo.fetch(sub.url, cancelToken: CancelToken());
+      expect(m3u.epgUrls, [configured.first, ...headers.take(3)]);
+      final playlist = m3u.withPreferredEpg(sub.epgUrls);
+      expect(playlist.epgUrls, [...configured, ...headers.take(3)]);
+
+      for (final count in [1, 2]) {
+        requests.clear();
+        final channels = playlist.channels.take(count).toList();
+        final epg = await repo.fetchEpg(
+          playlist.epgUrls,
+          channels,
+          cancelToken: CancelToken(),
+          now: now,
+        );
+        expect(requests, [...configured, if (count == 2) headers.first]);
+        expect(titles(epg, channels.first), contains('焦点访谈'));
+        if (count == 2) {
+          expect(titles(epg, channels.last), contains('快乐大本营'));
+        }
+      }
+    });
+
+    test('直接下载超长的候选列表也只尝试前九个不同地址', () async {
+      final urls = List.generate(12, (i) => 'https://guide.example/$i');
+      final requests = <String>[];
+      final repo = LiveRepository(
+        dioFor((options) {
+          requests.add(options.uri.toString());
+          return ResponseBody.fromString('', 503);
+        }),
+      );
+      await expectLater(
+        repo.fetchEpg(
+          [urls.first, ...urls],
+          [channel('CCTV-1')],
+          cancelToken: CancelToken(),
+          now: now,
+        ),
+        throwsA(isA<DioException>()),
+      );
+      expect(requests, urls.take(9));
     });
 
     test('不能重定向到本机 / 私网；全部失败时抛出错误', () async {

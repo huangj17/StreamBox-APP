@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../data/models/video_item.dart';
 import '../../features/home/providers/categories_provider.dart';
 import '../../ui/overlays.dart';
 
@@ -17,6 +18,7 @@ Future<void> navigateToVideoDetail(
   required String siteKey,
   required String videoId,
   required String title,
+  VideoItem? listing,
   int? initialGroupIndex,
   int? initialEpisodeIndex,
   int? initialPositionMs,
@@ -45,6 +47,7 @@ Future<void> navigateToVideoDetail(
     extra: {
       'site': matched.first,
       'videoId': videoId,
+      'listing': ?listing,
       'initialGroupIndex': ?initialGroupIndex,
       'initialEpisodeIndex': ?initialEpisodeIndex,
       'initialPositionMs': ?initialPositionMs,

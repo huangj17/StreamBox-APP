@@ -74,7 +74,6 @@ class LibraryFeed extends ChangeNotifier {
   bool loading = false;
   Object? error;
   bool _started = false;
-  int _generation = 0;
   DateTime? loadedAt;
 
   bool get started => _started;
@@ -93,7 +92,6 @@ class LibraryFeed extends ChangeNotifier {
   Future<void> load(CmsApi api) async {
     if (loading || !hasMore) return;
     _started = true;
-    final generation = _generation;
     final page = _page;
     loading = true;
     error = null;
@@ -105,7 +103,6 @@ class LibraryFeed extends ChangeNotifier {
         page: page,
         year: year,
       );
-      if (generation != _generation) return;
       var added = 0;
       for (final v in result.items) {
         if (_seen.add(v.id)) {
@@ -122,26 +119,10 @@ class LibraryFeed extends ChangeNotifier {
       error = null;
       loadedAt = DateTime.now();
     } catch (e) {
-      if (generation != _generation) return;
       debugPrint('片库加载失败: $e');
       loading = false;
       error = e;
     }
-    notifyListeners();
-  }
-
-  /// 清空重新加载（失败后重试、缓存过期）
-  void reset() {
-    _generation++;
-    items.clear();
-    _seen.clear();
-    _page = 1;
-    _pageCount = 1;
-    total = 0;
-    loading = false;
-    error = null;
-    _started = false;
-    loadedAt = null;
     notifyListeners();
   }
 }
@@ -157,16 +138,11 @@ class LibraryFeedCache {
   LibraryFeed feed(Site site, String categoryId, {String? year}) {
     final key = '${site.key}|${site.api}|$categoryId|${year ?? ''}';
     final hit = _feeds.remove(key);
-    if (hit != null) {
+    final at = hit?.loadedAt;
+    if (hit != null &&
+        (at == null || hit.loading || DateTime.now().difference(at) <= _ttl)) {
+      // 这里只查缓存。排序或父页面重建不能清除网格正在显示的错误和重试入口。
       _feeds[key] = hit;
-      final at = hit.loadedAt;
-      // 第一次失败的分类重新进入时重试；太旧的缓存重新加载
-      if ((hit.failed) ||
-          (at != null &&
-              DateTime.now().difference(at) > _ttl &&
-              !hit.loading)) {
-        hit.reset();
-      }
       return hit;
     }
     final f = LibraryFeed(site: site, categoryId: categoryId, year: year);

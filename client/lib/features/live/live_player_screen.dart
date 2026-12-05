@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +15,7 @@ import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
 import '../../ui/focus.dart';
 import '../../ui/glass.dart';
+import '../../ui/layout.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart';
@@ -29,53 +31,44 @@ import 'live_widgets.dart';
 import 'providers/live_epg_provider.dart';
 import 'providers/live_provider.dart';
 
-class LivePlaybackRequest {
-  final List<LiveChannel> channels;
-  final int initialIndex;
-  final String subscriptionUrl;
-  final String subscriptionName;
-  const LivePlaybackRequest({
-    required this.channels,
-    required this.initialIndex,
-    required this.subscriptionUrl,
-    required this.subscriptionName,
-  });
-}
-
 /// 退出直播播放器时交还给频道页的信息
 class LivePlayerResult {
   const LivePlayerResult({
-    required this.line,
+    required this.subscriptionIdentity,
+    required this.channel,
     this.settings = false,
     this.failed = const {},
     this.played = const {},
   });
 
-  /// 退出时正在看的线路（频道列表里的下标）：频道页把焦点落在这个台上
-  final int line;
+  final String subscriptionIdentity;
+  final LiveChannel channel;
 
   /// 要打开直播设置（更换订阅）
   final bool settings;
 
   /// 这次试过全部线路仍然失败的台
-  final Set<int> failed;
+  final Set<LiveChannel> failed;
 
   /// 这次正常播出过的台
-  final Set<int> played;
+  final Set<LiveChannel> played;
 }
 
 /// 全屏直播：盖在外壳（导航）上面，返回时回到频道页。
-Route<LivePlayerResult> livePlayerRoute(LivePlaybackRequest request) =>
-    PageRouteBuilder<LivePlayerResult>(
-      settings: const RouteSettings(name: '/live/player'),
-      transitionDuration: const Duration(milliseconds: 320),
-      reverseTransitionDuration: const Duration(milliseconds: 220),
-      pageBuilder: (_, _, _) => LivePlayerScreen(request: request),
-      transitionsBuilder: (context, animation, _, child) => FadeTransition(
-        opacity: CurvedAnimation(parent: animation, curve: Curves.easeOut),
-        child: child,
-      ),
-    );
+Route<LivePlayerResult> livePlayerRoute({
+  required LiveSubscription subscription,
+  required LiveChannel channel,
+}) => PageRouteBuilder<LivePlayerResult>(
+  settings: const RouteSettings(name: '/live/player'),
+  transitionDuration: const Duration(milliseconds: 320),
+  reverseTransitionDuration: const Duration(milliseconds: 220),
+  pageBuilder: (_, _, _) =>
+      LivePlayerScreen(subscription: subscription, channel: channel),
+  transitionsBuilder: (context, animation, _, child) => FadeTransition(
+    opacity: CurvedAnimation(parent: animation, curve: Curves.easeOut),
+    child: child,
+  ),
+);
 
 /// 直播播放器（原型 player 的 live 分支）。和点播共用播放引擎，换台、线路、
 /// 生命周期和点播的续播、选集、拖动互不相干。
@@ -91,9 +84,14 @@ Route<LivePlayerResult> livePlayerRoute(LivePlaybackRequest request) =>
 /// （开始时间、节目名、进度），控件条的时间轴显示当前节目的起止时间和进度，
 /// 频道列表的行显示正在播出的节目。
 class LivePlayerScreen extends ConsumerStatefulWidget {
-  const LivePlayerScreen({super.key, required this.request});
+  const LivePlayerScreen({
+    super.key,
+    required this.subscription,
+    required this.channel,
+  });
 
-  final LivePlaybackRequest request;
+  final LiveSubscription subscription;
+  final LiveChannel channel;
 
   @override
   ConsumerState<LivePlayerScreen> createState() => _LivePlayerScreenState();
@@ -116,7 +114,9 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   final _lineButton = FocusNode(debugLabel: 'livePlayer:line');
   final _settingsButton = FocusNode(debugLabel: 'livePlayer:settings');
   final _panelKey = GlobalKey<LiveChannelRailState>();
-  late final LiveCatalog _catalog;
+  var _catalog = LiveCatalog([]);
+  late LiveSubscription _subscription = widget.subscription;
+  LivePlaylist? _playlist;
   late final LiveNumberInput _numbers = LiveNumberInput(onCommit: _jumpTo);
   final _selectedLines = <int, int>{};
   final _attemptedLines = <int>{};
@@ -148,7 +148,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   Timer? _hideTimer;
   Timer? _infoTimer;
   Timer? _clockTimer;
-  late int _index;
+  int _index = 0;
   int _generation = 0;
   bool _panel = false;
   bool _controls = false;
@@ -161,7 +161,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   String _failureMessage = '';
   String _clock = '';
 
-  LiveChannel get _channel => widget.request.channels[_index];
+  LiveChannel get _channel => _catalog.channels[_index];
   int get _station => _catalog.stationForLine(_index);
   List<int> get _lines => _catalog.stations[_station].lines;
   int get _width => liveNumberWidth(_catalog.stations.length);
@@ -170,12 +170,6 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   @override
   void initState() {
     super.initState();
-    _catalog = LiveCatalog(widget.request.channels);
-    _numbers.width = _width;
-    _index = widget.request.initialIndex.clamp(
-      0,
-      widget.request.channels.length - 1,
-    );
     // 播放器没有导航：Toast 回到顶部正中。initState / dispose 在构建过程中，
     // 改 Toast 的位置要等这一帧结束（正在显示的 Toast 会跟着重建）
     _navShown = SbToast.navShown.value;
@@ -195,8 +189,133 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
       _tickClock();
       if (mounted) ref.read(liveEpgProvider.notifier).refreshIfStale();
     });
-    _play(_index);
+    ref.listenManual(
+      liveProvider,
+      (_, next) => _sync(next),
+      fireImmediately: true,
+    );
   }
+
+  void _sync(LiveState state) {
+    if (_allowExit) return;
+    final selected = state.selected;
+    if (selected == null || selected.identity != widget.subscription.identity) {
+      // A replacement subscription owns its own history, even at the same URL.
+      _exit();
+      return;
+    }
+    final previous = _subscription;
+    _subscription = selected;
+    final playlist = state.playablePlaylist;
+    if (playlist == null) {
+      if (state.errors.containsKey(selected.url)) {
+        _exit();
+      } else if (_playlist != null) {
+        // Keep only the channel identity while the new endpoint is loading.
+        // Old opens, retries and position events must no longer affect history.
+        _generation++;
+        _timeout?.cancel();
+        _hideTimer?.cancel();
+        _infoTimer?.cancel();
+        _numbers.cancel();
+        unawaited(_releaseEngine());
+        setState(() {
+          _playlist = null;
+          _surface = null;
+          _panel = _controls = _info = false;
+        });
+        if (_layers > 0) closeSbLayers(context);
+      }
+      return;
+    }
+    if (identical(playlist, _playlist) && previous.url == selected.url) {
+      if (previous.name != selected.name) {
+        setState(() {});
+        _menuRevision.value++;
+      }
+      return;
+    }
+    final next = LiveCatalog(liveViewingChannels(playlist.channels));
+    if (next.channels.isEmpty) {
+      _exit();
+      return;
+    }
+    final old = _catalog;
+    final last = old.channels.isEmpty ? widget.channel : _channel;
+    final line = next.matchLine(last);
+    final reconnect =
+        _playlist == null ||
+        line == null ||
+        !_sameStream(next.channels[line], last);
+    final rail = _panel ? _panelKey.currentState : null;
+    final focused = rail?.focusedStation;
+    final focusedChannel = focused == null
+        ? null
+        : rail!.widget.catalog.channelForStation(focused);
+    final preferred = <int, int>{};
+    for (final i in _selectedLines.values) {
+      if (next.matchLine(old.channels[i]) case final n?) {
+        preferred[next.stationForLine(n)] = n;
+      }
+    }
+    final attempted = <int>{
+      for (final i in _attemptedLines)
+        if (next.matchLine(old.channels[i]) case final n?)
+          if (_sameStream(old.channels[i], next.channels[n])) n,
+    };
+    final failed = next.matchStations(
+      _failedStations.map(old.channelForStation),
+    );
+    final played = next.matchStations(
+      _playedStations.map(old.channelForStation),
+    );
+    setState(() {
+      _catalog = next;
+      _playlist = playlist;
+      _index = line ?? 0;
+      _numbers.width = _width;
+      _selectedLines
+        ..clear()
+        ..addAll(preferred);
+      _attemptedLines
+        ..clear()
+        ..addAll(attempted);
+      _failedStations
+        ..clear()
+        ..addAll(failed);
+      _playedStations
+        ..clear()
+        ..addAll(played);
+    });
+    if (reconnect) {
+      _play(_index);
+    } else {
+      _menuRevision.value++;
+      // The stream and headers are unchanged: keep its engine and pending open.
+      if (!_loading && !_failed && previous.url != selected.url) {
+        _rememberPlayingChannel();
+      }
+    }
+    if (focusedChannel != null) {
+      final target = next.matchLine(focusedChannel);
+      liveAfterFrame((_) {
+        if (mounted && _panel && _layers == 0 && identical(next, _catalog)) {
+          _panelKey.currentState?.focusStation(
+            target == null ? _station : next.stationForLine(target),
+          );
+        }
+      });
+    }
+  }
+
+  bool _sameStream(LiveChannel a, LiveChannel b) =>
+      a.url == b.url && mapEquals(a.headers, b.headers);
+
+  void _rememberPlayingChannel() => unawaited(
+    ref
+        .read(liveProvider.notifier)
+        .rememberPlayingChannel(_subscription, _channel),
+  );
 
   void _tickClock() {
     final now = DateTime.now();
@@ -259,6 +378,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   }
 
   Future<void> _play(int index, {bool automatic = false}) async {
+    if (_allowExit || _playlist == null) return;
     final generation = ++_generation;
     if (!automatic) _attemptedLines.clear();
     _timeout?.cancel();
@@ -266,13 +386,13 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
     // Each attempt has its own engine and listeners. Slow/failed older channels
     // cannot publish a surface or error after a rapid remote channel switch.
     unawaited(_releaseEngine());
-    final count = widget.request.channels.length;
+    final count = _catalog.channels.length;
     final next = (index + count) % count;
     final station = _catalog.stationForLine(next);
     // 进入和换台时说清楚换到哪个台；同一个台重连（重试、换线路）沿用原来的说法
     final note = !_started || station != _station
         ? '正在切换到 ${liveNumber(station, _width)} '
-              '${widget.request.channels[next].name}'
+              '${_catalog.channels[next].name}'
         : '正在连接直播…';
     _started = true;
     setState(() {
@@ -345,11 +465,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
             _selectedLines[_station] = _index;
             _failedStations.remove(_station);
             _playedStations.add(_station);
-            unawaited(
-              ref
-                  .read(liveStorageProvider)
-                  .rememberChannel(widget.request.subscriptionUrl, _channel),
-            );
+            _rememberPlayingChannel();
           }
         }),
       );
@@ -366,7 +482,13 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   }
 
   void _fail(Object error) {
-    if (!mounted || !_foreground || _allowExit || _failed) return;
+    if (!mounted ||
+        !_foreground ||
+        _allowExit ||
+        _playlist == null ||
+        _failed) {
+      return;
+    }
     _timeout?.cancel();
     _hideTimer?.cancel();
     // Continue from the current line, wrapping once. A manual selection,
@@ -477,6 +599,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   /// 线路一次关掉整组。
   Future<void> _chooseLine({bool fromMenu = false}) async {
     final lines = [..._lines];
+    final choices = [for (final i in lines) _catalog.channels[i]];
     final index = await _layer(
       () => showLiveChoice(
         context,
@@ -484,17 +607,17 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
         note: _channel.name,
         labels: [for (var i = 0; i < lines.length; i++) '线路 ${i + 1}'],
         subtitles: [
-          for (final line in lines)
-            Uri.tryParse(widget.request.channels[line].url)?.host,
+          for (final choice in choices) Uri.tryParse(choice.url)?.host,
         ],
         selected: lines.indexOf(_index),
         tip: '当前线路连不上时会自动换到下一条',
       ),
       back: () => _failed ? _errorLine : _lineButton,
     );
-    if (!mounted || index == null) return;
+    if (!mounted || index == null || _allowExit || _playlist == null) return;
     if (fromMenu) closeSbLayers(context);
-    _play(lines[index]);
+    final line = _catalog.matchLine(choices[index]);
+    if (line != null && _catalog.stationForLine(line) == _station) _play(line);
   }
 
   void _settings() => _exit(settings: true);
@@ -533,7 +656,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
 
   void _refocusAfterLayer(FocusNode? back) {
     liveAfterFrame((_) {
-      if (!mounted || _layers > 0 || _allowExit) return;
+      if (!mounted || _layers > 0 || _allowExit || _playlist == null) return;
       FocusNode pick(List<FocusNode> row, FocusNode fallback) =>
           back != null && row.contains(back) ? back : fallback;
       if (_panel) {
@@ -625,7 +748,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
               'settings',
               Icons.tune_rounded,
               '直播设置',
-              widget.request.subscriptionName,
+              _subscription.name,
               subtitle: '添加、切换或刷新直播订阅',
               () {
                 closeSbLayers(ctx);
@@ -673,17 +796,26 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
   void _exit({bool settings = false}) {
     if (_allowExit) return;
     _numbers.cancel();
-    setState(() => _allowExit = true);
+    _generation++;
+    _timeout?.cancel();
+    unawaited(_releaseEngine());
+    final result = LivePlayerResult(
+      subscriptionIdentity: widget.subscription.identity,
+      channel: _catalog.channels.isEmpty ? widget.channel : _channel,
+      settings: settings,
+      failed: _failedStations.map(_catalog.channelForStation).toSet(),
+      played: _playedStations.map(_catalog.channelForStation).toSet(),
+    );
+    setState(() {
+      _allowExit = true;
+      _surface = null;
+    });
     liveAfterFrame((_) {
       if (!mounted) return;
-      Navigator.of(context).pop(
-        LivePlayerResult(
-          line: _index,
-          settings: settings,
-          failed: {..._failedStations},
-          played: {..._playedStations},
-        ),
-      );
+      if (_layers > 0) closeSbLayers(context);
+      if (ModalRoute.of(context)?.isCurrent ?? false) {
+        Navigator.of(context).pop(result);
+      }
     });
   }
 
@@ -722,6 +854,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
       _desk(key, LogicalKeyboardKey.keyP);
 
   KeyEventResult _key(FocusNode node, KeyEvent event) {
+    if (_allowExit || _playlist == null) return KeyEventResult.ignored;
     final key = event.logicalKey;
     final down = event is KeyDownEvent;
     if (isLiveBackKey(key)) {
@@ -876,6 +1009,22 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
 
   @override
   Widget build(BuildContext context) {
+    if (_playlist == null) {
+      return PopScope(
+        canPop: _allowExit,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _exit();
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: SbStateView(
+            icon: Icons.live_tv_rounded,
+            title: '正在准备直播',
+            actions: [SbStateAction(label: '返回频道列表', onPressed: _exit)],
+          ),
+        ),
+      );
+    }
     final design = context.design;
     final compact = design.compact;
     final size = design.size;
@@ -964,7 +1113,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
                         now: now,
                         detail: [
                           if (multiLine) lineLabel,
-                          widget.request.subscriptionName,
+                          _subscription.name,
                         ].join(' · '),
                         compact: compact,
                         // 触屏手机没有遥控器按键
@@ -1081,8 +1230,7 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
                         child: _FailurePanel(
                           width: (size.width - 64).clamp(0, 1040).toDouble(),
                           maxHeight: size.height - 48,
-                          title:
-                              '${_channel.name} · ${widget.request.subscriptionName}',
+                          title: '${_channel.name} · ${_subscription.name}',
                           message: _failureMessage,
                           // 按钮嵌在面板的玻璃里：不再铺深色底
                           children: [

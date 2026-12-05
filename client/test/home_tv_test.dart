@@ -22,6 +22,7 @@ import 'package:streambox/data/sources/source_parser.dart';
 import 'package:streambox/features/detail/providers/detail_provider.dart';
 import 'package:streambox/features/home/home_screen.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/home/widgets/home_shelf.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/ui/cards.dart';
 import 'package:streambox/ui/nav.dart';
@@ -98,6 +99,7 @@ Future<HomeHarness> pumpHome(
   WidgetTester tester, {
   List<Category>? categories,
   List<WatchHistory> histories = const [],
+  Future<void>? historyReady,
   List<Site> sites = const [homeSite, homeSite2],
   List<VideoItem>? banner,
   int perRow = 6,
@@ -106,7 +108,7 @@ Future<HomeHarness> pumpHome(
   Future<List<VideoItem>>? bannerLoad,
   bool loading = false,
 }) async {
-  final history = FakeHistory(histories);
+  final history = FakeHistory(histories, ready: historyReady);
   final loads = <String, int>{};
   late final HomeHarness h;
   Page<void> probe(GoRouterState s, String name) => sbPage(
@@ -235,13 +237,16 @@ Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
 String? get focusLabel => FocusManager.instance.primaryFocus?.debugLabel;
 
 class FakeHistory extends HistoryStorage {
-  FakeHistory(List<WatchHistory> items) : items = List.of(items);
+  FakeHistory(List<WatchHistory> items, {this.ready}) : items = List.of(items);
+  final Future<void>? ready;
   final List<WatchHistory> items;
   final deleted = <String>[];
 
   @override
-  Future<List<WatchHistory>> getAll({int limit = 20}) async =>
-      items.where((h) => h.progress < .95).take(limit).toList();
+  Future<List<WatchHistory>> getAll({int limit = 20}) async {
+    if (ready != null) await ready;
+    return items.where((h) => h.progress < .95).take(limit).toList();
+  }
 
   @override
   List<WatchHistory> getAllUnfiltered() => List.of(items);
@@ -497,6 +502,82 @@ void main() {
     expect((h.visits.last.$2! as Map)['initialEpisodeIndex'], 5);
   });
 
+  for (final mobile in [false, true]) {
+    testWidgets('${mobile ? '触屏' : '电视'}：历史晚于推荐到达，继续观看行和主推自动刷新', (
+      tester,
+    ) async {
+      useTvScreen(tester, size: mobile ? const Size(390, 844) : sbTvSize);
+      final ready = Completer<void>();
+      await pumpHome(
+        tester,
+        mobile: mobile,
+        histories: [homeHistory('later', '迟到的观看记录')],
+        historyReady: ready.future,
+      );
+      expect(find.text('播放'), findsOneWidget);
+      expect(find.text('1 部'), findsNothing);
+
+      ready.complete();
+      await settle(tester);
+      expect(find.text('继续播放'), findsOneWidget);
+      expect(find.text('1 部'), findsOneWidget);
+      expect(find.text('迟到的观看记录'), findsWidgets);
+    });
+  }
+
+  testWidgets('电视：从继续观看打开播放器，返回后卡片和当前主推一起更新进度', (tester) async {
+    useTvScreen(tester);
+    final h = await pumpHome(tester, histories: [homeHistory('1-0', '寂静群山')]);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(HomeScreen)),
+    );
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(h.path, '/player');
+
+    h.history.items[0] = homeHistory('1-0', '寂静群山', minutes: 5);
+    container.invalidate(watchHistoryProvider);
+    await press(tester, LogicalKeyboardKey.escape);
+    expect(h.path, '/');
+    expect(focusLabel, 'home-card-1-0_site');
+    expect(find.text('第 6 集  剩 5 分钟'), findsNWidgets(2));
+    expect(find.text('第 6 集  剩 21 分钟'), findsNothing);
+
+    // 再看完最后一部：继续观看行消失，遥控器仍有可用的焦点。
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(h.path, '/player');
+    h.history.items[0] = homeHistory('1-0', '寂静群山', minutes: 0);
+    container.invalidate(watchHistoryProvider);
+    await press(tester, LogicalKeyboardKey.escape);
+    expect(h.path, '/');
+    expect(find.text('1 部'), findsNothing);
+    expect(focusLabel, startsWith('home-'));
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    expect(focusLabel, anyOf('home-info', 'home-card-1-1_site'));
+  });
+
+  testWidgets('电视：返回时最近播放的片子移到行首，焦点跟着片子而非旧序号', (tester) async {
+    useTvScreen(tester);
+    final h = await pumpHome(
+      tester,
+      histories: [homeHistory('1-0', '寂静群山'), homeHistory('2-1', '星海来信 2')],
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(HomeScreen)),
+    );
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(h.path, '/player');
+    final resumed = h.history.items.removeLast();
+    h.history.items.insert(0, resumed);
+    container.invalidate(watchHistoryProvider);
+    await press(tester, LogicalKeyboardKey.escape);
+    expect(focusLabel, 'home-card-2-1_site');
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    expect(focusLabel, 'home-card-1-0_site');
+  });
+
   testWidgets('no source: guide to source management', (tester) async {
     useTvScreen(tester);
     final h = await pumpHome(tester, sites: const []);
@@ -681,6 +762,47 @@ void main() {
     await settle(tester);
     expect(find.text('纪录片'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('1024×768 横屏平板：手指纵拖换分类、横拖到行尾并点开查看全部', (tester) async {
+    useTvScreen(tester, size: const Size(1024, 768));
+    final h = await pumpHome(
+      tester,
+      mobile: true,
+      perRow: 18,
+      categories: [...homeCategories, homeCategory('4', '动画')],
+    );
+    final firstCard = find
+        .byWidgetPredicate(
+          (w) => w is SbPosterCard && w.debugLabel == 'home-card-4-0_site',
+        )
+        .hitTestable();
+    expect(firstCard, findsNothing);
+    for (var i = 0; i < 5 && firstCard.evaluate().isEmpty; i++) {
+      await tester.dragFrom(const Offset(600, 650), const Offset(0, -350));
+      await settle(tester);
+    }
+    expect(firstCard, findsOneWidget);
+
+    final more = find
+        .descendant(
+          of: find.byWidgetPredicate((w) => w is HomeShelf && w.title == '动画'),
+          matching: find.text('查看全部'),
+        )
+        .hitTestable();
+    final y = tester.getCenter(firstCard).dy;
+    expect(more, findsNothing);
+    for (var i = 0; i < 6 && more.evaluate().isEmpty; i++) {
+      await tester.dragFrom(Offset(900, y), const Offset(-550, 0));
+      await settle(tester);
+    }
+    expect(more, findsOneWidget);
+    await tester.tap(more);
+    await settle(tester);
+    expect(h.path, '/library');
+    final extra = h.visits.last.$2! as Map;
+    expect((extra['category'] as Category).id, '4');
+    expect((extra['site'] as Site).key, 'site');
   });
 
   testWidgets('从首页切到别的分区：首页淡出时不会占掉新分区的导航入口', (tester) async {

@@ -265,7 +265,7 @@ extension _PlayerControls on _PlayerScreenState {
       ),
       'subtitles' => button(
         Icons.closed_caption_outlined,
-        _subtitle?.label ?? '字幕',
+        _subtitle == null || _subtitle!.isAuto ? '字幕' : _subtitle!.label,
         _openSubtitles,
       ),
       'settings' => button(Icons.tune_rounded, '设置', _openSettings),
@@ -338,7 +338,7 @@ extension _PlayerControls on _PlayerScreenState {
         ),
       ),
     ),
-    if (_hasNext)
+    if (_nextEpisode case final next?)
       Positioned(
         right: m.cueRight,
         bottom: m.cueBottom,
@@ -347,7 +347,7 @@ extension _PlayerControls on _PlayerScreenState {
           dx: 60,
           child: _NextCard(
             focusNode: _nextFocusNode,
-            nextName: _groups[_groupIndex][_episodeIndex + 1].name,
+            nextName: next.name,
             title: widget.videoTitle,
             cover: widget.cover,
             progress: _progressState,

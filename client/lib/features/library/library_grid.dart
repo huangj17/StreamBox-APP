@@ -213,9 +213,14 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
     _enter.value = 1;
     if (feed == null) return;
     feed.addListener(_onFeed);
-    if (!feed.started && !feed.loading) {
+    // 新网格重新进入首屏失败的分类时再试；当前页只换排序则保留错误。
+    if (!feed.started || feed.failed) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && identical(_feed, feed) && !feed.started) _load();
+        if (mounted &&
+            identical(_feed, feed) &&
+            (!feed.started || feed.failed)) {
+          _load();
+        }
       });
     } else if (_hadItems) {
       WidgetsBinding.instance.addPostFrameCallback((_) {

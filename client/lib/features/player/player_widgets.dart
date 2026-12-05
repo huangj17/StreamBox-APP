@@ -703,7 +703,7 @@ extension _PlayerStatePanels on _PlayerScreenState {
 
   Widget _buildEnded(_PlayerMetrics m) {
     final multi = _multiEpisode;
-    final next = _hasNext ? _groups[_groupIndex][_episodeIndex + 1] : null;
+    final next = _nextEpisode;
     return _StatePanel(
       icon: Icons.check_rounded,
       bad: false,

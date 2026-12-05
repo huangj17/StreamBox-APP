@@ -6,6 +6,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../../core/network/url_policy.dart';
 import '../player_buffering.dart';
+import 'media_kit_subtitles.dart';
 import 'video_engine.dart';
 
 /// 桌面端播放引擎：基于 media_kit / libmpv
@@ -51,9 +52,8 @@ class MediaKitEngine implements VideoEngine {
   final _subtitlesCtrl = StreamController<List<SubtitleChoice>>.broadcast();
   final _currentSubtitleCtrl = StreamController<SubtitleChoice?>.broadcast();
 
-  // 字幕 id → 原始 SubtitleTrack（setSubtitleTrack 需要原始对象）
-  final Map<String, SubtitleTrack> _subtitleById = {};
-  List<SubtitleChoice> _subtitles = const [];
+  var _subtitleTracks = MediaKitSubtitles(const []);
+  int _subtitleRevision = 0;
 
   // 画质 id → 原始 VideoTrack（setVideoTrack 需要原始对象）
   final Map<String, VideoTrack> _trackById = {};
@@ -156,26 +156,13 @@ class MediaKitEngine implements VideoEngine {
       usable.sort((a, b) => (b.h ?? 0).compareTo(a.h ?? 0));
       _qualitiesCtrl.add(usable.map(_toQuality).toList(growable: false));
 
-      _subtitleById.clear();
-      final subs = <SubtitleChoice>[];
-      for (final t in tracks.subtitle) {
-        if (t.id == 'auto' || t.id == 'no') continue;
-        _subtitleById[t.id] = t;
-        subs.add(
-          SubtitleChoice(id: t.id, label: _subtitleLabel(t, subs.length)),
-        );
-      }
-      _subtitles = List.unmodifiable(subs);
-      _subtitlesCtrl.add(_subtitles);
+      _subtitleTracks = MediaKitSubtitles(tracks.subtitle);
+      _subtitlesCtrl.add(_subtitleTracks.embedded);
+      unawaited(_publishSubtitle());
     });
 
     _trackSub = _player.stream.track.listen((track) {
-      final sid = track.subtitle.id;
-      _currentSubtitleCtrl.add(
-        sid == 'no' || sid == 'auto'
-            ? null
-            : _subtitles.where((c) => c.id == sid).firstOrNull,
-      );
+      unawaited(_publishSubtitle());
       final v = track.video;
       if (v.id == 'auto' || v.id == 'no') {
         _selectedBitrate = null;
@@ -187,6 +174,20 @@ class MediaKitEngine implements VideoEngine {
       }
       unawaited(_applyDynamicCacheTuning());
     });
+  }
+
+  Future<void> _publishSubtitle() async {
+    final revision = ++_subtitleRevision;
+    final tracks = _subtitleTracks;
+    SubtitleChoice? selected;
+    try {
+      selected = await tracks.current(_player);
+    } catch (_) {
+      selected = tracks.selection(_player.state.track.subtitle);
+    }
+    if (revision == _subtitleRevision && !_currentSubtitleCtrl.isClosed) {
+      _currentSubtitleCtrl.add(selected);
+    }
   }
 
   void _onPosition(Duration value) {
@@ -294,34 +295,9 @@ class MediaKitEngine implements VideoEngine {
 
   @override
   Future<void> setSubtitle(SubtitleChoice? s) async {
-    final track = s == null ? null : _subtitleById[s.id];
-    await _player.setSubtitleTrack(track ?? SubtitleTrack.no());
-  }
-
-  /// 字幕名：片源写了标题就用标题，否则按语言代码翻成中文
-  static String _subtitleLabel(SubtitleTrack t, int index) {
-    final title = t.title?.trim() ?? '';
-    if (title.isNotEmpty) return title;
-    final lang = (t.language ?? '').trim().toLowerCase();
-    const names = {
-      'chi': '中文',
-      'zho': '中文',
-      'zh': '中文',
-      'chs': '简体中文',
-      'cht': '繁体中文',
-      'zh-cn': '简体中文',
-      'zh-hans': '简体中文',
-      'zh-tw': '繁体中文',
-      'zh-hant': '繁体中文',
-      'eng': '英文',
-      'en': '英文',
-      'jpn': '日文',
-      'ja': '日文',
-      'kor': '韩文',
-      'ko': '韩文',
-    };
-    return names[lang] ??
-        (lang.isNotEmpty ? lang.toUpperCase() : '字幕 ${index + 1}');
+    await _player.setSubtitleTrack(_subtitleTracks.trackFor(s));
+    // 再点同一模式时，media_kit 的去重流不一定发事件。
+    await _publishSubtitle();
   }
 
   @override
@@ -343,6 +319,7 @@ class MediaKitEngine implements VideoEngine {
 
   @override
   Future<void> dispose() async {
+    _subtitleRevision++;
     _positionThrottleTimer?.cancel();
     _bufferThrottleTimer?.cancel();
     await _posSub?.cancel();

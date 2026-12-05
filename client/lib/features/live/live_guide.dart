@@ -1,12 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/live/xmltv.dart';
+import '../../data/models/live_channel.dart';
 import '../../ui/cards.dart';
 import '../../ui/controls.dart';
 import '../../ui/glass.dart';
+import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../../widgets/tv_focus.dart';
 import 'live_catalog.dart';
+import 'providers/live_catalog_provider.dart';
+import 'providers/live_epg_provider.dart';
+import 'providers/live_provider.dart';
 
 /// 节目单的界面部分：直播页、频道行、播放器共用。
 
@@ -55,6 +63,183 @@ String liveProgrammeInfo(EpgProgramme p, DateTime now) {
       ? '$h 小时'
       : '$h 小时 $m 分钟';
   return '$start  还有 $left';
+}
+
+typedef _GuideStation = ({LiveCatalog catalog, int station});
+
+final _guideStationProvider = Provider.autoDispose
+    .family<_GuideStation?, (String, LiveChannel)>((ref, id) {
+      final directory = ref.watch(liveViewingDirectoryProvider);
+      if (directory == null || directory.subscription != id.$1) return null;
+      final catalog = directory.catalog;
+      final line = catalog.matchLine(id.$2);
+      return line == null
+          ? null
+          : (catalog: catalog, station: catalog.stationForLine(line));
+    });
+
+/// 竖屏的节目单浮层：绑定订阅和频道；要求全屏时，返回当前目录中对应的台。
+class LiveCompactGuideSheet extends ConsumerStatefulWidget {
+  const LiveCompactGuideSheet({
+    super.key,
+    required this.subscription,
+    required this.channel,
+    required this.onReserve,
+  });
+
+  final String subscription;
+  final LiveChannel channel;
+  final void Function(String, EpgProgramme) onReserve;
+
+  @override
+  ConsumerState<LiveCompactGuideSheet> createState() => _CompactGuideState();
+}
+
+class _CompactGuideState extends ConsumerState<LiveCompactGuideSheet> {
+  late final Timer _clock;
+  final _back = FocusNode(debugLabel: 'live:guide:back');
+  final _rows = List.generate(3, (i) => FocusNode(debugLabel: 'live:guide:$i'));
+
+  @override
+  void initState() {
+    super.initState();
+    _clock = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => setState(() {}),
+    );
+  }
+
+  @override
+  void dispose() {
+    _clock.cancel();
+    _back.dispose();
+    for (final node in _rows) {
+      node.dispose();
+    }
+    super.dispose();
+  }
+
+  (String, LiveChannel) get _id => (widget.subscription, widget.channel);
+
+  bool _waitingForChannel(LiveState s) =>
+      s.selected?.identity == widget.subscription &&
+      s.playablePlaylist == null &&
+      (s.awaitingNewEndpoint ||
+          s.catalogLoading ||
+          s.loading.contains(s.selectedUrl));
+
+  EpgNowNext? _guide(_GuideStation? target, LiveEpg? epg) => target == null
+      ? null
+      : liveGuideFor(
+          epg,
+          target.catalog,
+          target.station,
+          ref.read(liveClockProvider)(),
+        );
+
+  void _activate(EpgProgramme displayed, {required bool airing}) {
+    final target = ref.read(_guideStationProvider(_id));
+    if (target == null) return;
+    final channel = target.catalog.channelForStation(target.station);
+    final current = _guide(target, ref.read(liveEpgProvider));
+    if (current != null) {
+      final programmes = airing ? [current.now] : current.next;
+      final latest = programmes
+          .where(
+            (p) => p.start == displayed.start && p.title == displayed.title,
+          )
+          .firstOrNull;
+      if (latest != null) {
+        if (airing) {
+          Navigator.pop(context, channel);
+          return;
+        }
+        if (latest.start.isAfter(ref.read(liveClockProvider)())) {
+          widget.onReserve(channel.name, latest);
+          return;
+        }
+      }
+    }
+    // 在两次时钟刷新之间跨过开播时间：更新画面，不能预约已开播的节目。
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final target = ref.watch(_guideStationProvider(_id));
+    final waiting = ref.watch(liveProvider.select(_waitingForChannel));
+    final guide = _guide(target, ref.watch(liveEpgProvider));
+    ref.watch(liveReservationsProvider);
+    final slots = guide?.slots ?? const <EpgProgramme>[];
+    final name =
+        target?.catalog.channelForStation(target.station).name ??
+        widget.channel.name;
+    final reservations = ref.read(liveReservationsProvider.notifier);
+    String action(int i, EpgProgramme p) {
+      if (i == 0) return '正在播出 · 全屏观看';
+      return reservations.has(name, p.start) ? '已预约 · 取消预约' : '预约节目';
+    }
+
+    if (target == null && !waiting) {
+      // 订阅已切走或台已移除；不要因目录暂时正在加载而关掉浮层。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            ModalRoute.of(context)?.isCurrent == true &&
+            ref.read(_guideStationProvider(_id)) == null &&
+            !_waitingForChannel(ref.read(liveProvider))) {
+          Navigator.pop(context);
+        }
+      });
+    } else if (_rows.skip(slots.length).any((node) => node.hasFocus)) {
+      final target = slots.isEmpty ? _back : _rows.first;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          target.requestFocus();
+        }
+      });
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SbSheetHeader(
+          title: '$name · 节目单',
+          lead: waiting
+              ? '正在更新频道列表'
+              : slots.isEmpty
+              ? '暂无节目单'
+              : null,
+        ),
+        SbOptionList(
+          scroll: true,
+          children: [
+            for (final (i, p) in slots.indexed)
+              SbOptionRow(
+                key: ValueKey((p.start, p.title)),
+                focusNode: _rows[i],
+                autofocus: i == 0,
+                title: p.title,
+                subtitle:
+                    '${liveClockText(p.start)}–${liveClockText(p.stop)} · ${action(i, p)}',
+                icon: i == 0
+                    ? Icons.play_arrow_rounded
+                    : Icons.notifications_rounded,
+                showCheck: false,
+                onPressed: () => _activate(p, airing: i == 0),
+              ),
+            SbOptionRow(
+              focusNode: _back,
+              autofocus: slots.isEmpty,
+              icon: Icons.arrow_back_rounded,
+              title: '返回频道列表',
+              showCheck: false,
+              onPressed: () => Navigator.pop(context),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 }
 
 /// 节目单里的一档（`.epg .slot`）：时间、节目名，正在播出的带进度条。

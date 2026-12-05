@@ -224,20 +224,36 @@ class HomeShelf extends StatelessWidget {
       );
     }
 
-    if (compact) {
-      return _TouchTrack(
-        pad: pad,
-        itemCount: count,
+    if (!compact && !wide) {
+      return SbTrack(
+        height: cardSize.height,
+        gap: 0,
         controller: controller,
+        itemCount: count,
         itemBuilder: item,
       );
     }
-    return SbTrack(
-      height: cardSize.height,
-      gap: 0,
+    // 续播后记录会移到行首。按影片而不是旧序号复用卡片，返回时焦点仍在原片上。
+    final historyIndices = wide
+        ? {for (var i = 0; i < list.length; i++) ValueKey(list[i].key): i}
+        : null;
+    return ListView.builder(
       controller: controller,
+      scrollDirection: Axis.horizontal,
+      clipBehavior: Clip.none,
+      padding: EdgeInsets.symmetric(horizontal: pad),
+      physics: compact ? null : const NeverScrollableScrollPhysics(),
       itemCount: count,
-      itemBuilder: item,
+      findChildIndexCallback: historyIndices == null
+          ? null
+          : (key) => historyIndices[key],
+      itemBuilder: (context, i) => SbRevealOnFocus(
+        key: wide && i < list.length ? ValueKey(list[i].key) : null,
+        axis: Axis.horizontal,
+        padStart: pad,
+        padEnd: pad,
+        child: item(context, i),
+      ),
     );
   }
 
@@ -448,34 +464,4 @@ class _Collapse extends StatelessWidget {
       child: child,
     );
   }
-}
-
-/// 手机上的横向轨道：和 [SbTrack] 一样只做最小滚动，但可以用手指横滑。
-class _TouchTrack extends StatelessWidget {
-  const _TouchTrack({
-    required this.pad,
-    required this.itemCount,
-    required this.itemBuilder,
-    this.controller,
-  });
-
-  final double pad;
-  final int itemCount;
-  final IndexedWidgetBuilder itemBuilder;
-  final ScrollController? controller;
-
-  @override
-  Widget build(BuildContext context) => ListView.builder(
-    controller: controller,
-    scrollDirection: Axis.horizontal,
-    clipBehavior: Clip.none,
-    padding: EdgeInsets.symmetric(horizontal: pad),
-    itemCount: itemCount,
-    itemBuilder: (context, i) => SbRevealOnFocus(
-      axis: Axis.horizontal,
-      padStart: pad,
-      padEnd: pad,
-      child: itemBuilder(context, i),
-    ),
-  );
 }

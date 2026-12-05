@@ -159,6 +159,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   late int _groupIndex;
   late int _episodeIndex;
+  int? _previousPlayableIndex;
+  int? _nextPlayableIndex;
 
   // 正在播的站点和剧集（播放中可以换到别的站点）
   late Site _site;
@@ -286,7 +288,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   // 片源内嵌字幕（只有 media_kit 能选轨；没有字幕时不显示入口）
   List<SubtitleChoice> _subtitles = const [];
-  SubtitleChoice? _subtitle;
+  SubtitleChoice? _subtitle = const SubtitleChoice.auto();
   StreamSubscription<List<SubtitleChoice>>? _subtitlesSub;
   StreamSubscription<SubtitleChoice?>? _currentSubtitleSub;
 
@@ -324,13 +326,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _resumeSeekRequested = false;
   bool _openingEpisode = false;
   int _playRequestId = 0;
+  // 插件可能仍在解析新一集；open 之前引擎发来的事件属于上一个媒体。
+  bool _engineHasCurrentMedia = false;
 
   // ── 计算属性 ──
 
   Episode get _current => _groups[_groupIndex][_episodeIndex];
 
-  bool get _hasPrev => _episodeIndex > 0;
-  bool get _hasNext => _episodeIndex < _groups[_groupIndex].length - 1;
+  bool get _hasPrev => _previousPlayableIndex != null;
+  bool get _hasNext => _nextPlayableIndex != null;
+  Episode? get _nextEpisode =>
+      _hasNext ? _groups[_groupIndex][_nextPlayableIndex!] : null;
+
+  // 只在打开剧集时查一次，进度刷新和遥控器导航不重复解析播放地址。
+  int? _findPlayableInDirection(int step) {
+    final episodes = _groups[_groupIndex];
+    for (
+      var i = _episodeIndex + step;
+      i >= 0 && i < episodes.length;
+      i += step
+    ) {
+      if (canPlayEpisode(_site, episodes[i])) return i;
+    }
+    return null;
+  }
 
   String _groupName(int i) =>
       _sourceNames.length > i ? _sourceNames[i] : '线路 ${i + 1}';
@@ -382,7 +401,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _resumePositionMs = widget.initialPositionMs;
 
     _posSub = _engine.positionStream.listen((p) {
-      if (!mounted || _seeking) return;
+      if (!mounted || !_engineHasCurrentMedia || _seeking) return;
       _position = p;
       if (_resumeSeekRequested &&
           (p.inMilliseconds - _resumePositionMs).abs() <= 1000) {
@@ -391,25 +410,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       }
       _publishProgressState();
       _observePlaybackProgress(p);
+      _checkAutoAdvance();
     });
     _durSub = _engine.durationStream.listen((d) {
-      if (!mounted) return;
+      if (!mounted || !_engineHasCurrentMedia) return;
       _duration = d;
       _publishProgressState();
       // duration 只表示元数据已加载，不能据此认定首帧已渲染。
       _tryResumePosition();
+      _checkAutoAdvance();
     });
     _bufSub = _engine.bufferingStream.listen((b) {
-      if (!mounted) return;
+      if (!mounted || !_engineHasCurrentMedia) return;
       _setBuffering(b);
     });
     _bufferedSub = _engine.bufferedStream.listen((b) {
-      if (!mounted) return;
+      if (!mounted || !_engineHasCurrentMedia) return;
       _buffered = b;
       _publishProgressState();
     });
     _playSub = _engine.playingStream.listen((p) {
-      if (!mounted) return;
+      if (!mounted || !_engineHasCurrentMedia) return;
       setState(() => _playing = p);
       if (p) {
         _userPaused = false;
@@ -450,7 +471,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
 
     _errSub = _engine.errorStream.listen((err) {
-      if (!mounted || err.isEmpty) return;
+      if (!mounted || !_engineHasCurrentMedia || err.isEmpty) return;
       // 自动尝试下一线路（仅多线路时触发）
       if (_groups.length > 1) {
         for (
@@ -488,10 +509,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
 
     _buffStartAt = DateTime.now();
-    _playCurrentEpisode();
-    _scheduleHide();
+    // 首集地址可能同步校验失败；等页面挂载好再记录片源结果并聚焦失败面板。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _error == null) _progressFocusNode.requestFocus();
+      if (!mounted) return;
+      _playCurrentEpisode();
+      _scheduleHide();
+      if (_error == null) _progressFocusNode.requestFocus();
     });
 
     // 播放期间保持屏幕常亮：酷开等 Android TV ROM 屏保触发后会杀掉前台 App
@@ -744,12 +767,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _playCurrentEpisode() async {
     final requestId = ++_playRequestId;
+    final hadMedia = _engineHasCurrentMedia;
+    _engineHasCurrentMedia = false;
+    _previousPlayableIndex = _findPlayableInDirection(-1);
+    _nextPlayableIndex = _findPlayableInDirection(1);
     _clearSeekState();
     _seeking = false;
     final episode = _current;
     var url = episode.url;
     var headers = episode.headers;
-    if (url.isEmpty) return;
     _openingEpisode = true;
     _resumeSeekRequested = false;
     _sourceAttemptStarted = DateTime.now();
@@ -773,14 +799,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _qualities = [];
       _currentQuality = const VideoQuality.auto();
       _subtitles = const [];
-      _subtitle = null;
+      _subtitle = const SubtitleChoice.auto();
     });
     _layerRevision.value++;
     _publishProgressState();
     _setBuffering(true, restartIndicators: true);
     _armStuckTimer();
     try {
+      if (!canPlayEpisode(_site, episode)) {
+        throw const FormatException('当前剧集没有可播放的地址');
+      }
       if (_site.isJar) {
+        if (hadMedia) {
+          // 解析有延迟，也可能失败；等待期间不能继续播上一个视频。
+          try {
+            await _engine.pause();
+          } catch (error) {
+            debugPrint('暂停上一播放请求失败: $error');
+          }
+          if (!mounted || requestId != _playRequestId) return;
+        }
         final result = await ref
             .read(cmsApiProvider)
             .resolvePlayUrl(
@@ -793,12 +831,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         headers = result.headers;
       }
       url = UrlPolicy.requirePlaybackUrl(url).toString();
+      _engineHasCurrentMedia = true;
       await _engine.open(url, headers: headers);
       if (!mounted || requestId != _playRequestId) return;
       _openingEpisode = false;
       _tryResumePosition();
     } catch (error) {
       if (!mounted || requestId != _playRequestId) return;
+      _engineHasCurrentMedia = false;
       _openingEpisode = false;
       _disarmStuckTimer();
       _setBuffering(false);
@@ -830,6 +870,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _saveHistory();
     _resumePositionMs = 0;
     _resumeSeekRequested = false;
+    _pendingSwitchToast = null;
+    _bufferNote = null;
     setState(() {
       _groupIndex = groupIndex;
       _episodeIndex = episodeIndex;
@@ -924,9 +966,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _seekTo(Duration position) {
     _resumePositionMs = 0;
     _resumeSeekRequested = false;
-    if (_playing) {
-      _buffered = position;
-      _publishProgressState();
+    _position = position;
+    if (_playing) _buffered = position;
+    _publishProgressState();
+    // 跳到片尾可能直接打开下一集；此时当前请求到这里就结束了。
+    if (_checkAutoAdvance()) return;
+    if (_playing && !_ended) {
       _armStuckTimer(
         expectedPosition: position,
         timeout: const Duration(seconds: 20),
@@ -1134,6 +1179,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _setEnded() {
     if (_ended) return;
     _hideTimer?.cancel();
+    _disarmStuckTimer();
     setState(() {
       _ended = true;
       _controlsVisible = false;
@@ -1151,8 +1197,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _autoAdvancing = false;
       _userPaused = false;
     });
-    _position = Duration.zero;
-    _publishProgressState();
     _seekTo(Duration.zero);
     _engine.play();
     _showControls(focusTimeline: true);
@@ -1183,10 +1227,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         );
   }
 
-  void _selectSubtitle(SubtitleChoice? s) {
-    setState(() => _subtitle = s);
-    _layerRevision.value++;
-    unawaited(_engine.setSubtitle(s));
+  Future<void> _selectSubtitle(SubtitleChoice? s) async {
+    final request = _playRequestId;
+    try {
+      await _engine.setSubtitle(s);
+      if (!mounted || request != _playRequestId) return;
+      SbToast.show(
+        s == null ? '字幕已关闭' : '字幕 ${s.label}',
+        icon: Icons.closed_caption_outlined,
+        tone: SbTone.neutral,
+      );
+    } catch (error) {
+      if (!mounted || request != _playRequestId) return;
+      debugPrint('切换字幕失败: $error');
+      SbToast.show('切换字幕失败，请重试', icon: Icons.info_outline, tone: SbTone.warn);
+    }
   }
 
   // ── 跳过片头 / 下一集 ──
@@ -1228,7 +1283,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
         _cueTakeFocus(_skipFocusNode);
       }
     }
-    _checkAutoAdvance();
   }
 
   /// 卡片出现时接过焦点（焦点在时间轴或控件隐藏时），让人一眼看出 OK 会做
@@ -1271,8 +1325,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _updateCues();
     if (_duration <= _introSkipTo) return;
     _bufferNote = '正在跳过片头';
-    _position = _introSkipTo;
-    _publishProgressState();
     _seekTo(_introSkipTo);
   }
 
@@ -1286,10 +1338,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     );
   }
 
-  /// 播到头：倒计时在就自动下一集；没有下一集（或取消了）显示播完面板
-  void _checkAutoAdvance() {
-    if (!mounted || _autoAdvancing || _ended || _error != null) return;
-    if (!_started || _duration <= Duration.zero) return;
+  /// 播到头时处理连播或显示播完面板；返回 true 表示已切集，不再操作旧视频。
+  bool _checkAutoAdvance() {
+    if (!mounted || _autoAdvancing || _ended || _error != null) return false;
+    if (!_started || _duration <= Duration.zero) return false;
     final left = _duration - _position;
     final completed =
         left <= const Duration(milliseconds: 400) ||
@@ -1297,35 +1349,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
             !_userPaused &&
             !_buffering &&
             left <= const Duration(seconds: 3));
-    if (!completed) return;
+    if (!completed) return false;
     if (_nextOn) {
       _autoAdvancing = true;
       _playNext();
-    } else {
-      // 播到头没有倒计时（没有下一集、取消了、关了自动下一集，或者片子太短
-      // 不出倒计时）：一定出播完面板，不会停在最后一帧
-      _setEnded();
+      return true;
     }
+    _setEnded();
+    return false;
   }
 
-  void _playNext() {
-    if (!_hasNext) return;
-    _switchEpisode(_groupIndex, _episodeIndex + 1);
-    SbToast.show(
-      _current.name,
-      icon: Icons.playlist_play_rounded,
-      tone: SbTone.neutral,
-    );
-  }
+  void _playNext() => _stepEpisode(1);
 
   void _stepEpisode(int delta) {
-    final target = _episodeIndex + delta;
-    final count = _groups[_groupIndex].length;
-    if (target < 0 || target >= count) {
+    final target = delta > 0 ? _nextPlayableIndex : _previousPlayableIndex;
+    if (target == null) {
+      final count = _groups[_groupIndex].length;
       _showControls();
       SbToast.show(
         count <= 1
             ? '这部影片没有其他集'
+            : delta > 0 && _episodeIndex < count - 1
+            ? '后面没有可播放的剧集'
+            : delta < 0 && _episodeIndex > 0
+            ? '前面没有可播放的剧集'
             : delta > 0
             ? '已经是最后一集'
             : '已经是第一集',
@@ -1422,7 +1469,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   void _togglePlay() {
-    if (_error != null || _ended) return;
+    if (!_engineHasCurrentMedia || _error != null || _ended) return;
     final willPlay = !_playing;
     _userPaused = !willPlay;
     _engine.playOrPause();
@@ -1495,9 +1542,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (target != null && (target - _position).abs() > Duration.zero) {
       // 往回跳出片尾倒计时范围时，重新允许自动下一集
       if (_duration - target > _outroCountdown) _nextCancelled = false;
-      _position = target;
       _bufferNote = '正在缓冲';
-      _publishProgressState();
       _seekTo(target);
     }
     _scheduleHide();

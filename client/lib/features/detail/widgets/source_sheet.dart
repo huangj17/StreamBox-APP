@@ -62,7 +62,17 @@ class SourceSiteRows extends ConsumerWidget {
                   .where((id) => id != exclude)
                   .firstOrNull;
     final rows = <Widget>[];
+    // 同一站点可以有多个 ID；编号在排除当前片源前计算，播放器抽屉与详情一致。
+    final siteCounts = <String, int>{}, siteIndices = <String, int>{};
     for (final candidate in state.candidates) {
+      siteCounts.update(candidate.siteKey, (n) => n + 1, ifAbsent: () => 1);
+    }
+    for (final candidate in state.candidates) {
+      final index = siteIndices.update(
+        candidate.siteKey,
+        (n) => n + 1,
+        ifAbsent: () => 1,
+      );
       final id = videoSourceIdentity(candidate);
       if (id == exclude) continue;
       final site = notifier.sites[candidate.siteKey];
@@ -123,8 +133,11 @@ class SourceSiteRows extends ConsumerWidget {
             text: name.characters.isEmpty ? '?' : name.characters.first,
             seed: candidate.siteKey,
           ),
-          title:
-              '$name${id == best && state.candidates.length > 1 ? ' · 推荐' : ''}',
+          title: [
+            name,
+            if (siteCounts[candidate.siteKey]! > 1) '片源 $index',
+            if (id == best && state.candidates.length > 1) '推荐',
+          ].join(' · '),
           status: status,
           tone: tone,
           pulse: pulse,
@@ -249,7 +262,7 @@ class SourceSheet extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SbSheetHeader(title: '切换片源', lead: '同一部内容在多个站点都有时，可以换一个更流畅的线路。'),
+        const SbSheetHeader(title: '切换片源', lead: '选择这部影片的其他片源或播放线路。'),
         Flexible(
           child: SingleChildScrollView(
             clipBehavior: Clip.none,

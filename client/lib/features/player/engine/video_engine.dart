@@ -24,9 +24,12 @@ class VideoQuality {
   int get hashCode => id.hashCode;
 }
 
-/// 片源内嵌的一条字幕轨
+/// 字幕选择：自动选轨或某一条内嵌轨；关闭用 null 表示。
 class SubtitleChoice {
   const SubtitleChoice({required this.id, required this.label});
+  const SubtitleChoice.auto() : id = 'auto', label = '自动';
+
+  bool get isAuto => id == 'auto';
 
   /// 引擎内部标识
   final String id;
@@ -67,7 +70,7 @@ abstract class VideoEngine {
   /// 片源内嵌的字幕轨。没有字幕、或引擎不支持选轨时为空列表（播放器隐藏字幕入口）。
   Stream<List<SubtitleChoice>> get subtitlesStream;
 
-  /// 当前字幕；null 表示关闭（或引擎自动选择）。
+  /// 当前字幕；[SubtitleChoice.auto] 由引擎选轨，只有 null 表示关闭。
   Stream<SubtitleChoice?> get currentSubtitleStream;
 
   // ── 动作 ──
@@ -84,7 +87,7 @@ abstract class VideoEngine {
   /// 切画质；传 [VideoQuality.auto] 交还 ABR。
   Future<void> setQuality(VideoQuality q);
 
-  /// 选字幕；传 null 关闭字幕。
+  /// 选字幕；传 [SubtitleChoice.auto] 恢复自动选轨，传 null 明确关闭。
   Future<void> setSubtitle(SubtitleChoice? s);
 
   Future<void> dispose();

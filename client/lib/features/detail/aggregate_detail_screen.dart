@@ -131,9 +131,8 @@ class _AggregateDetailScreenState extends ConsumerState<AggregateDetailScreen> {
 
   /// 播放器里换到了别的站点：详情页跟着换过去，选集定位到播放器里的那一集
   void _adopt(SourceSwitchResume resume) {
-    ref
-        .read(aggregateDetailProvider(widget.video).notifier)
-        .adopt(resume.source);
+    final notifier = ref.read(aggregateDetailProvider(widget.video).notifier);
+    if (!notifier.adopt(resume.source)) return;
     setState(() {
       _selected = resume.source.identity;
       _resume = resume;
@@ -216,7 +215,7 @@ class _AggregateDetailScreenState extends ConsumerState<AggregateDetailScreen> {
         ? '正在检查 ${state.completed}/$total'
         : [
             '${selection.responseMs} ms',
-            if (siteCount > 1) '共 $siteCount 个',
+            if (total > 1) '$siteCount 个站点 · $total 个片源',
           ].join(' · ');
     return DetailScreen(
       site: selection.site,
@@ -236,15 +235,11 @@ class _AggregateDetailScreenState extends ConsumerState<AggregateDetailScreen> {
         pulse: state.loading,
         open: _openSources,
         adopt: _adopt,
-        crossSite: CrossSiteQuery(
-          siteKey: widget.video.siteKey,
-          videoId: widget.video.id,
-          title: widget.video.title,
-          year: widget.video.year,
-          mediaType: widget.video.mediaType,
-          category: widget.video.category,
-          doubanId: widget.video.doubanId,
+        crossSite: CrossSiteQuery.fromDetail(
+          selection.site,
+          selection.detail,
           known: state.candidates,
+          work: ref.read(aggregateDetailProvider(widget.video).notifier).work,
         ),
       ),
     );

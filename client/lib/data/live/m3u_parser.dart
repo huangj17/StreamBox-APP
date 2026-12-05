@@ -101,7 +101,7 @@ List<LiveChannel> parseLiveM3u(String text, {required Uri base}) {
 
 /// 频道列表头里的节目单地址：`#EXTM3U x-tvg-url="..."`（也认 `url-tvg`、
 /// `tvg-url`），可以用逗号分隔多个。相对地址按订阅地址解析；只保留公网
-/// HTTP(S) 地址，按出现顺序去重，最多 4 个。没有时返回空列表（没有节目单）。
+/// HTTP(S) 地址，按出现顺序去重，最多 [LivePlaylist.maxHeaderEpgUrls] 个。
 List<String> parseLiveM3uEpgUrls(String text, {required Uri base}) {
   String? header;
   for (final raw in text.replaceFirst(RegExp(r'^\ufeff'), '').split('\n')) {
@@ -131,7 +131,9 @@ List<String> parseLiveM3uEpgUrls(String text, {required Uri base}) {
       } on FormatException {
         // 无效或指向本机 / 私网的节目单地址直接忽略：节目单是可选的
       }
-      if (result.length >= 4) return List.unmodifiable(result);
+      if (result.length >= LivePlaylist.maxHeaderEpgUrls) {
+        return List.unmodifiable(result);
+      }
     }
   }
   return List.unmodifiable(result);

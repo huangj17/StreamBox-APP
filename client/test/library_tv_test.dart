@@ -725,6 +725,50 @@ void main() {
     expect(focused(), 'lib-cat:');
   });
 
+  testWidgets('首屏失败后切换排序：重试入口保留，遥控器可按新排序恢复', (tester) async {
+    final cms = FakeCms()..failOnce.add('');
+    cms.gate = Completer<void>();
+    await pumpShell(
+      tester,
+      overrides: testOverrides(cms: cms),
+      waitIdle: false,
+    );
+    cms.gate!.complete();
+    await settle(tester);
+    expect(find.text('重试'), findsOneWidget);
+
+    await press(tester, LogicalKeyboardKey.contextMenu);
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await frames(tester);
+    expect(find.text('重试'), findsOneWidget);
+    expect(cms.calls, ['a::1']);
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    expect(focused(), 'lib-state-first');
+    await press(tester, LogicalKeyboardKey.enter);
+    expect(find.text('40 部  评分最高'), findsOneWidget);
+    expect(cms.calls, ['a::1', 'a::1']);
+    expect(focused(), 'lib-cat:');
+  });
+
+  testWidgets('重新进入首屏失败的分类会再试一次，不复用旧错误', (tester) async {
+    final cms = FakeCms()..failOnce.add('');
+    cms.gate = Completer<void>();
+    await pumpShell(
+      tester,
+      overrides: testOverrides(cms: cms),
+      waitIdle: false,
+    );
+    cms.gate!.complete();
+    await settle(tester);
+    expect(find.text('重试'), findsOneWidget);
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    expect(find.text('动作片 1-0'), findsOneWidget);
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expect(find.text('全部 1-0'), findsOneWidget);
+    expect(cms.calls.where((c) => c == 'a::1'), hasLength(2));
+  });
+
   testWidgets('加载失败：显示原因和重试，重试后恢复', (tester) async {
     final cms = FakeCms();
     await pumpShell(

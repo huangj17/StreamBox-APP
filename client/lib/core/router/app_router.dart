@@ -88,6 +88,7 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
           DetailScreen(
             site: extra['site'] as Site,
             videoId: extra['videoId'] as String,
+            listing: extra['listing'] as VideoItem?,
             initialGroupIndex: extra['initialGroupIndex'] as int?,
             initialEpisodeIndex: extra['initialEpisodeIndex'] as int?,
             initialPositionMs: extra['initialPositionMs'] as int?,

@@ -57,6 +57,14 @@ class LiveState {
 
   LivePlaylist? get playlist => playlists[selectedUrl];
 
+  /// A migrated cache belongs to the old endpoint. Only use it if the
+  /// replacement download has actually failed (same rule on both screens).
+  bool get awaitingNewEndpoint =>
+      playlist?.updatedAt.millisecondsSinceEpoch == 0 &&
+      !errors.containsKey(selectedUrl);
+
+  LivePlaylist? get playablePlaylist => awaitingNewEndpoint ? null : playlist;
+
   LiveState copyWith({
     List<LiveSubscription>? subscriptions,
     String? selectedUrl,
@@ -158,9 +166,13 @@ class LiveNotifier extends StateNotifier<LiveState> {
 
   void _loadAppliedCatalog() {
     final items = storage.subscriptions;
-    final available = items.map((s) => s.url).toSet();
+    final oldOwners = {for (final s in state.subscriptions) s.url: s.identity};
+    final unchanged = {
+      for (final s in items)
+        if (oldOwners[s.url] == s.identity) s.url,
+    };
     for (final url in _tokens.keys.toList()) {
-      if (!available.contains(url)) {
+      if (!unchanged.contains(url)) {
         _tokens.remove(url)?.cancel('直播配置已变更');
         _jobs.remove(url);
       }
@@ -175,10 +187,10 @@ class LiveNotifier extends StateNotifier<LiveState> {
           if (storage.cached(item.url) case final LivePlaylist cache)
             item.url: cache,
       },
-      loading: state.loading.intersection(available),
+      loading: state.loading.intersection(unchanged),
       errors: {
         for (final entry in state.errors.entries)
-          if (available.contains(entry.key) &&
+          if (unchanged.contains(entry.key) &&
               storage.cached(entry.key)?.updatedAt.millisecondsSinceEpoch != 0)
             entry.key: entry.value,
       },
@@ -237,6 +249,21 @@ class LiveNotifier extends StateNotifier<LiveState> {
     });
     if (selected && mounted) await refreshIfStale(url);
   }
+
+  /// Serialize progress with catalog migration/removal. A pending storage write
+  /// for the old endpoint must not recreate its history after it has moved.
+  Future<void> rememberPlayingChannel(
+    LiveSubscription subscription,
+    LiveChannel channel,
+  ) => _mutate(() async {
+    if (!mounted) return;
+    final selected = state.selected;
+    if (selected?.identity != subscription.identity ||
+        selected?.url != subscription.url) {
+      return;
+    }
+    await storage.rememberChannel(subscription.url, channel);
+  });
 
   Future<void> refreshIfStale(String url) async {
     final cached = state.playlists[url];
@@ -324,10 +351,15 @@ class LiveNotifier extends StateNotifier<LiveState> {
         cancelToken: token,
         fallbackUrls: subscription.fallbackUrls,
       );
-      if (!current()) return;
-      await storage.cache(url, playlist);
-      if (!current()) return;
-      state = state.copyWith(playlists: {...state.playlists, url: playlist});
+      await _mutate(() async {
+        if (!current()) return;
+        await storage.cache(url, playlist);
+        if (current()) {
+          state = state.copyWith(
+            playlists: {...state.playlists, url: playlist},
+          );
+        }
+      });
     } catch (error) {
       if (current()) {
         state = state.copyWith(

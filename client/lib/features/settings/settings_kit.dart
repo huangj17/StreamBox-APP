@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -227,8 +226,6 @@ Future<bool> showSetConfirm(
 }
 
 /// v3 输入框：深色玻璃底、r24、聚焦时 3px 白描边（和焦点白色一致）。
-///
-/// 退格键在这里直接删字：根部把退格当返回键处理，输入框里不能让它冒泡上去。
 class SetTextField extends StatelessWidget {
   const SetTextField({
     super.key,
@@ -255,78 +252,60 @@ class SetTextField extends StatelessWidget {
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
 
-  static KeyEventResult _keys(FocusNode node, KeyEvent event) {
-    if (event.logicalKey != LogicalKeyboardKey.backspace) {
-      return KeyEventResult.ignored;
-    }
-    if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      final ctx = FocusManager.instance.primaryFocus?.context;
-      if (ctx != null) {
-        Actions.maybeInvoke(ctx, const DeleteCharacterIntent(forward: false));
-      }
-    }
-    return KeyEventResult.handled;
-  }
-
   @override
   Widget build(BuildContext context) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Focus(
-          canRequestFocus: false,
-          skipTraversal: true,
-          onKeyEvent: _keys,
-          child: ListenableBuilder(
-            listenable: focusNode,
-            builder: (context, child) => AnimatedContainer(
-              duration: SbMotion.fast,
-              decoration: BoxDecoration(
+        ListenableBuilder(
+          listenable: focusNode,
+          builder: (context, child) => AnimatedContainer(
+            duration: SbMotion.fast,
+            decoration: BoxDecoration(
+              color: focusNode.hasFocus
+                  ? const Color(0x24FFFFFF)
+                  : const Color(0x14FFFFFF),
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(
                 color: focusNode.hasFocus
-                    ? const Color(0x24FFFFFF)
-                    : const Color(0x14FFFFFF),
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                  color: focusNode.hasFocus
-                      ? Colors.white
-                      : error != null
-                      ? SbColors.bad
-                      : const Color(0x24FFFFFF),
-                  width: focusNode.hasFocus ? 3 : 1.5,
-                ),
+                    ? Colors.white
+                    : error != null
+                    ? SbColors.bad
+                    : const Color(0x24FFFFFF),
+                width: focusNode.hasFocus ? 3 : 1.5,
               ),
-              child: child,
             ),
-            child: TextField(
-              controller: controller,
-              focusNode: focusNode,
-              autofocus: autofocus,
-              obscureText: obscure,
-              keyboardType: keyboardType,
-              textInputAction: textInputAction,
-              autocorrect: false,
-              enableSuggestions: false,
-              cursorColor: Colors.white,
-              style: SbText.label.copyWith(fontWeight: FontWeight.w500),
-              decoration: InputDecoration(
-                hintText: hint,
-                hintStyle: SbText.label.copyWith(
-                  fontWeight: FontWeight.w400,
-                  color: SbColors.text3,
-                ),
-                filled: false,
-                border: InputBorder.none,
-                enabledBorder: InputBorder.none,
-                focusedBorder: InputBorder.none,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 26,
-                  vertical: 22,
-                ),
+            child: child,
+          ),
+          child: TextField(
+            controller: controller,
+            focusNode: focusNode,
+            autofocus: autofocus,
+            obscureText: obscure,
+            keyboardType: keyboardType,
+            textInputAction: textInputAction,
+            autocorrect: false,
+            enableSuggestions: false,
+            cursorColor: Colors.white,
+            style: SbText.label.copyWith(fontWeight: FontWeight.w500),
+            decoration: InputDecoration(
+              hintText: hint,
+              hintStyle: SbText.label.copyWith(
+                fontWeight: FontWeight.w400,
+                color: SbColors.text3,
               ),
-              onChanged: onChanged,
-              onSubmitted: onSubmitted,
+              filled: false,
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 26,
+                vertical: 22,
+              ),
             ),
+            onChanged: onChanged,
+            onSubmitted: onSubmitted,
           ),
         ),
         if (error != null) ...[

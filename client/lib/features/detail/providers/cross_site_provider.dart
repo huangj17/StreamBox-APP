@@ -21,8 +21,8 @@ import 'aggregate_detail_provider.dart';
 
 /// 跨站查找的依据：某个站点上的这部片子。
 ///
-/// 只按站点和影片比较（同一部片子在详情页和播放器里拿到的是同一个查找结果），
-/// [site] / [detail]（已经取到的详情）和 [known]（聚合详情已有的各站点）只是附带的数据。
+/// 详情页将同一个查询传给播放器，共用已经查到的结果。不能复用另一个只知道片名、
+/// 或者来自不同聚合候选集合的查询，否则会丢掉原作的校验条件。
 @immutable
 class CrossSiteQuery {
   const CrossSiteQuery({
@@ -36,24 +36,41 @@ class CrossSiteQuery {
     this.site,
     this.detail,
     this.known = const [],
+    this.work,
   });
 
   factory CrossSiteQuery.fromDetail(
     Site site,
     CmsVideoDetail vod, {
+    VideoItem? listing,
     List<VideoItem> known = const [],
-  }) => CrossSiteQuery(
-    siteKey: site.key,
-    videoId: vod.vodId,
-    title: vod.vodName,
-    year: vod.vodYear,
-    mediaType: vod.mediaType,
-    category: vod.vodClass,
-    doubanId: vod.vodDoubanId,
-    site: site,
-    detail: vod,
-    known: known,
-  );
+    VideoWorkFacts? work,
+  }) {
+    final actual = VideoWorkFacts.fromDetail(vod);
+    // 详情片名是查找依据。不能仅凭相同 ID 把旧片名/别名的列表字段当作原作事实。
+    final fallback =
+        listing != null &&
+            listing.siteKey == site.key &&
+            listing.id == vod.vodId &&
+            actual.compatibleWith(VideoWorkFacts(listing))
+        ? listing
+        : null;
+    return CrossSiteQuery(
+      siteKey: site.key,
+      videoId: vod.vodId,
+      title: vod.vodName,
+      year: actual.year ?? fallback?.year,
+      doubanId: actual.doubanId ?? fallback?.doubanId,
+      mediaType:
+          (actual.kind == null ? fallback?.mediaType : null) ?? vod.mediaType,
+      category:
+          (actual.kind == null ? fallback?.category : null) ?? vod.vodClass,
+      site: site,
+      detail: vod,
+      known: known,
+      work: work,
+    );
+  }
 
   final String siteKey;
   final String videoId;
@@ -64,6 +81,7 @@ class CrossSiteQuery {
   final String? doubanId;
   final Site? site;
   final CmsVideoDetail? detail;
+  final VideoWorkFacts? work;
 
   /// 已经知道的各站点（聚合详情：搜索页已经查过所有站点，不用再搜）
   final List<VideoItem> known;
@@ -81,15 +99,42 @@ class CrossSiteQuery {
     doubanId: doubanId,
   );
 
-  @override
-  bool operator ==(Object other) =>
-      other is CrossSiteQuery &&
-      other.siteKey == siteKey &&
-      other.videoId == videoId &&
-      other.title == title;
+  VideoWorkFacts get originWork {
+    final listFacts = VideoWorkFacts(origin);
+    final detailFacts = detail == null
+        ? null
+        : VideoWorkFacts.fromDetail(detail!);
+    var facts = work ?? detailFacts ?? listFacts;
+    facts = facts.merge(listFacts) ?? facts;
+    if (detailFacts != null) facts = facts.merge(detailFacts) ?? facts;
+    for (final item in known) {
+      if (videoSourceIdentity(item) == identity) {
+        facts = facts.merge(VideoWorkFacts(item)) ?? facts;
+      }
+    }
+    return facts;
+  }
+
+  Object get _key => (
+    siteKey,
+    videoId,
+    title,
+    year,
+    mediaType,
+    category,
+    doubanId,
+    site,
+    detail,
+    known,
+    work,
+  );
 
   @override
-  int get hashCode => Object.hash(siteKey, videoId, title);
+  bool operator ==(Object other) =>
+      other is CrossSiteQuery && _key == other._key;
+
+  @override
+  int get hashCode => _key.hashCode;
 }
 
 /// 找到的、能播这一集的其他站点
@@ -124,11 +169,13 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
     this.health = const {},
   }) : _searchSites = searchSites,
        super(
+         origin: query.originWork,
          candidates: [
-           query.origin,
-           ...query.known.where(
-             (v) => videoSourceIdentity(v) != query.identity,
-           ),
+           if (!query.known.any(
+             (v) => videoSourceIdentity(v) == query.identity,
+           ))
+             query.origin,
+           ...query.known,
          ],
        ) {
     final site = query.site, detail = query.detail;
@@ -150,6 +197,9 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
 
   final CrossSiteQuery query;
   final List<Site> _searchSites;
+  late final _hasKnownAlternatives = query.known.any(
+    (v) => videoSourceIdentity(v) != query.identity,
+  );
 
   /// 创建时的站点健康状态（换源面板没取详情的站点按它显示可用 / 不可用）
   final Map<String, SourceHealth> health;
@@ -163,7 +213,7 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
       .toList();
 
   /// 有没有别的站点可以找（没有时不显示换源入口）
-  bool get canSearch => query.known.length > 1 || _targets.isNotEmpty;
+  bool get canSearch => _hasKnownAlternatives || _targets.isNotEmpty;
 
   /// 搜过了（或者不用搜）
   bool get searchFinished => _search != null && !state.searching;
@@ -173,7 +223,7 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
 
   Future<void> _runSearch() async {
     // 聚合详情：搜索页已经查过所有站点
-    if (query.known.length > 1 || !mounted) return;
+    if (_hasKnownAlternatives || !mounted) return;
     final targets = _targets;
     if (targets.isEmpty) return;
     state = state.copyWith(
@@ -181,7 +231,7 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
       searched: 0,
       searchTotal: targets.length,
     );
-    final origin = query.origin;
+    final origin = query.originWork;
     var next = 0, done = 0;
     Future<void> worker() async {
       while (mounted && next < targets.length) {
@@ -203,8 +253,7 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
                 },
               );
           if (!mounted) return;
-          final match = _bestMatch(origin, result.items);
-          if (match != null) addCandidate(match);
+          addCandidates(_matches(origin, result.items));
         } catch (_) {
           // 这个站点搜不到就跳过，不影响其他站点
         } finally {
@@ -221,17 +270,18 @@ class CrossSiteNotifier extends AggregateDetailNotifier {
     if (mounted) state = state.copyWith(searching: false);
   }
 
-  /// 一个站点里和这部片子对得上的那一条：片名、年份、类型都不冲突，年份或豆瓣
-  /// 编号一致的优先
-  static VideoItem? _bestMatch(VideoItem origin, List<VideoItem> items) {
-    VideoItem? loose;
+  /// 相同年份或豆瓣 ID 的优先，保留同站的其他可选 ID，等拿到详情再校验。
+  static Iterable<VideoItem> _matches(
+    VideoWorkFacts origin,
+    List<VideoItem> items,
+  ) {
+    final strong = <VideoItem>[], loose = <VideoItem>[];
     for (final item in items) {
-      if (videoSourceIdentity(item) == videoSourceIdentity(origin)) continue;
-      if (!videoMetadataCompatible(origin, item)) continue;
-      if (sameVideoWork(origin, item)) return item;
-      loose ??= item;
+      final facts = VideoWorkFacts(item);
+      if (!origin.compatibleWith(facts)) continue;
+      (origin.sameWorkAs(facts) ? strong : loose).add(item);
     }
-    return loose;
+    return strong.followedBy(loose);
   }
 
   /// 播放失败时自动换源：按找到的先后，取第一个能播 [episodeName] 的其他站点。

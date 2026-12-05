@@ -57,7 +57,8 @@ class LiveRepository {
   }
 
   /// 节目单（XMLTV，可以是 `.gz`）：按顺序试 [urls]，前面的节目单里没有的
-  /// 频道再到后面的里面找。只保留 [channels] 里出现的频道、[now] 前 3 小时到
+  /// 频道再到后面的里面找。最多尝试 [LivePlaylist.maxEpgUrls] 个不同地址。
+  /// 只保留 [channels] 里出现的频道、[now] 前 3 小时到
   /// 后 24 小时的节目。全部地址都失败时抛出最后一个错误。
   Future<LiveEpg> fetchEpg(
     List<String> urls,
@@ -69,7 +70,8 @@ class LiveRepository {
     final merged = <String, List<EpgProgramme>>{};
     Object? failure;
     var loaded = false;
-    for (final url in urls.take(4)) {
+    final seen = <String>{};
+    for (final url in urls.where(seen.add).take(LivePlaylist.maxEpgUrls)) {
       final pending = [
         for (final l in lookups)
           if (!merged.containsKey(l.key)) l,

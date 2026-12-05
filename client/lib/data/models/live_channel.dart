@@ -43,10 +43,15 @@ class LiveChannel {
 }
 
 class LivePlaylist {
+  // 两类来源分别限额，合法配置填满时仍可回退到 M3U 头。
+  static const maxPreferredEpgUrls = 5;
+  static const maxHeaderEpgUrls = 4;
+  static const maxEpgUrls = maxPreferredEpgUrls + maxHeaderEpgUrls;
+
   final List<LiveChannel> channels;
   final DateTime updatedAt;
 
-  /// 节目单（XMLTV）地址：M3U 头里的 `x-tvg-url` / `url-tvg`。为空时没有节目单。
+  /// 节目单（XMLTV）候选地址，原始订阅只含 M3U 头里的地址。
   final List<String> epgUrls;
 
   const LivePlaylist({
@@ -55,18 +60,19 @@ class LivePlaylist {
     this.epgUrls = const [],
   });
 
-  /// 直播配置里给订阅指定的节目单地址排在前面（运营方核对过、能下载），
-  /// M3U 头里的地址作为后备。没有额外地址时返回自己。
+  /// 先试直播配置，再试 M3U 头里的地址；同一地址只放在首次出现的位置。
   LivePlaylist withPreferredEpg(List<String> preferred) {
-    if (preferred.isEmpty) return this;
-    final urls = <String>[];
-    for (final u in [...preferred, ...epgUrls]) {
-      if (!urls.contains(u)) urls.add(u);
+    if (preferred.isEmpty && epgUrls.isEmpty) return this;
+    final urls = preferred.take(maxPreferredEpgUrls).toSet();
+    final limit = urls.length + maxHeaderEpgUrls;
+    for (final url in epgUrls) {
+      urls.add(url);
+      if (urls.length == limit) break;
     }
     return LivePlaylist(
       channels: channels,
       updatedAt: updatedAt,
-      epgUrls: urls,
+      epgUrls: List.unmodifiable(urls),
     );
   }
 
@@ -127,6 +133,10 @@ class LiveSubscription {
     this.fallbackUrls = const [],
     this.epgUrls = const [],
   });
+
+  /// Official endpoints can move; custom subscriptions are identified by URL.
+  String get identity => id == null ? 'url:$url' : 'id:$id';
+
   Map<String, dynamic> toJson() => {
     if (id != null) 'id': id,
     'name': name,

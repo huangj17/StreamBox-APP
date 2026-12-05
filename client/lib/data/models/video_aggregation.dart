@@ -1,3 +1,4 @@
+import 'cms_video_detail.dart';
 import 'video_item.dart';
 
 String videoSourceIdentity(VideoItem item) => '${item.siteKey}:${item.id}';
@@ -31,8 +32,8 @@ String? _doubanId(String? value) {
   return id != null && _doubanIdPattern.hasMatch(id) ? id : null;
 }
 
-String? _kind(VideoItem item) {
-  final type = '${item.mediaType ?? ''} ${item.category ?? ''}';
+String? _kind(String? mediaType, String? category) {
+  final type = '${mediaType ?? ''} ${category ?? ''}';
   if (_shortKind.hasMatch(type)) return 'short';
   if (_animationKind.hasMatch(type)) return 'animation';
   if (_varietyKind.hasMatch(type)) return 'variety';
@@ -42,20 +43,38 @@ String? _kind(VideoItem item) {
 }
 
 /// Matching metadata, normalized once per item so grouping stays cheap.
-class _VideoFacts {
+class VideoWorkFacts {
   final String title;
   final String? year;
   final String? kind;
   final String? doubanId;
 
-  _VideoFacts(VideoItem item)
+  VideoWorkFacts(VideoItem item)
     : title = normalizedVideoTitle(item.title),
       year = _year(item.year),
-      kind = _kind(item),
+      kind = _kind(item.mediaType, item.category),
       doubanId = _doubanId(item.doubanId);
 
+  VideoWorkFacts.fromDetail(CmsVideoDetail detail)
+    : title = normalizedVideoTitle(detail.vodName),
+      year = _year(detail.vodYear),
+      kind = _kind(detail.mediaType, detail.vodClass),
+      doubanId = _doubanId(detail.vodDoubanId);
+
+  VideoWorkFacts._(this.title, this.year, this.kind, this.doubanId);
+
+  /// Combine what both records know without treating missing fields as conflicts.
+  VideoWorkFacts? merge(VideoWorkFacts other) => !compatibleWith(other)
+      ? null
+      : VideoWorkFacts._(
+          title,
+          year ?? other.year,
+          kind ?? other.kind,
+          doubanId ?? other.doubanId,
+        );
+
   /// Conflicting metadata must never be bridged by a result with missing fields.
-  bool compatibleWith(_VideoFacts other) {
+  bool compatibleWith(VideoWorkFacts other) {
     if (title.isEmpty || title != other.title) return false;
     if (year != null && other.year != null && year != other.year) return false;
     if (kind != null && other.kind != null && kind != other.kind) return false;
@@ -64,7 +83,7 @@ class _VideoFacts {
         doubanId == other.doubanId;
   }
 
-  bool sameWorkAs(_VideoFacts other) {
+  bool sameWorkAs(VideoWorkFacts other) {
     if (!compatibleWith(other)) return false;
     if (doubanId != null && doubanId == other.doubanId) return true;
     // Title alone is insufficient for unknown years and remakes.
@@ -73,13 +92,13 @@ class _VideoFacts {
 }
 
 bool videoMetadataCompatible(VideoItem a, VideoItem b) =>
-    _VideoFacts(a).compatibleWith(_VideoFacts(b));
+    VideoWorkFacts(a).compatibleWith(VideoWorkFacts(b));
 
 bool sameVideoWork(VideoItem a, VideoItem b) =>
     videoSourceIdentity(a) == videoSourceIdentity(b) ||
-    _VideoFacts(a).sameWorkAs(_VideoFacts(b));
+    VideoWorkFacts(a).sameWorkAs(VideoWorkFacts(b));
 
-typedef _Member = ({VideoItem item, _VideoFacts facts});
+typedef _Member = ({VideoItem item, VideoWorkFacts facts});
 
 /// Incremental cross-source grouping.
 ///
@@ -100,7 +119,7 @@ class VideoAggregator {
   void addAll(Iterable<VideoItem> items) {
     for (final item in items) {
       if (!_seen.add(videoSourceIdentity(item))) continue;
-      final facts = _VideoFacts(item);
+      final facts = VideoWorkFacts(item);
       final member = (item: item, facts: facts);
       final candidates = facts.title.isEmpty
           ? const <List<_Member>>[]

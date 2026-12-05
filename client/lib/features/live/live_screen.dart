@@ -26,6 +26,7 @@ import 'live_channel_panel.dart';
 import 'live_guide.dart';
 import 'live_player_screen.dart';
 import 'live_widgets.dart';
+import 'providers/live_catalog_provider.dart';
 import 'providers/live_epg_provider.dart';
 import 'providers/live_provider.dart';
 
@@ -41,6 +42,7 @@ import 'providers/live_provider.dart';
 ///   显示正在播出的节目。在频道上按右进入节目单（预览先切到这个台），左右在
 ///   几档间移动，大标题跟着换；正在播出按 OK 全屏观看，后面的节目按 OK 预约 /
 ///   取消预约（带铃铛）；从第一档按左或按返回回到频道列表
+/// - 竖屏的节目单从频道旁的按钮打开，上下选节目，返回落在对应频道
 
 class LiveScreen extends ConsumerStatefulWidget {
   const LiveScreen({super.key});
@@ -72,9 +74,9 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
   SbShellScope? _shell;
 
   LiveCatalog? _catalog;
-  LivePlaylist? _source;
-  String? _sourceUrl;
-  int _currentLine = 0;
+  LiveSubscription? _subscription;
+  LiveChannel? _currentChannel;
+  LivePlayerResult? _returned;
 
   /// 正在看（最后看）的台
   int _current = 0;
@@ -150,40 +152,37 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
 
   // ───────────────────────── 数据 ─────────────────────────
 
-  LiveCatalog _catalogFor(String url, LivePlaylist playlist) {
+  LiveCatalog? _catalogFor(LiveSubscription? sub, LiveCatalog? catalog) {
     final old = _catalog;
-    if (old != null && _sourceUrl == url && identical(_source, playlist)) {
-      return old;
-    }
-    final channels = liveViewingChannels(playlist.channels);
-    final sameSource = old != null && _sourceUrl == url;
-    LiveChannel? keep;
-    LiveChannel? focused;
-    if (sameSource && old.channels.isNotEmpty) {
-      keep = old.channels[_currentLine.clamp(0, old.channels.length - 1)];
-      final station = _rail.currentState?.focusedStation;
-      if (station != null) {
-        focused = old.channels[old.stations[station].lines.first];
-      }
-    }
-    final catalog = LiveCatalog(channels);
+    final sameSource = _subscription?.identity == sub?.identity;
+    _subscription = sub;
+    if (sameSource && identical(old, catalog)) return old;
+    final focused = sameSource ? _rail.currentState?.focusedStation : null;
+    final failed = sameSource && old != null && catalog != null
+        ? catalog.matchStations(_failed.map(old.channelForStation))
+        : <int>{};
+    _previewTimer?.cancel();
+    if (!sameSource) _currentChannel = null;
     _catalog = catalog;
-    _source = playlist;
-    _sourceUrl = url;
-    _failed.clear();
+    _failed
+      ..clear()
+      ..addAll(failed);
     _rail = GlobalKey<LiveChannelRailState>();
-    _numbers.width = liveNumberWidth(catalog.stations.length);
     _refocus = null;
-    if (channels.isNotEmpty) {
+    _focusPending = true;
+    if (catalog != null && catalog.stations.isNotEmpty) {
+      _numbers.width = liveNumberWidth(catalog.stations.length);
       final last =
-          keep ?? ref.read(liveStorageProvider).lastChannelDetails(url);
-      _currentLine = liveResumeIndex(channels, last);
-      _current = catalog.stationForLine(_currentLine);
+          _currentChannel ??
+          ref.read(liveStorageProvider).lastChannelDetails(sub!.url);
+      final line = last == null ? 0 : catalog.matchLine(last) ?? 0;
+      _currentChannel = catalog.channels[line];
+      _current = catalog.stationForLine(line);
       _preview = _current;
-      if (focused != null) {
-        _refocus = catalog.stationForLine(liveResumeIndex(channels, focused));
+      if (focused != null && old != null) {
+        final line = catalog.matchLine(old.channelForStation(focused));
+        if (line != null) _refocus = catalog.stationForLine(line);
       }
-      _focusPending = true;
       liveAfterFrame((_) {
         if (mounted) _showBackdrop(instant: true);
       });
@@ -270,13 +269,17 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
   /// 时原地回弹（返回 true：右边没有别的可去）。
   bool _enterEpg(int station) {
     final catalog = _catalog;
-    if (catalog == null || !mounted || context.design.compact) return false;
+    if (catalog == null || !mounted) return false;
     if (_guide(catalog, station) == null) {
       SbFocusRegistry.nudgePrimary(TraversalDirection.right);
       return true;
     }
     _numbers.cancel();
     _previewTimer?.cancel();
+    if (context.design.compact) {
+      unawaited(_openCompactGuide(catalog, station));
+      return true;
+    }
     if (station != _preview) {
       setState(() => _preview = station);
       _showBackdrop(instant: true);
@@ -291,6 +294,42 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
     });
     focusFirst(3);
     return true;
+  }
+
+  int? _stationFor(String subscription, LiveChannel channel) {
+    final catalog = _catalog;
+    if (catalog == null || _subscription?.identity != subscription) return null;
+    final line = catalog.matchLine(channel);
+    return line == null ? null : catalog.stationForLine(line);
+  }
+
+  Future<void> _openCompactGuide(LiveCatalog catalog, int station) async {
+    final subscription = _subscription!.identity;
+    final channel = catalog.channelForStation(station);
+    final watch = await showSbSheet<LiveChannel>(
+      context,
+      width: 680,
+      builder: (_) => LiveCompactGuideSheet(
+        subscription: subscription,
+        channel: channel,
+        onReserve: _toggleReservation,
+      ),
+    );
+    // 移除浮层及可能同时到达的订阅更新先布局，再恢复对应频道（不是旧下标）。
+    liveAfterFrame((_) {
+      if (!mounted || _playing || _editing) return;
+      final target = _stationFor(subscription, watch ?? channel);
+      if (watch != null && target != null) {
+        _watch(target);
+      } else if (_rail.currentState case final rail?) {
+        // 目录在浮层背后重建时留下的默认焦点不能再覆盖这次明确的返回目标。
+        _focusPending = false;
+        _refocus = null;
+        rail.focusStation(target ?? _current);
+      } else if (sbNodeAlive(_stateFirst)) {
+        _stateFirst.requestFocus();
+      }
+    });
   }
 
   /// 回到频道列表：落在节目单所属的那个台上，大标题换回正在播出的节目
@@ -416,54 +455,42 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
 
   Future<void> _watch(int station) async {
     final catalog = _catalog;
-    final url = _sourceUrl;
-    if (_playing || _editing || catalog == null || url == null) return;
+    final sub = _subscription;
+    if (_playing || _editing || catalog == null || sub == null) return;
     if (station < 0 || station >= catalog.stations.length) return;
     _numbers.cancel();
     _previewTimer?.cancel();
-    final line = station == _current
-        ? _currentLine
-        : catalog.stations[station].lines.first;
+    final channel = station == _current
+        ? _currentChannel!
+        : catalog.channelForStation(station);
     setState(() {
       _playing = true;
       _current = station;
-      _currentLine = line;
+      _currentChannel = channel;
       _preview = station;
     });
     final backdrop = ref.read(stageBackdropProvider.notifier);
     backdrop.setMode(BackdropMode.none);
-    final result = await Navigator.of(context, rootNavigator: true).push(
-      livePlayerRoute(
-        LivePlaybackRequest(
-          channels: catalog.channels,
-          initialIndex: line,
-          subscriptionUrl: url,
-          subscriptionName: ref.read(liveProvider).selected?.name ?? '',
-        ),
-      ),
-    );
+    final result = await Navigator.of(
+      context,
+      rootNavigator: true,
+    ).push(livePlayerRoute(subscription: sub, channel: channel));
     if (!mounted) return;
     backdrop.setMode(SbRoot.modeFor('/live'));
     setState(() {
       _playing = false;
-      if (result != null && identical(_catalog, catalog)) {
-        _currentLine = result.line;
-        _current = catalog.stationForLine(result.line);
-        _preview = _current;
-        _failed
-          ..removeAll(result.played)
-          ..addAll(result.failed);
-      }
+      _returned = result;
+      _focusPending = true;
+      _refocus = null;
     });
-    _showBackdrop(instant: true);
     if (result?.settings ?? false) {
       _resume = true;
       await _openSettings();
       return;
     }
-    // 回到频道页：焦点落在最后看的台上
+    // 路由退出时焦点可能仍在播放器的作用域，等频道栏挂载后再恢复。
     liveAfterFrame((_) {
-      if (mounted && identical(_catalog, catalog)) {
+      if (mounted && !_editing && !_playing && _catalog != null) {
         _rail.currentState?.focusStation(_current);
       }
     });
@@ -487,12 +514,14 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
 
   Future<void> _menu(int station) async {
     final catalog = _catalog;
-    final url = _sourceUrl;
-    if (catalog == null || url == null) return;
+    final sub = _subscription;
+    if (catalog == null || sub == null) return;
     final lines = catalog.stations[station].lines;
     final channel = catalog.channels[lines.first];
     final number = liveNumber(station, _numbers.width);
-    final guide = context.design.compact ? null : _guide(catalog, station);
+    final guide = _guide(catalog, station);
+    int? currentStation() => _stationFor(sub.identity, channel);
+
     await showSbSheet<void>(
       context,
       width: 640,
@@ -519,7 +548,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
                 debugLabel: 'live:menu:watch',
                 onPressed: () {
                   closeSbLayers(ctx);
-                  _watch(station);
+                  if (currentStation() case final target?) _watch(target);
                 },
               ),
               if (guide != null)
@@ -531,7 +560,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
                   debugLabel: 'live:menu:epg',
                   onPressed: () {
                     closeSbLayers(ctx);
-                    _enterEpg(station);
+                    if (currentStation() case final target?) _enterEpg(target);
                   },
                 ),
               SbOptionRow(
@@ -553,12 +582,18 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
                 debugLabel: 'live:menu:refresh',
                 onPressed: () {
                   closeSbLayers(ctx);
+                  final selected = ref.read(liveProvider).selected;
+                  if (selected == null || selected.identity != sub.identity) {
+                    return;
+                  }
                   SbToast.show(
                     '正在刷新频道列表',
                     icon: Icons.refresh_rounded,
                     tone: SbTone.neutral,
                   );
-                  unawaited(ref.read(liveProvider.notifier).refresh(url));
+                  unawaited(
+                    ref.read(liveProvider.notifier).refresh(selected.url),
+                  );
                 },
               ),
             ],
@@ -594,18 +629,38 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
       }
     });
     final url = state.selectedUrl;
-    final playlist = state.playlist;
-    final awaitingNewEndpoint =
-        playlist?.updatedAt.millisecondsSinceEpoch == 0 &&
-        !state.errors.containsKey(url);
     final loading =
         state.catalogLoading ||
         state.loading.contains(url) ||
-        awaitingNewEndpoint;
-    final catalog = url != null && playlist != null && !awaitingNewEndpoint
-        ? _catalogFor(url, playlist)
-        : null;
+        state.awaitingNewEndpoint;
+    final catalog = _catalogFor(
+      state.selected,
+      ref.watch(liveViewingDirectoryProvider)?.catalog,
+    );
     final ready = catalog != null && catalog.stations.isNotEmpty;
+    // A provider update and a route pop can land in either order. Consume the
+    // result against this build's selection, never against pre-push indices.
+    final result = _returned;
+    if (result != null) {
+      if (result.subscriptionIdentity != state.selected?.identity ||
+          (!ready && !loading)) {
+        _returned = null;
+      } else if (ready) {
+        final line = catalog.matchLine(result.channel);
+        if (line != null) {
+          _currentChannel = catalog.channels[line];
+          _preview = _current = catalog.stationForLine(line);
+          liveAfterFrame((_) {
+            if (mounted) _showBackdrop(instant: true);
+          });
+        }
+        _refocus = _current;
+        _failed
+          ..removeAll(catalog.matchStations(result.played))
+          ..addAll(catalog.matchStations(result.failed));
+        _returned = null;
+      }
+    }
     final switching =
         _resumeUrl != null &&
         _resumeUrl != url &&
@@ -662,7 +717,11 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
     final station = _preview.clamp(0, catalog.stations.length - 1);
     final epg = ref.read(liveEpgProvider);
     final now = _now;
-    final guide = compact ? null : liveGuideFor(epg, catalog, station, now);
+    final guide = liveGuideFor(epg, catalog, station, now);
+    if (compact && _inEpg) {
+      // 旋转屏幕时，宽屏的节目卡将卸载。把焦点交给仍然存在的频道。
+      _rail.currentState?.focusStation(station);
+    }
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -711,6 +770,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
             onMenu: _menu,
             onFocusStation: _onFocusStation,
             onRightStation: compact ? null : _enterEpg,
+            onOpenGuide: compact ? _enterEpg : null,
             programmeOf: epg == null
                 ? null
                 : (s) {

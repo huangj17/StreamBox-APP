@@ -32,7 +32,7 @@ class LiveSourceCatalog {
           fallback is! List ||
           fallback.length > 5 ||
           epg is! List ||
-          epg.length > 5) {
+          epg.length > LivePlaylist.maxPreferredEpgUrls) {
         throw const FormatException(
           '直播订阅需要有效的 id、name、url、isEnabled、fallbackUrls 和 epgUrls',
         );

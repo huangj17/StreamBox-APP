@@ -38,7 +38,7 @@ import 'widgets/home_wheel.dart';
 /// - 焦点进入内容行后，主推区的按钮收起，换成操作提示；回到第一行再按上键，
 ///   按钮弹回。
 ///
-/// 手机（画布窄或矮）用同一套组件的紧凑布局：整页竖向滚动、行内手指横滑。
+/// 手机和平板用同一套组件的紧凑布局：整页竖向滚动、行内手指横滑。
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
@@ -589,7 +589,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       final next = _neighborOf(card, g) ?? _nextRowTarget(_contKey);
       next != null ? next.requestFocus() : _focusHero();
     }
-    final cont = _contEntries();
+    // 删除动作已使历史失效，收起动画要用屏幕上最后一次渲染的条目和位置。
+    final cont = _shelves
+        .where((s) => s.key == _contKey)
+        .firstOrNull
+        ?.items
+        ?.valueOrNull;
+    if (cont == null) return;
     final i = cont.indexWhere((e) => e.key == key);
     if (i < 0) return;
     setState(() => _collapsing[key] = (i, cont[i].history!));
@@ -641,12 +647,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   // ═══════════════ 数据 ═══════════════
 
-  List<WatchHistory> _histories() =>
-      ref.read(watchHistoryProvider).valueOrNull ?? const [];
-
   /// 继续观看的条目（正在收起的条目在数据里没了也先留着，收完再去掉）
-  List<HomeEntry> _contEntries() {
-    final hs = _histories();
+  List<HomeEntry> _contEntries(List<WatchHistory> hs) {
     _dropped.removeWhere(
       (k) => !hs.any((h) => h.storageKey == k) && !_collapsing.containsKey(k),
     );
@@ -665,22 +667,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return list;
   }
 
-  WatchHistory? _historyOf(VideoItem v) {
-    for (final h in _histories()) {
-      if (h.videoId == v.id && h.siteKey == v.siteKey) return h;
-    }
-    return null;
-  }
-
-  HomeEntry _entry(VideoItem v) => HomeEntry(v, _historyOf(v));
-
   // ═══════════════ 构建 ═══════════════
 
   @override
   Widget build(BuildContext context) {
     final d = context.design;
-    // 手机横屏的画布虽然够宽但不够高，也用紧凑布局
-    final compact = d.compact || d.size.height < 1000;
+    // 横屏平板的画布也可能放得下 TV 版，但触屏仍需要能拖动的列表和轨道。
+    final compact = d.mobile || d.compact || d.size.height < 1000;
     if (_restoring) return _loading(compact);
     final sites = ref.watch(homeSitesProvider);
     if (sites.isEmpty) {
@@ -706,7 +699,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             picker: true,
           );
         }
-        return compact ? _compact(cats) : _tv(cats);
+        final histories =
+            ref.watch(watchHistoryProvider).valueOrNull ?? const [];
+        final byVideo = {for (final h in histories) (h.siteKey, h.videoId): h};
+        HomeEntry entry(VideoItem v) =>
+            HomeEntry(v, byVideo[(v.siteKey, v.id)]);
+        final cont = _contEntries(histories);
+        final shelves = _buildShelves(cats, cont, entry, watch: !compact);
+        _shelves = shelves;
+        final shown = _resolveShown(cont, shelves, entry);
+        _syncBackdrop(shown);
+        final feature = _feature(shown, compact: compact);
+        return compact
+            ? _compact(shelves, feature, entry)
+            : _tv(shelves, feature);
       },
     );
   }
@@ -854,17 +860,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   /// 本次展示的主推：用户聚焦过的片子，否则继续观看的第一部，否则推荐位
-  HomeEntry? _resolveShown(List<HomeEntry> cont, List<_Shelf> shelves) {
+  HomeEntry? _resolveShown(
+    List<HomeEntry> cont,
+    List<_Shelf> shelves,
+    HomeEntry Function(VideoItem) entry,
+  ) {
     final f = _featured;
     if (f != null) {
-      // 观看记录可能变了（移除 / 续播后），按最新的显示
-      return f.history != null && f.video.mediaType == null
-          ? f
-          : _entry(f.video);
+      if (f.video.historyEpisodeIndex == null) return entry(f.video);
+      // 继续观看卡片的视频本身也包含续播位置，不能复用上次聚焦时的快照。
+      final current = cont.where((e) => e.key == f.key).firstOrNull;
+      if (current != null) return current;
+      _featured = null;
     }
     if (cont.isNotEmpty) return cont.first;
     final banner = ref.watch(bannerItemsProvider).valueOrNull ?? const [];
-    if (banner.isNotEmpty) return _entry(banner.first);
+    if (banner.isNotEmpty) return entry(banner.first);
     for (final s in shelves) {
       final first = s.items?.valueOrNull?.firstOrNull;
       if (first != null) return first;
@@ -888,8 +899,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// [watch]：电视版在页面里监听各行数据（判断空行、能不能落焦点），只加载
   /// 当前行往下几行；手机版由各行自己懒加载。
-  List<_Shelf> _buildShelves(List<Category> cats, {required bool watch}) {
-    final cont = _contEntries();
+  List<_Shelf> _buildShelves(
+    List<Category> cats,
+    List<HomeEntry> cont,
+    HomeEntry Function(VideoItem) entry, {
+    required bool watch,
+  }) {
     final shelves = <_Shelf>[];
     if (cont.isNotEmpty) {
       shelves.add(
@@ -915,7 +930,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         if (raw.hasValue && !raw.isLoading && raw.value!.items.isEmpty) {
           continue;
         }
-        items = raw.whenData((r) => [for (final v in r.items) _entry(v)]);
+        items = raw.whenData((r) => r.items.map(entry).toList());
         if (_retrying.contains(key) && !raw.isLoading) {
           _retrying.remove(key);
           if (raw.hasValue) _recoverFocus(prefer: key);
@@ -959,7 +974,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return shelves;
   }
 
-  Widget _shelf(_Shelf s, {required bool compact, int cur = 0, int i = 0}) {
+  Widget _shelf(
+    _Shelf s, {
+    required bool compact,
+    int cur = 0,
+    int i = 0,
+    AsyncValue<List<HomeEntry>>? items,
+  }) {
     final c = s.category;
     if (s.picker) {
       return _PickerShelf(
@@ -981,7 +1002,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 : HomeShelfMetrics.compactPoster)
           : s.card,
       wide: s.wide,
-      items: s.items,
+      items: items ?? s.items,
       current: compact || i == cur,
       past: !compact && i < cur,
       compact: compact,
@@ -1003,13 +1024,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   // ── 电视 / 电脑 ──
 
-  Widget _tv(List<Category> cats) {
-    final shelves = _buildShelves(cats, watch: true);
-    _shelves = shelves;
-    final cont = _contEntries();
-    final shown = _resolveShown(cont, shelves);
-    _syncBackdrop(shown);
-
+  Widget _tv(List<_Shelf> shelves, Widget feature) {
     var cur = _curKey == null ? 0 : shelves.indexWhere((s) => s.key == _curKey);
     if (cur < 0) cur = 0;
     if (cur + 3 > _reach) {
@@ -1027,7 +1042,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _lastOffset = offset;
 
     return _tvFrame(
-      feature: _feature(shown, compact: false),
+      feature: feature,
       shelves: [
         for (var i = 0; i < shelves.length; i++)
           KeyedSubtree(
@@ -1119,22 +1134,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return _tvFrame(feature: feature, shelves: rows);
   }
 
-  // ── 手机 ──
+  // ── 触屏 / 小画布 ──
 
-  Widget _compact(List<Category> cats) {
-    final cont = _contEntries();
-    // 手机上整页竖向滚动，行在滚到附近时才加载（ListView 懒构建）
-    final shelves = _buildShelves(cats, watch: false);
-    _shelves = shelves;
-    final shown = _resolveShown(cont, shelves);
-    _syncBackdrop(shown);
-    final contShelf = shelves.where((s) => s.key == _contKey).firstOrNull;
-    final picker = shelves.where((s) => s.picker).firstOrNull;
-    final count = 1 + (contShelf != null ? 1 : 0) + cats.length + 1;
+  Widget _compact(
+    List<_Shelf> shelves,
+    Widget feature,
+    HomeEntry Function(VideoItem) entry,
+  ) {
+    // 整页竖向滚动，分类在滚到附近时才加载。
     return ListView.builder(
       controller: _compactScroll,
       padding: const EdgeInsets.only(top: SbSize.pageTop, bottom: 60),
-      itemCount: count,
+      itemCount: 1 + shelves.length,
       itemBuilder: (context, i) {
         Widget reveal(Widget child) =>
             SbRevealOnFocus(padStart: 170, padEnd: 60, child: child);
@@ -1142,40 +1153,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           return reveal(
             Padding(
               padding: const EdgeInsets.fromLTRB(48, 0, 48, 36),
-              child: _feature(shown, compact: true),
+              child: feature,
             ),
           );
         }
-        var j = i - 1;
-        if (contShelf != null) {
-          if (j == 0) return reveal(_shelf(contShelf, compact: true));
-          j--;
-        }
-        if (j < cats.length) {
-          final c = cats[j];
-          return Consumer(
-            builder: (context, ref, _) {
-              final raw = ref.watch(
-                categoryItemsProvider((siteKey: c.siteKey, categoryId: c.id)),
-              );
-              if (raw.hasValue && !raw.isLoading && raw.value!.items.isEmpty) {
-                return const SizedBox.shrink();
-              }
-              final s = _Shelf(
-                key: _catKey(c),
-                title: c.name,
-                card: HomeShelfMetrics.compactPoster,
-                items: raw.whenData(
-                  (r) => [for (final v in r.items) _entry(v)],
-                ),
-                category: c,
-              );
-              return reveal(_shelf(s, compact: true));
-            },
-          );
-        }
-        if (picker == null) return const SizedBox.shrink();
-        return reveal(_shelf(picker, compact: true));
+        final s = shelves[i - 1];
+        final c = s.category;
+        if (c == null) return reveal(_shelf(s, compact: true));
+        return Consumer(
+          builder: (context, ref, _) {
+            final raw = ref.watch(
+              categoryItemsProvider((siteKey: c.siteKey, categoryId: c.id)),
+            );
+            if (raw.hasValue && !raw.isLoading && raw.value!.items.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            return reveal(
+              _shelf(
+                s,
+                compact: true,
+                items: raw.whenData((r) => r.items.map(entry).toList()),
+              ),
+            );
+          },
+        );
       },
     );
   }

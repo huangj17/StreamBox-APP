@@ -132,6 +132,13 @@ class _SbRootState extends ConsumerState<SbRoot> {
     if (ctx != null) Navigator.maybeOf(ctx)?.maybePop();
   }
 
+  bool get _editingText {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    return ctx != null &&
+        ctx.mounted &&
+        ctx.findAncestorWidgetOfExactType<EditableText>() != null;
+  }
+
   /// 电脑键盘上 M = 菜单键、P = 播放键（原型 `remoteOf`）。页面没用掉的才算；
   /// 正在输入框里打字、按着修饰键时不算。
   LogicalKeyboardKey? _deskRemote(LogicalKeyboardKey key) {
@@ -140,12 +147,7 @@ class _SbRootState extends ConsumerState<SbRoot> {
     }
     final kb = HardwareKeyboard.instance;
     if (kb.isMetaPressed || kb.isControlPressed || kb.isAltPressed) return null;
-    final ctx = FocusManager.instance.primaryFocus?.context;
-    if (ctx != null &&
-        ctx.mounted &&
-        ctx.findAncestorWidgetOfExactType<EditableText>() != null) {
-      return null;
-    }
+    if (_editingText) return null;
     return key == LogicalKeyboardKey.keyM
         ? LogicalKeyboardKey.contextMenu
         : LogicalKeyboardKey.mediaPlayPause;
@@ -154,7 +156,9 @@ class _SbRootState extends ConsumerState<SbRoot> {
   /// 没有被页面处理的按键最后冒泡到这里
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     final key = event.logicalKey;
-    final isBack = SbKeys.isBack(key) || SbKeys.isBackspace(key);
+    // 默认文本编辑快捷键在 SbRoot 的外层；不消费退格，才能由输入框删字或删选区。
+    final isBack =
+        SbKeys.isBack(key) || (SbKeys.isBackspace(key) && !_editingText);
     if (isBack) {
       if (event is KeyDownEvent) {
         _backDown = key;

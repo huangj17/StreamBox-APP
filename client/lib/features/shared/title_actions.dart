@@ -31,6 +31,7 @@ Future<void> openTitle(BuildContext context, WidgetRef ref, VideoItem video) {
     siteKey: video.siteKey,
     videoId: video.id,
     title: video.title,
+    listing: video,
     initialGroupIndex: video.historyGroupIndex,
     initialEpisodeIndex: video.historyEpisodeIndex,
     initialPositionMs: video.historyPositionMs,
@@ -113,7 +114,7 @@ Future<void> playTitle(
         'initialEpisodeIndex': target.episodeIndex,
         'initialPositionMs': target.positionMs,
         'category': detail.vodClass,
-        'crossSite': CrossSiteQuery.fromDetail(site, detail),
+        'crossSite': CrossSiteQuery.fromDetail(site, detail, listing: video),
       },
     );
     // go_router 下一帧才把播放页建出来：推上去之后再放开

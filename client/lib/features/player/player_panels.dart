@@ -184,6 +184,7 @@ extension _PlayerPanels on _PlayerScreenState {
   void _openEpisodes() {
     _openDrawer(
       (ctx) => _EpisodesDrawer(
+        site: _site,
         episodes: _groups[_groupIndex],
         current: _episodeIndex,
         sourceName: _sourceName,
@@ -343,7 +344,12 @@ extension _PlayerPanels on _PlayerScreenState {
 
   void _openSubtitles() {
     _openDrawer((ctx) {
-      final options = <SubtitleChoice?>[..._subtitles, null];
+      final options = <SubtitleChoice?>[
+        const SubtitleChoice.auto(),
+        null,
+        ..._subtitles,
+      ];
+      final hasCurrent = options.contains(_subtitle);
       return _drawer(
         title: '字幕',
         note: '片源自带的字幕',
@@ -357,16 +363,9 @@ extension _PlayerPanels on _PlayerScreenState {
                   : Icons.closed_caption_outlined,
               title: o?.label ?? '关闭',
               selected: o == _subtitle,
-              autofocus: o == _subtitle,
-              onPressed: () => _pickAndClose(ctx, () {
-                if (o == _subtitle) return;
-                _selectSubtitle(o);
-                SbToast.show(
-                  o == null ? '字幕已关闭' : '字幕 ${o.label}',
-                  icon: Icons.closed_caption_outlined,
-                  tone: SbTone.neutral,
-                );
-              }),
+              autofocus: hasCurrent ? o == _subtitle : o?.isAuto == true,
+              onPressed: () =>
+                  _pickAndClose(ctx, () => unawaited(_selectSubtitle(o))),
             ),
         ],
       );
@@ -462,6 +461,7 @@ extension _PlayerPanels on _PlayerScreenState {
 /// 定位到正在播放的那一集。一段的最后一集按下键进入下一段。
 class _EpisodesDrawer extends StatefulWidget {
   const _EpisodesDrawer({
+    required this.site,
     required this.episodes,
     required this.current,
     required this.sourceName,
@@ -470,6 +470,7 @@ class _EpisodesDrawer extends StatefulWidget {
 
   static const range = 30;
 
+  final Site site;
   final List<Episode> episodes;
   final int current;
   final String sourceName;
@@ -524,6 +525,8 @@ class _EpisodesDrawerState extends State<_EpisodesDrawer> {
     final end = math.min(total, start + _EpisodesDrawer.range);
     final rows = <Widget>[];
     for (var i = start; i < end; i++) {
+      final episode = widget.episodes[i];
+      final playable = canPlayEpisode(widget.site, episode);
       final last = i == end - 1 && _range < _rangeCount - 1;
       if (i > start) rows.add(const SizedBox(height: 8));
       rows.add(
@@ -531,10 +534,15 @@ class _EpisodesDrawerState extends State<_EpisodesDrawer> {
           key: ValueKey('episode-$i'),
           focusNode: _node(i),
           autofocus: i == widget.current,
-          title: widget.episodes[i].name,
-          subtitle: i == widget.current ? '正在播放' : null,
+          title: episode.name,
+          subtitle: !playable
+              ? '暂无可播放地址'
+              : i == widget.current
+              ? '正在播放'
+              : null,
           selected: i == widget.current,
-          onPressed: () => widget.onPick(i),
+          disabled: !playable,
+          onPressed: playable ? () => widget.onPick(i) : null,
           onKeyEvent: last
               ? (node, event) {
                   if (event is! KeyUpEvent &&

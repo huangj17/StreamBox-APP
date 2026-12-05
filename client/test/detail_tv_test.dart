@@ -451,6 +451,33 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('单站详情：列表缺年份、详情为同名重拍版时保留原进度和面板焦点', (tester) async {
+    final api = _CrossApi(listYear: null, detailYear: '2024');
+    final page = await pumpPage(
+      tester,
+      vod: series(count: 12),
+      history: [watched('第05集', 4, 60000)],
+      extra: [
+        cmsApiProvider.overrideWithValue(api),
+        crossSiteSearchSitesProvider.overrideWith((ref) => [otherSite]),
+        crossSiteSitesProvider.overrideWith((ref) => [site, otherSite]),
+      ],
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+    await key(tester, LogicalKeyboardKey.select);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.textContaining('与原作不匹配'), findsOneWidget);
+    expect(focus(), 'detail-source-o:v2');
+    await key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(focus(), 'detail-source-switch');
+    await key(tester, LogicalKeyboardKey.mediaPlayPause);
+    expect(page.played!['videoId'], 'v1');
+    expect(page.played!['initialPositionMs'], 60000);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('收藏：按下切换图标和文字，并提示加入 / 移除', (tester) async {
     final page = await pumpPage(tester, vod: series(count: 12));
     await key(tester, LogicalKeyboardKey.arrowDown);
@@ -623,9 +650,14 @@ const otherSite = Site(
 
 /// 别的站点：搜得到同名影片，集数和本站不一样
 class _CrossApi extends CmsApi {
-  _CrossApi({this.episodes = const ['第03集', '第04集', '第05集', '第06集']})
-    : super(Dio());
+  _CrossApi({
+    this.episodes = const ['第03集', '第04集', '第05集', '第06集'],
+    this.listYear = '2025',
+    this.detailYear = '2025',
+  }) : super(Dio());
   final List<String> episodes;
+  final String? listYear;
+  final String detailYear;
   final searches = <String>[];
 
   @override
@@ -642,7 +674,7 @@ class _CrossApi extends CmsApi {
           title: keyword,
           cover: '',
           siteKey: site.key,
-          year: '2025',
+          year: listYear,
         ),
       ],
       total: 1,
@@ -660,7 +692,7 @@ class _CrossApi extends CmsApi {
     vodName: '北境来客',
     vodPic: '',
     vodContent: '',
-    vodYear: '2025',
+    vodYear: detailYear,
     vodPlayFrom: 'hd',
     vodPlayUrl: [
       for (final (i, name) in episodes.indexed)

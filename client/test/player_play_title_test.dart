@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:streambox/core/router/app_router.dart';
+import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
 import 'package:streambox/data/models/cms_video_detail.dart';
 import 'package:streambox/data/models/episode.dart';
@@ -22,7 +24,15 @@ import 'support/sb_harness.dart';
 
 const site = Site(key: 's', name: '测试站', type: 3, api: 'https://s.example/api');
 
-const video = VideoItem(id: 'v1', title: '北境来客', cover: '', siteKey: 's');
+const video = VideoItem(
+  id: 'v1',
+  title: '北境来客',
+  cover: '',
+  siteKey: 's',
+  year: '1998',
+  doubanId: '123',
+  mediaType: '国产剧',
+);
 
 Episode ep(String name, {bool playable = true}) => Episode(
   name: name,
@@ -44,9 +54,11 @@ WatchHistory watched(String name, {int group = 0, int index = 0}) =>
     );
 
 /// 线路 1：第01–06集；线路 2：顺序乱、第05集没有播放地址
-CmsVideoDetail detail() => CmsVideoDetail(
-  vodId: 'v1',
+CmsVideoDetail detail({String id = 'v1', String? year}) => CmsVideoDetail(
+  vodId: id,
   vodName: '北境来客',
+  vodYear: year,
+  vodDoubanId: '0',
   vodPic: '',
   vodContent: '',
   vodPlayFrom: r'line0$$$line1',
@@ -76,6 +88,11 @@ class _History extends HistoryStorage {
   final List<WatchHistory> items;
   @override
   List<WatchHistory> getAllUnfiltered() => List.of(items);
+}
+
+class _Favorites extends FavoriteStorage {
+  @override
+  bool isFavorited(String videoId, String siteKey) => false;
 }
 
 void main() {
@@ -182,7 +199,8 @@ void main() {
     expect(extra['initialGroupIndex'], 0);
     expect(extra['initialEpisodeIndex'], 4);
     expect(extra['initialPositionMs'], 600000);
-    expect(extra['crossSite'], isA<CrossSiteQuery>());
+    final work = (extra['crossSite'] as CrossSiteQuery).originWork;
+    expect((work.year, work.doubanId, work.kind), ('1998', '123', 'series'));
 
     // 推上去之后放开：返回后可以再次直接播放
     router.pop();
@@ -201,4 +219,100 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump(const Duration(seconds: 4));
   });
+
+  for (final legacy in [false, true]) {
+    testWidgets(
+      '无换源入口的单站详情：${legacy ? '旧 site/id 参数仍可播放' : 'openTitle 经真实详情路由保留列表元数据'}',
+      (tester) async {
+        useTvScreen(tester);
+        final api = _Api();
+        CrossSiteQuery? query;
+        final production = buildAppRouter();
+        addTearDown(production.dispose);
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, _) => Consumer(
+                builder: (context, ref, _) => SbButton(
+                  label: '海报',
+                  autofocus: true,
+                  onPressed: () {
+                    if (legacy) {
+                      context.push(
+                        '/detail',
+                        extra: {'site': site, 'videoId': video.id},
+                      );
+                    } else {
+                      openTitle(context, ref, video);
+                    }
+                  },
+                ),
+              ),
+            ),
+            production.configuration.routes.whereType<GoRoute>().singleWhere(
+              (r) => r.path == '/detail',
+            ),
+            GoRoute(
+              path: '/player',
+              builder: (_, state) {
+                query = (state.extra as Map)['crossSite'] as CrossSiteQuery;
+                return const Text('播放页');
+              },
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              ...sbTestOverrides(),
+              cmsApiProvider.overrideWithValue(api),
+              sitesProvider.overrideWith((_) => [site]),
+              crossSiteSearchSitesProvider.overrideWith((_) => const []),
+              historyStorageProvider.overrideWithValue(_History([])),
+              favoriteStorageProvider.overrideWithValue(_Favorites()),
+            ],
+            child: sbTestApp(router: router),
+          ),
+        );
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pump();
+        api.pending.single.complete(detail());
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'detail-play');
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        final origin = query!;
+        expect(origin.originWork.doubanId, legacy ? null : '123');
+        // 备用源列表没有年份，只有取到详情才知道它是 2024 年的同名作品。
+        const other = Site(
+          key: 'b',
+          name: 'B',
+          type: 1,
+          api: 'https://b.example/api',
+        );
+        final notifier = CrossSiteNotifier(
+          api: api,
+          sites: {'s': site, 'b': other},
+          scoreSource: (_) => 0,
+          searchSites: [],
+          query: origin,
+        );
+        final attempt = notifier.resolve(
+          const VideoItem(id: 'alt', title: '北境来客', siteKey: 'b', cover: ''),
+        );
+        api.pending.last.complete(detail(id: 'alt', year: '2024'));
+        expect(await attempt, legacy ? isNotNull : isNull);
+        notifier.dispose();
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(const Duration(seconds: 3));
+      },
+    );
+  }
 }

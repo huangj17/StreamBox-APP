@@ -745,32 +745,30 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   static VideoItem _single(VideoItem v) =>
       v.sources.length == 1 ? v.sources.first : v;
 
-  /// OK：聚合结果进聚合详情，单一站点进详情
+  /// 路由按候选数决定：同站不同 ID 也可能有不同的可播线路。
   Future<void> _openResult(VideoItem video) async {
-    if (_siteCount(video) > 1) {
+    if (video.sources.length > 1) {
       await context.push('/aggregate-detail', extra: video);
     } else {
       await openTitle(context, ref, _single(video));
     }
   }
 
-  /// 播放键：单一站点直接播放；聚合结果先进聚合详情选站点
+  /// 播放键：单一候选直接播放；聚合结果先进聚合详情选片源
   Future<void> _playResult(VideoItem video) async {
-    if (_siteCount(video) > 1) {
+    if (video.sources.length > 1) {
       await context.push('/aggregate-detail', extra: video);
     } else {
       await playTitle(context, ref, _single(video));
     }
   }
 
-  /// 菜单键 / 长按 OK：单一站点是片子的快捷菜单；多个站点合并的结果「播放」
-  /// 和「查看详情」都进聚合详情选站点，收藏记在已收藏的那个站点（没有就是
-  /// 排第一的站点）上
+  /// 多候选的「播放」和「查看详情」都保留可选片源，收藏记在已收藏的那个 ID 上。
   Future<void> _resultMenu(VideoItem video, BuildContext from) {
-    if (_siteCount(video) <= 1) {
+    if (video.sources.length <= 1) {
       return showTitleMenu(context, ref, _single(video), from: from);
     }
-    final sources = video.sources.isEmpty ? [video] : video.sources;
+    final sources = video.sources;
     final favs = _safe(() => ref.read(favoriteStorageProvider));
     final faved = sources
         .where((v) => favs?.isFavorited(v.id, v.siteKey) ?? false)
@@ -792,7 +790,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           icon: Icons.play_arrow_rounded,
           filled: true,
           title: '播放',
-          subtitle: '在详情里选择站点',
+          subtitle: '在详情里选择片源',
           debugLabel: 'menu-play',
           onSelected: () => _playResult(video),
         ),

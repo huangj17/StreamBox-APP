@@ -32,9 +32,22 @@ import 'support/sb_harness.dart';
 /// 默认起播位置：10 分钟，已经过了片头（跳过片头只在前 85 秒出现）
 const _at = Duration(minutes: 10, milliseconds: 500);
 const _length = Duration(minutes: 90);
+const _mixedEpisodes = [
+  Episode(name: '预告', url: '   '),
+  Episode(name: '第1集', url: 'https://video.example/one'),
+  Episode(name: '第2集', url: ''),
+  Episode(
+    name: '第3集',
+    url: 'https://video.example/needs-resolver',
+    requiresResolve: true,
+  ),
+  Episode(name: '第4集', url: 'https://video.example/four'),
+  Episode(name: '花絮', url: 'invalid'),
+];
 
 void main() {
   late _Engine engine;
+  late _History history;
   late GoRouter router;
   PlaybackResume? returnedResume;
 
@@ -100,10 +113,12 @@ void main() {
     bool startAtDetails = false,
     Duration at = _at,
     List<List<Episode>>? episodes,
+    Site? site,
     _Settings? settings,
     List<Override> overrides = const [],
   }) async {
     engine = _Engine();
+    history = _History();
     returnedResume = null;
     useTvScreen(tester, size: size);
     router = GoRouter(
@@ -137,7 +152,9 @@ void main() {
               path: 'player',
               builder: (_, _) => PlayerScreen(
                 videoId: 'movie',
-                site: Site.fromUrl('https://source.example/api', name: '测试片源'),
+                site:
+                    site ??
+                    Site.fromUrl('https://source.example/api', name: '测试片源'),
                 videoTitle: '测试影片：这是一个较长的名字',
                 cover: '',
                 episodeGroups:
@@ -173,7 +190,7 @@ void main() {
           playerSettingsStorageProvider.overrideWithValue(
             settings ?? _Settings(),
           ),
-          historyStorageProvider.overrideWithValue(_History()),
+          historyStorageProvider.overrideWithValue(history),
           ...overrides,
         ],
         child: MaterialApp.router(
@@ -643,6 +660,166 @@ void main() {
     expect(find.text('第 2 集'), findsWidgets);
   });
 
+  for (final drag in [false, true]) {
+    testWidgets('${drag ? '拖动' : '点击'}时间轴至集尾后自动连播，不对下一集执行旧 seek', (
+      tester,
+    ) async {
+      await pumpPlayer(tester, count: 2);
+      final rect = tester.getRect(
+        find.byKey(const ValueKey('player-timeline')),
+      );
+      final end = Offset(rect.right - 32, rect.center.dy);
+      if (drag) {
+        await tester.dragFrom(rect.center, end - rect.center);
+      } else {
+        await tester.tapAt(end);
+      }
+      await settle(tester);
+      expect(engine.opens, [
+        'https://video.example/0/0.m3u8',
+        'https://video.example/0/1.m3u8',
+      ]);
+      expect(history.saved.single.episodeIndex, 0);
+      expect(history.saved.single.positionMs, _length.inMilliseconds);
+      await startPlayback(tester, at: const Duration(seconds: 9));
+      expect(engine.seeks, isEmpty);
+      expect(find.text('00:09'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('遥控器跳过不可播集；抽屉确认空地址保留焦点、当前集和续播', (tester) async {
+    await pumpPlayer(
+      tester,
+      startAtDetails: true,
+      episodes: const [_mixedEpisodes],
+      episode: 1,
+    );
+    await key(tester, LogicalKeyboardKey.select);
+    await startPlayback(tester);
+    expect(find.byKey(const ValueKey('player-previous')), findsNothing);
+    await focusAction(tester, 'next');
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(engine.opens.last, _mixedEpisodes[4].url);
+    expect(find.byKey(const ValueKey('player-next')), findsNothing);
+    expect(focus(), 'playerProgress');
+    await key(tester, LogicalKeyboardKey.mediaTrackNext);
+    expect(engine.opens.length, 2);
+    await key(tester, LogicalKeyboardKey.mediaTrackPrevious);
+    expect(engine.opens.last, _mixedEpisodes[1].url);
+    await startPlayback(tester);
+    expect(engine.seeks, isEmpty);
+    await focusAction(tester, 'episodes');
+    await key(tester, LogicalKeyboardKey.enter);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(drawer('选集'), findsOneWidget);
+    expect(focus(), 'playerPanel:2');
+    expect(engine.opens.length, 3);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(focus(), 'player:episodes');
+    await key(tester, LogicalKeyboardKey.escape);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(returnedResume?.episodeIndex, 1);
+    expect(returnedResume?.positionMs, _at.inMilliseconds);
+    expect(history.saved.last.episodeIndex, 1);
+    expect(history.saved.last.positionMs, _at.inMilliseconds);
+    expect(history.saved.any((h) => h.episodeIndex == 2), isFalse);
+  });
+
+  testWidgets('片尾倒计时标出下一可播集；连播后无可播后续时停在播完面板', (tester) async {
+    await pumpPlayer(
+      tester,
+      episodes: const [_mixedEpisodes],
+      episode: 1,
+      at: _length - const Duration(seconds: 5),
+    );
+    expect(find.text('第4集').hitTestable(), findsOneWidget);
+    expect(focus(), 'playerNext');
+    engine.position.add(_length);
+    await settle(tester);
+    expect(engine.opens, [_mixedEpisodes[1].url, _mixedEpisodes[4].url]);
+    await startPlayback(tester, at: _length - const Duration(seconds: 5));
+    expect(find.text('下一集').hitTestable(), findsNothing);
+    final rect = tester.getRect(find.byKey(const ValueKey('player-timeline')));
+    await tester.tapAt(Offset(rect.right - 32, rect.center.dy));
+    await settle(tester);
+    expect(find.text('第4集看完了'), findsOneWidget);
+    expect(focus(), 'playerEnded:replay');
+    expect(engine.seeks, [_length], reason: '没有下一集时仍需让当前视频停在结尾');
+    await tester.pump(const Duration(seconds: 31));
+    expect(find.text('这条线路暂时放不了'), findsNothing);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(history.saved.last.episodeIndex, 4);
+    expect(history.saved.last.positionMs, _length.inMilliseconds);
+    expect(engine.opens.length, 2);
+  });
+
+  testWidgets('关闭连播时播完面板指向下一可播集', (tester) async {
+    await pumpPlayer(
+      tester,
+      episodes: const [_mixedEpisodes],
+      episode: 1,
+      settings: _Settings(autoNext: false),
+    );
+    engine.position.add(_length);
+    await settle(tester);
+    expect(find.text('播放第4集'), findsOneWidget);
+    expect(focus(), 'playerEnded:next');
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(engine.opens.last, _mixedEpisodes[4].url);
+  });
+
+  testWidgets('打开的首集地址为空时显示可操作的失败面板', (tester) async {
+    await pumpPlayer(
+      tester,
+      ready: false,
+      episodes: const [
+        [Episode(name: '正片', url: '')],
+      ],
+    );
+    expect(engine.opens, isEmpty);
+    expect(find.text('这条线路暂时放不了'), findsOneWidget);
+    expect(focus(), 'playerError:retry');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(find.text('详情页'), findsOneWidget);
+    expect(history.saved, isEmpty);
+  });
+
+  testWidgets('下一集解析期间和失败后忽略旧引擎的进度与时长', (tester) async {
+    final api = _ResolvingApi();
+    await pumpPlayer(
+      tester,
+      site: const Site(key: 'jar', name: '插件', type: 3, api: 'csp_Test'),
+      startAtDetails: true,
+      episodes: const [
+        [Episode(name: '第1集', url: 'one'), Episode(name: '第2集', url: 'two')],
+      ],
+      overrides: [cmsApiProvider.overrideWithValue(api)],
+    );
+    await key(tester, LogicalKeyboardKey.enter);
+    await startPlayback(tester);
+    await key(tester, LogicalKeyboardKey.mediaTrackNext);
+    expect(api.requests, ['one', 'two']);
+    engine.duration.add(_length);
+    engine.position.add(_at + const Duration(seconds: 1));
+    await settle(tester);
+    api.nextResult.complete(const PlayResult(url: ''));
+    await settle(tester);
+    expect(focus(), 'playerError:retry');
+    engine.duration.add(_length);
+    engine.position.add(_at + const Duration(seconds: 2));
+    await settle(tester);
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(engine.opens, ['https://video.example/one']);
+    expect(history.saved.map((h) => h.episodeIndex), [0]);
+    expect(history.saved.single.positionMs, _at.inMilliseconds);
+    expect(returnedResume?.episodeIndex, 1);
+    expect(returnedResume?.positionMs, 0);
+  });
+
   testWidgets('返回取消倒计时，播完显示面板，可播下一集', (tester) async {
     await pumpPlayer(tester, at: _length - const Duration(seconds: 14));
     expect(focus(), 'playerNext');
@@ -686,7 +863,7 @@ void main() {
     expect(focus(), 'playerEnded:next');
   });
 
-  testWidgets('片源带字幕时出现字幕入口，可以切换和关闭', (tester) async {
+  testWidgets('自动字幕可直接关闭，再切到指定轨或恢复自动，焦点跟随当前模式', (tester) async {
     await pumpPlayer(tester);
     expect(find.text('字幕'), findsNothing, reason: '没有字幕轨时不显示入口');
     const zh = SubtitleChoice(id: '1', label: '简体中文');
@@ -696,12 +873,20 @@ void main() {
     await focusAction(tester, 'subtitles');
     await key(tester, LogicalKeyboardKey.select);
     expect(drawer('字幕'), findsOneWidget);
-    expect(focus(), 'playerSubtitle:off', reason: '当前没开字幕');
-    await key(tester, LogicalKeyboardKey.arrowUp);
-    await key(tester, LogicalKeyboardKey.arrowUp);
+    expect(focus(), 'playerSubtitle:auto');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'playerSubtitle:off');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(engine.subtitleCalls, [null], reason: '自动选轨时第一次点关闭就要发送关闭命令');
+    expect(find.text('字幕已关闭'), findsOneWidget);
+
+    await focusAction(tester, 'subtitles');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'playerSubtitle:off');
+    await key(tester, LogicalKeyboardKey.arrowDown);
     expect(focus(), 'playerSubtitle:1');
     await key(tester, LogicalKeyboardKey.select);
-    expect(engine.subtitleCalls.single, zh);
+    expect(engine.subtitleCalls, [null, zh]);
     expect(find.text('字幕 简体中文'), findsOneWidget);
     expect(drawer('字幕'), findsNothing);
     expect(find.text('简体中文'), findsOneWidget, reason: '按钮显示当前字幕');
@@ -712,12 +897,12 @@ void main() {
     await focusAction(tester, 'subtitles');
     await key(tester, LogicalKeyboardKey.select);
     expect(focus(), 'playerSubtitle:1');
-    await key(tester, LogicalKeyboardKey.arrowDown);
-    await key(tester, LogicalKeyboardKey.arrowDown);
-    expect(focus(), 'playerSubtitle:off');
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    expect(focus(), 'playerSubtitle:auto');
     await key(tester, LogicalKeyboardKey.select);
-    expect(engine.subtitleCalls.last, isNull);
-    expect(find.text('字幕已关闭'), findsOneWidget);
+    expect(engine.subtitleCalls, [null, zh, const SubtitleChoice.auto()]);
+    expect(find.text('字幕 自动'), findsOneWidget);
   });
 
   testWidgets('选集抽屉定位第88集，每段 30 集，跨段导航到尾集，选中后恢复焦点', (tester) async {
@@ -1059,8 +1244,10 @@ class _Settings extends PlayerSettingsStorage {
 }
 
 class _History extends HistoryStorage {
+  final saved = <WatchHistory>[];
+
   @override
-  Future<void> save(WatchHistory history) async {}
+  Future<void> save(WatchHistory history) async => saved.add(history);
 }
 
 class _Engine implements VideoEngine {
@@ -1174,6 +1361,25 @@ const _otherSite = Site(
   type: 3,
   api: 'https://other.example/api',
 );
+
+class _ResolvingApi extends CmsApi {
+  _ResolvingApi() : super(Dio());
+  final nextResult = Completer<PlayResult>();
+  final requests = <String>[];
+
+  @override
+  Future<PlayResult> resolvePlayUrl({
+    required Site site,
+    required String flag,
+    required String rawUrl,
+  }) async {
+    requests.add(rawUrl);
+    if (rawUrl == 'one') {
+      return const PlayResult(url: 'https://video.example/one');
+    }
+    return nextResult.future;
+  }
+}
 
 /// 别的站点：搜得到同名影片，详情里集的顺序和本站不一样
 class _CrossApi extends CmsApi {
