@@ -44,6 +44,81 @@ class SubtitleChoice {
   int get hashCode => id.hashCode;
 }
 
+/// 一条音轨（国语 / 粤语 / 评论音轨……）
+class AudioChoice {
+  const AudioChoice({required this.id, required this.label, this.detail});
+
+  /// 引擎内部标识
+  final String id;
+
+  /// 给人看的名字（片源里写的标题或语言）
+  final String label;
+
+  /// 编码、声道等补充说明，没有时为 null
+  final String? detail;
+
+  @override
+  bool operator ==(Object other) => other is AudioChoice && other.id == id;
+
+  @override
+  int get hashCode => id.hashCode;
+}
+
+/// 能切音轨的引擎。不是每个引擎都支持，播放器用 `is` 判断后再显示入口。
+abstract interface class AudioTrackControl {
+  /// 片源里的音轨。只有一条或取不到时为空列表。
+  Stream<List<AudioChoice>> get audioTracksStream;
+
+  /// 当前音轨；还不知道时为 null
+  Stream<AudioChoice?> get currentAudioStream;
+
+  Future<void> setAudioTrack(AudioChoice a);
+}
+
+/// 轨道的显示名：片源写的标题优先，其次是语言，都没有时用 [fallback]。
+String trackLabel(String? title, String? language, String fallback) {
+  final t = title?.trim() ?? '';
+  if (t.isNotEmpty) return t;
+  final lang = (language ?? '').trim().toLowerCase();
+  const names = {
+    'chi': '中文',
+    'zho': '中文',
+    'zh': '中文',
+    'chs': '简体中文',
+    'cht': '繁体中文',
+    'zh-cn': '简体中文',
+    'zh-hans': '简体中文',
+    'zh-tw': '繁体中文',
+    'zh-hant': '繁体中文',
+    'zh-hk': '粤语',
+    'yue': '粤语',
+    'eng': '英文',
+    'en': '英文',
+    'jpn': '日文',
+    'ja': '日文',
+    'kor': '韩文',
+    'ko': '韩文',
+  };
+  if (lang.isEmpty || lang == 'und') return fallback;
+  return names[lang] ?? lang.toUpperCase();
+}
+
+/// 音轨的补充说明：「AAC · 5.1 声道」；什么都不知道时为 null。
+String? audioDetail(String? codec, int? channels) {
+  final parts = [
+    if (codec != null && codec.trim().isNotEmpty) codec.trim().toUpperCase(),
+    if (channels != null && channels > 0)
+      switch (channels) {
+        1 => '单声道',
+        2 => '立体声',
+        6 => '5.1 声道',
+        8 => '7.1 声道',
+        _ => '$channels 声道',
+      },
+  ];
+  return parts.isEmpty ? null : parts.join(' · ');
+}
+
 /// 播放引擎抽象
 ///
 /// 双实现：
@@ -77,7 +152,13 @@ abstract class VideoEngine {
   Stream<SubtitleChoice?> get currentSubtitleStream;
 
   // ── 动作 ──
-  Future<void> open(String url, {Map<String, String>? headers});
+  /// [start]：从这个位置开始播放。解码器打开文件时就定位到这里，比打开后
+  /// 再 [seek] 少一次读取（网络片源每次读取都要重新请求）。
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  });
   Future<void> play();
   Future<void> pause();
   Future<void> playOrPause();

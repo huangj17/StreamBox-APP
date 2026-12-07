@@ -84,8 +84,12 @@ class _Engine extends FakeLiveEngine {
   @override
   Stream<bool> get completedStream => completed.stream;
   @override
-  Future<void> open(String url, {Map<String, String>? headers}) async {
-    await super.open(url, headers: headers);
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  }) async {
+    await super.open(url, headers: headers, start: start);
     if (sendMetadata) durations.add(_movie.duration);
   }
 

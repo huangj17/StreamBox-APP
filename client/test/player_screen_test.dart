@@ -95,6 +95,56 @@ void main() {
       await tester.pump();
     });
   }
+
+  testWidgets('播放时钟一开始推进就撤掉加载提示，不等首帧确认', (tester) async {
+    final engine = _FakeEngine();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          videoEngineFactoryProvider.overrideWithValue(
+            ({required bool hardwareDecode}) => engine,
+          ),
+          playerSettingsStorageProvider.overrideWithValue(_Settings()),
+          historyStorageProvider.overrideWithValue(_History()),
+        ],
+        child: MaterialApp(
+          home: PlayerScreen(
+            videoId: 'test',
+            site: Site.fromUrl('https://source.example/api', name: '测试片源'),
+            videoTitle: '测试影片',
+            cover: '',
+            episodeGroups: const [
+              [Episode(name: '正片', url: 'https://video.example/test.m3u8')],
+            ],
+            sourceNames: const ['线路一'],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.textContaining('正在连接'), findsOneWidget);
+
+    engine.duration.add(const Duration(minutes: 90));
+    engine.playing.add(true);
+    engine.buffering.add(false);
+    engine.position.add(Duration.zero);
+    await tester.pump();
+    expect(find.textContaining('正在连接'), findsOneWidget, reason: '只有基线');
+
+    engine.position.add(const Duration(milliseconds: 250));
+    await tester.pump();
+    expect(find.textContaining('正在连接'), findsNothing);
+    expect(find.text('正在缓冲'), findsNothing);
+
+    engine.position.add(const Duration(milliseconds: 500));
+    await tester.pump();
+    engine.buffering.add(true);
+    await tester.pump();
+    expect(find.text('正在缓冲'), findsOneWidget, reason: '出过画面后才算缓冲');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 }
 
 class _Settings extends PlayerSettingsStorage {
@@ -141,7 +191,11 @@ class _FakeEngine implements VideoEngine {
   Widget buildVideoView() =>
       const ColoredBox(key: _videoKey, color: Colors.blue);
   @override
-  Future<void> open(String url, {Map<String, String>? headers}) async {}
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  }) async {}
   @override
   Future<void> play() async {}
   @override

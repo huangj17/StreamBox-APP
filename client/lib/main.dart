@@ -11,6 +11,7 @@ import 'core/router/app_router.dart';
 import 'core/platform/platform_service.dart';
 import 'data/cover/cover_cache.dart';
 import 'data/cover/providers.dart';
+import 'data/local/danmaku_settings.dart';
 import 'data/local/app_settings_storage.dart';
 import 'data/local/source_storage.dart';
 import 'data/local/history_storage.dart';
@@ -71,6 +72,7 @@ void main() async {
   final coverCache = CoverCache();
   final liveStorage = LiveStorage();
   final privateStore = PrivateStore();
+  late final DanmakuSettings danmakuSettings;
 
   await Future.wait([
     sourceStorage.init(),
@@ -82,6 +84,7 @@ void main() async {
     coverCache.init(),
     liveStorage.init(),
     privateStore.init(),
+    DanmakuSettings.open().then((s) => danmakuSettings = s),
   ]);
 
   // 限制内存中图片缓存（默认 100MB / 1000 张，降至 50MB / 200 张以控制内存）
@@ -101,6 +104,7 @@ void main() async {
         coverCacheProvider.overrideWithValue(coverCache),
         liveStorageProvider.overrideWithValue(liveStorage),
         privateStoreProvider.overrideWithValue(privateStore),
+        danmakuSettingsProvider.overrideWith((_) => danmakuSettings),
       ],
       child: const StreamBoxApp(),
     ),

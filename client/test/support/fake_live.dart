@@ -246,7 +246,11 @@ class FakeLiveEngine implements VideoEngine {
   @override
   Widget buildVideoView() => const ColoredBox(color: Color(0xFF102126));
   @override
-  Future<void> open(String url, {Map<String, String>? headers}) async {
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  }) async {
     opens.add(url);
     this.headers.add(headers);
     await openResponse?.call(url);

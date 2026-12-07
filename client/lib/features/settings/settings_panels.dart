@@ -16,6 +16,8 @@ class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
   @override
   Widget build(BuildContext context) {
     final storage = ref.watch(playerSettingsStorageProvider);
+    final danmaku = ref.watch(danmakuSettingsProvider);
+    final server = danmaku.server;
     // 手机和电视走系统播放器，始终硬解
     final native = PlatformService.isMobile || PlatformService.isTv;
     final hwdec = native || storage.hardwareDecode;
@@ -73,6 +75,32 @@ class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
             ),
           ],
         ),
+        const SetGroupTitle('弹幕'),
+        SetGroup(
+          children: [
+            SbSettingRow(
+              debugLabel: 'danmaku-server',
+              title: '弹幕服务器',
+              subtitle: server == null
+                  ? '未设置 · 私人服务器装了弹幕插件时不用填'
+                  : '${server.base.authority}'
+                        '${server.signed ? ' · 已填 AppId' : ''}',
+              trailing: SbValueTrailing(server == null ? '填写' : '修改'),
+              onPressed: () => showSbSheet<void>(
+                context,
+                width: setSheetWidth(context, 880),
+                builder: (_) => _DanmakuServerSheet(settings: danmaku),
+              ),
+            ),
+            SbSettingRow(
+              debugLabel: 'danmaku-toggle',
+              title: '显示弹幕',
+              subtitle: '播放时也可以在弹幕面板里开关',
+              trailing: SbSwitch(value: danmaku.enabled),
+              onPressed: () => danmaku.enabled = !danmaku.enabled,
+            ),
+          ],
+        ),
         const SetGroupTitle('直播'),
         SetGroup(
           children: [
@@ -100,6 +128,166 @@ class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
           ],
         ),
       ],
+    );
+  }
+}
+
+/// 弹幕服务器：地址、弹弹play 的 AppId / AppSecret。边输入边保存。
+class _DanmakuServerSheet extends StatefulWidget {
+  const _DanmakuServerSheet({required this.settings});
+
+  final DanmakuSettings settings;
+
+  @override
+  State<_DanmakuServerSheet> createState() => _DanmakuServerSheetState();
+}
+
+class _DanmakuServerSheetState extends State<_DanmakuServerSheet> {
+  late final _url = TextEditingController(text: widget.settings.serverUrl);
+  late final _appId = TextEditingController(text: widget.settings.appId);
+  late final _secret = TextEditingController(text: widget.settings.appSecret);
+  final _urlNode = FocusNode(debugLabel: 'danmaku-url-input');
+  final _appIdNode = FocusNode(debugLabel: 'danmaku-appid-input');
+  final _secretNode = FocusNode(debugLabel: 'danmaku-secret-input');
+  final _done = FocusNode(debugLabel: 'danmaku-done');
+  bool _obscure = true;
+
+  List<FocusNode> get _order => [_urlNode, _appIdNode, _secretNode, _done];
+
+  @override
+  void dispose() {
+    for (final c in [_url, _appId, _secret]) {
+      c.dispose();
+    }
+    for (final n in _order) {
+      n.dispose();
+    }
+    super.dispose();
+  }
+
+  /// 遥控器上下键在三个输入框和「完成」之间移动
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final step = key == LogicalKeyboardKey.arrowDown
+        ? 1
+        : key == LogicalKeyboardKey.arrowUp
+        ? -1
+        : 0;
+    if (step == 0) return KeyEventResult.ignored;
+    final at = _order.indexWhere((n) => n.hasFocus);
+    // 「完成」那一排按钮之间左右走，上键回到最后一个输入框
+    if (at < 0 && step < 0) {
+      _secretNode.requestFocus();
+      return KeyEventResult.handled;
+    }
+    if (at < 0) return KeyEventResult.ignored;
+    final next = at + step;
+    if (next < 0 || next >= _order.length) return KeyEventResult.ignored;
+    _order[next].requestFocus();
+    return KeyEventResult.handled;
+  }
+
+  Widget _label(String text) => Padding(
+    padding: const EdgeInsets.fromLTRB(4, 18, 4, 10),
+    child: Text(text, style: SbText.sub),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final url = _url.text.trim();
+    final bad = url.isNotEmpty && DanmakuServer.parse(url) == null;
+    return Focus(
+      canRequestFocus: false,
+      skipTraversal: true,
+      onKeyEvent: _onKey,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SbSheetHeader(
+            title: '弹幕服务器',
+            // 键盘弹出时收起说明，面板留在键盘上面
+            lead: keyboard
+                ? null
+                : '弹弹play 兼容接口。自建 danmu_api 填「http://IP:9321/TOKEN」，'
+                      '不用 AppId；用弹弹play 官方接口填 https://api.dandanplay.net，'
+                      '再填上申请到的 AppId 和 AppSecret。留空则不显示弹幕。',
+          ),
+          _label('服务器地址'),
+          SetTextField(
+            controller: _url,
+            focusNode: _urlNode,
+            autofocus: true,
+            hint: 'http://192.168.1.10:9321/87654321',
+            error: bad ? '地址格式不对' : null,
+            keyboardType: TextInputType.url,
+            textInputAction: TextInputAction.next,
+            onChanged: (v) {
+              widget.settings.serverUrl = v;
+              setState(() {});
+            },
+            onSubmitted: (_) => _appIdNode.requestFocus(),
+          ),
+          _label('AppId（弹弹play 官方接口才要）'),
+          SetTextField(
+            controller: _appId,
+            focusNode: _appIdNode,
+            hint: '选填',
+            textInputAction: TextInputAction.next,
+            onChanged: (v) => widget.settings.appId = v,
+            onSubmitted: (_) => _secretNode.requestFocus(),
+          ),
+          _label('AppSecret'),
+          SetTextField(
+            controller: _secret,
+            focusNode: _secretNode,
+            obscure: _obscure,
+            hint: '选填',
+            textInputAction: TextInputAction.done,
+            onChanged: (v) => widget.settings.appSecret = v,
+            onSubmitted: (_) => Navigator.of(context).pop(),
+          ),
+          const SizedBox(height: 28),
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 16,
+            runSpacing: 16,
+            children: [
+              SbButton(
+                label: _obscure ? '显示密钥' : '隐藏密钥',
+                icon: _obscure
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+                over: GlassOver.content,
+                onPressed: () => setState(() => _obscure = !_obscure),
+              ),
+              SbButton(
+                label: '清空',
+                over: GlassOver.content,
+                onPressed: () {
+                  for (final c in [_url, _appId, _secret]) {
+                    c.clear();
+                  }
+                  widget.settings
+                    ..serverUrl = ''
+                    ..appId = ''
+                    ..appSecret = '';
+                  setState(() {});
+                },
+              ),
+              SbButton(
+                label: '完成',
+                primary: true,
+                focusNode: _done,
+                over: GlassOver.content,
+                onPressed: () => Navigator.of(context).pop(),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

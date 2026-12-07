@@ -152,5 +152,8 @@ dependencies {
     implementation("com.google.code.gson:gson:2.13.1")
     implementation("wang.harlon.quickjs:wrapper-android:3.2.3")
     implementation("wang.harlon.quickjs:wrapper-java:3.2.3")
+    // 内嵌字幕（player/NativeSubtitlePlugin）直接用 video_player_android 创建的 ExoPlayer；
+    // 版本跟 video_player_android 用的一致，Gradle 会取两者中较高的那个。
+    implementation("androidx.media3:media3-exoplayer:1.9.2")
     testImplementation("junit:junit:4.13.2")
 }

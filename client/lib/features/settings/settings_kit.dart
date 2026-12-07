@@ -1,9 +1,11 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
+import '../../ui/focus.dart';
 import '../../ui/glass.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
@@ -239,6 +241,7 @@ class SetTextField extends StatelessWidget {
     this.textInputAction,
     this.onChanged,
     this.onSubmitted,
+    this.trailing,
   });
 
   final TextEditingController controller;
@@ -251,6 +254,9 @@ class SetTextField extends StatelessWidget {
   final TextInputAction? textInputAction;
   final ValueChanged<String>? onChanged;
   final ValueChanged<String>? onSubmitted;
+
+  /// 框内右侧的小按钮，例如 [SetRevealToggle]
+  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -278,34 +284,38 @@ class SetTextField extends StatelessWidget {
             ),
             child: child,
           ),
-          child: TextField(
-            controller: controller,
-            focusNode: focusNode,
-            autofocus: autofocus,
-            obscureText: obscure,
-            keyboardType: keyboardType,
-            textInputAction: textInputAction,
-            autocorrect: false,
-            enableSuggestions: false,
-            cursorColor: Colors.white,
-            style: SbText.label.copyWith(fontWeight: FontWeight.w500),
-            decoration: InputDecoration(
-              hintText: hint,
-              hintStyle: SbText.label.copyWith(
-                fontWeight: FontWeight.w400,
-                color: SbColors.text3,
+          child: _withTrailing(
+            TextField(
+              controller: controller,
+              focusNode: focusNode,
+              autofocus: autofocus,
+              obscureText: obscure,
+              keyboardType: keyboardType,
+              textInputAction: textInputAction,
+              autocorrect: false,
+              enableSuggestions: false,
+              cursorColor: Colors.white,
+              style: SbText.label.copyWith(fontWeight: FontWeight.w500),
+              decoration: InputDecoration(
+                hintText: hint,
+                hintStyle: SbText.label.copyWith(
+                  fontWeight: FontWeight.w400,
+                  color: SbColors.text3,
+                ),
+                filled: false,
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                contentPadding: EdgeInsets.fromLTRB(
+                  26,
+                  22,
+                  trailing == null ? 26 : 8,
+                  22,
+                ),
               ),
-              filled: false,
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 26,
-                vertical: 22,
-              ),
+              onChanged: onChanged,
+              onSubmitted: onSubmitted,
             ),
-            onChanged: onChanged,
-            onSubmitted: onSubmitted,
           ),
         ),
         if (error != null) ...[
@@ -321,6 +331,100 @@ class SetTextField extends StatelessWidget {
       ],
     );
   }
+
+  Widget _withTrailing(Widget field) {
+    final trailing = this.trailing;
+    if (trailing == null) return field;
+    return Row(
+      children: [
+        Expanded(child: field),
+        Padding(padding: const EdgeInsets.only(right: 12), child: trailing),
+      ],
+    );
+  }
+}
+
+/// 密码框右侧的眼睛：显示 / 隐藏输入的密码。
+///
+/// 点按只切换显示，不把焦点从输入框移走（手机上键盘不会收起）。遥控器由使用方
+/// 决定怎么过来（例如光标在末尾时按右键），确认键切换。
+class SetRevealToggle extends StatefulWidget {
+  const SetRevealToggle({
+    super.key,
+    required this.focusNode,
+    required this.revealed,
+    required this.onToggle,
+  });
+
+  final FocusNode focusNode;
+
+  /// 密码当前是否明文显示
+  final bool revealed;
+  final VoidCallback onToggle;
+
+  @override
+  State<SetRevealToggle> createState() => _SetRevealToggleState();
+}
+
+class _SetRevealToggleState extends State<SetRevealToggle> {
+  // 和 TvFocusable 一样松手才生效：别处按下、在这里松开的确认键不算
+  LogicalKeyboardKey? _down;
+
+  KeyEventResult _onKey(FocusNode _, KeyEvent event) {
+    final key = event.logicalKey;
+    if (!SbKeys.isOk(key)) return KeyEventResult.ignored;
+    if (event is KeyDownEvent) {
+      _down = key;
+    } else if (event is KeyUpEvent) {
+      if (_down == key) widget.onToggle();
+      _down = null;
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: widget.revealed ? '隐藏密码' : '显示密码',
+    excludeSemantics: true,
+    // 算作输入框的一部分：点它不触发输入框的「点到外面就失焦」
+    child: TextFieldTapRegion(
+      child: Focus(
+        focusNode: widget.focusNode,
+        onKeyEvent: _onKey,
+        onFocusChange: (_) => _down = null,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: widget.onToggle,
+            child: ListenableBuilder(
+              listenable: widget.focusNode,
+              builder: (context, _) {
+                final focused = widget.focusNode.hasFocus;
+                return AnimatedContainer(
+                  duration: SbMotion.fast,
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: focused ? Colors.white : Colors.transparent,
+                  ),
+                  child: Icon(
+                    widget.revealed
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                    size: 28,
+                    color: focused ? SbColors.ink : SbColors.text2,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 /// 按键帽（`.keycap`）：关于页的遥控器说明

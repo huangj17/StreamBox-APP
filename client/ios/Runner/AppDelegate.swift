@@ -11,7 +11,14 @@ import UIKit
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
-    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let registry = engineBridge.pluginRegistry
+    GeneratedPluginRegistrant.register(with: registry)
+    // 内嵌字幕：要用 video_player 插件里的 AVPlayer，所以在生成的插件注册之后再加
+    if let registrar = registry.registrar(forPlugin: "NativeSubtitlePlugin") {
+      NativeSubtitlePlugin.register(with: registrar) { [weak registry] in
+        registry?.valuePublished(byPlugin: "FVPVideoPlayerPlugin") as? NSObject
+      }
+    }
   }
 
   // NOTE: iOS 暂不注册 `com.streambox/platform` MethodChannel（rxBytes 用于网速）。

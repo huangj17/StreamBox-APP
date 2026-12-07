@@ -12,6 +12,8 @@ import 'package:window_manager/window_manager.dart';
 import '../../core/network/url_policy.dart';
 import '../../core/platform/network_speed_monitor.dart';
 import '../../core/platform/platform_service.dart';
+import '../../data/danmaku/danmaku_api.dart';
+import '../../data/local/danmaku_settings.dart';
 import '../../data/local/history_storage.dart';
 import '../../data/local/player_settings_storage.dart';
 import '../../data/models/episode.dart';
@@ -33,6 +35,9 @@ import '../detail/widgets/detail_widgets.dart';
 import '../detail/widgets/source_sheet.dart';
 import '../home/providers/categories_provider.dart';
 import '../source/providers/source_playback_provider.dart';
+import 'danmaku/danmaku_controller.dart';
+import 'danmaku/danmaku_layer.dart';
+import 'danmaku/danmaku_panel.dart';
 import 'engine/video_engine.dart';
 import 'engine/video_engine_factory.dart';
 import 'player_buffering.dart';
@@ -44,8 +49,12 @@ part 'player_panels.dart';
 @immutable
 class _LoadingUiState {
   final bool buffering;
+
+  /// 起播 / 换线 / 恢复后播放时钟还没开始推进
   final bool recovering;
-  final Duration position;
+
+  /// 本次打开已经确认出过画面；之前的等待（含续播 seek）都算「正在连接」
+  final bool started;
   final int waitingSeconds;
   final int? appRxBytesPerSecond;
 
@@ -55,23 +64,20 @@ class _LoadingUiState {
   const _LoadingUiState({
     this.buffering = true,
     this.recovering = true,
-    this.position = Duration.zero,
+    this.started = false,
     this.waitingSeconds = 0,
     this.appRxBytesPerSecond,
     this.note,
   });
 
-  bool get isInitialLoading =>
-      (buffering || recovering) && position == Duration.zero;
-  bool get isRebuffering =>
-      (buffering || recovering) && position > Duration.zero;
+  bool get visible => buffering || recovering;
 
   @override
   bool operator ==(Object other) =>
       other is _LoadingUiState &&
       other.buffering == buffering &&
       other.recovering == recovering &&
-      other.position == position &&
+      other.started == started &&
       other.waitingSeconds == waitingSeconds &&
       other.appRxBytesPerSecond == appRxBytesPerSecond &&
       other.note == note;
@@ -80,7 +86,7 @@ class _LoadingUiState {
   int get hashCode => Object.hash(
     buffering,
     recovering,
-    position,
+    started,
     waitingSeconds,
     appRxBytesPerSecond,
     note,
@@ -266,6 +272,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_canSwitchSource) 'sources',
     if (_qualities.length > 1) 'quality',
     if (_subtitles.isNotEmpty) 'subtitles',
+    if (_danmaku.available) 'danmaku',
     'settings',
     if (!PlatformService.isTv) 'fullscreen',
   ];
@@ -291,6 +298,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   SubtitleChoice? _subtitle = const SubtitleChoice.auto();
   StreamSubscription<List<SubtitleChoice>>? _subtitlesSub;
   StreamSubscription<SubtitleChoice?>? _currentSubtitleSub;
+
+  // 片源里的多条音轨（国语 / 粤语……；只有一条时为空，不显示入口）
+  List<AudioChoice> _audios = const [];
+  AudioChoice? _audio;
+  StreamSubscription<List<AudioChoice>>? _audiosSub;
+  StreamSubscription<AudioChoice?>? _currentAudioSub;
+
+  // 弹幕（设置里填了弹幕服务器才有入口）
+  late final DanmakuController _danmaku;
+  final _danmakuClock = DanmakuClock();
 
   // 流订阅
   StreamSubscription<Duration>? _posSub;
@@ -386,6 +403,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
     _historyStorage = ref.read(historyStorageProvider);
     _playerSettings = ref.read(playerSettingsStorageProvider);
+    _danmaku = DanmakuController(
+      settings: ref.read(danmakuSettingsProvider),
+      api: ref.read(danmakuApiProvider),
+    )..addListener(_onDanmaku);
+    ref.listenManual(danmakuApiProvider, (_, api) => _danmaku.api = api);
 
     _engine = ref.read(videoEngineFactoryProvider)(
       hardwareDecode: _playerSettings.hardwareDecode,
@@ -403,6 +425,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _posSub = _engine.positionStream.listen((p) {
       if (!mounted || !_engineHasCurrentMedia || _seeking) return;
       _position = p;
+      _danmakuClock.update(position: p);
       if (_resumeSeekRequested &&
           (p.inMilliseconds - _resumePositionMs).abs() <= 1000) {
         _resumePositionMs = 0;
@@ -432,6 +455,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _playSub = _engine.playingStream.listen((p) {
       if (!mounted || !_engineHasCurrentMedia) return;
       setState(() => _playing = p);
+      _syncDanmakuClock();
       if (p) {
         _userPaused = false;
         _scheduleHide();
@@ -469,6 +493,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       setState(() => _subtitle = s);
       _layerRevision.value++;
     });
+    if (_engine case final AudioTrackControl audio) {
+      _audiosSub = audio.audioTracksStream.listen((list) {
+        if (!mounted) return;
+        setState(() => _audios = list);
+        _layerRevision.value++;
+      });
+      _currentAudioSub = audio.currentAudioStream.listen((a) {
+        if (!mounted) return;
+        setState(() => _audio = a);
+        _layerRevision.value++;
+      });
+    }
 
     _errSub = _engine.errorStream.listen((err) {
       if (!mounted || !_engineHasCurrentMedia || err.isEmpty) return;
@@ -565,6 +601,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _currentQualitySub?.cancel();
     _subtitlesSub?.cancel();
     _currentSubtitleSub?.cancel();
+    _audiosSub?.cancel();
+    _currentAudioSub?.cancel();
+    _danmaku
+      ..removeListener(_onDanmaku)
+      ..dispose();
+    _danmakuClock.dispose();
     _speedSub?.cancel();
     _speedMonitor.dispose();
     _engine.dispose();
@@ -662,8 +704,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _publishLoadingState() {
     final next = _LoadingUiState(
       buffering: _buffering,
-      recovering: _progressEvidence.isArmed,
-      position: _position,
+      // 时钟一开始推进就撤掉提示，免得盖在已经出来的画面上；
+      // 卡死检测仍等连续推进确认（_confirmPlaybackProgress）。
+      recovering: _progressEvidence.isArmed && !_progressEvidence.hasMoved,
+      started: _started,
       waitingSeconds: _bufferingSeconds(),
       appRxBytesPerSecond: _speedBps,
       note: _bufferNote,
@@ -674,6 +718,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _setBuffering(bool value, {bool restartIndicators = false}) {
     final changed = _buffering != value;
     _buffering = value;
+    _syncDanmakuClock();
     final now = DateTime.now();
     if (changed) _bufferMetrics.onBufferingChanged(value, now);
 
@@ -709,7 +754,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   /// position 首次到达预期位置只作为基线；随后播放时钟继续推进，才算首帧
   /// 真正输出。这样续播 seek 的瞬时位置跳变不会提前关闭卡死检测。
   void _observePlaybackProgress(Duration position) {
-    if (_progressEvidence.observe(position)) _confirmPlaybackProgress();
+    if (_progressEvidence.observe(position)) {
+      _confirmPlaybackProgress();
+    } else {
+      _publishLoadingState();
+    }
   }
 
   void _confirmPlaybackProgress() {
@@ -718,10 +767,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _stuckTimer?.cancel();
     _stuckTimer = null;
     _bufferNote = null;
+    _started = true;
     _publishLoadingState();
     _bufferMetrics.markFirstFrame(DateTime.now());
     _errorTimer?.cancel();
-    if (!_started) _started = true;
     if (_error != null && mounted) {
       setState(() => _error = null);
       _showControls(focusTimeline: true);
@@ -800,8 +849,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _currentQuality = const VideoQuality.auto();
       _subtitles = const [];
       _subtitle = const SubtitleChoice.auto();
+      _audios = const [];
+      _audio = null;
     });
     _layerRevision.value++;
+    _danmakuClock.update(position: Duration.zero, playing: false);
+    unawaited(_danmaku.load(_danmakuQuery));
     _publishProgressState();
     _setBuffering(true, restartIndicators: true);
     _armStuckTimer();
@@ -1003,10 +1056,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
   }
 
+  /// 弹幕跟着片子走：缓冲、暂停时停住，倍速时一起快
+  void _syncDanmakuClock() => _danmakuClock.update(
+    playing: _playing && !_buffering,
+    rate: _playbackSpeed,
+  );
+
+  /// 这一集的弹幕：剧名 + 集数（单集按电影找）
+  DanmakuQuery get _danmakuQuery => DanmakuQuery(
+    title: DanmakuQuery.cleanTitle(widget.videoTitle),
+    episode: _multiEpisode ? DanmakuQuery.episodeOf(_current.name) : null,
+  );
+
+  void _onDanmaku() {
+    if (!mounted) return;
+    setState(() {});
+    _layerRevision.value++;
+  }
+
   void _setSpeed(double speed) {
     setState(() => _playbackSpeed = speed);
     _layerRevision.value++;
     _engine.setRate(speed);
+    _syncDanmakuClock();
     SbToast.show(
       '播放速度 ${_speedLabel(speed)}',
       icon: Icons.speed_rounded,
@@ -1241,6 +1313,26 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       if (!mounted || request != _playRequestId) return;
       debugPrint('切换字幕失败: $error');
       SbToast.show('切换字幕失败，请重试', icon: Icons.info_outline, tone: SbTone.warn);
+    }
+  }
+
+  Future<void> _selectAudio(AudioChoice a) async {
+    final engine = _engine;
+    if (engine is! AudioTrackControl) return;
+    final request = _playRequestId;
+    setState(() => _audio = a);
+    try {
+      await (engine as AudioTrackControl).setAudioTrack(a);
+      if (!mounted || request != _playRequestId) return;
+      SbToast.show(
+        '音轨 ${a.label}',
+        icon: Icons.multitrack_audio_rounded,
+        tone: SbTone.neutral,
+      );
+    } catch (error) {
+      if (!mounted || request != _playRequestId) return;
+      debugPrint('切换音轨失败: $error');
+      SbToast.show('切换音轨失败，请重试', icon: Icons.info_outline, tone: SbTone.warn);
     }
   }
 
@@ -1909,6 +2001,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
                     fit: StackFit.expand,
                     children: [
                       Positioned.fill(child: _videoSurface),
+                      if (_danmaku.available)
+                        Positioned.fill(
+                          child: DanmakuLayer(
+                            controller: _danmaku,
+                            clock: _danmakuClock,
+                            hidden: _error != null || _ended,
+                          ),
+                        ),
                       // 暂停时画面压暗一点
                       IgnorePointer(
                         child: AnimatedOpacity(

@@ -107,6 +107,22 @@ extension _PlayerPanels on _PlayerScreenState {
               _subtitle?.label ?? '关闭',
               _openSubtitles,
             ),
+          if (_audios.isNotEmpty)
+            row(
+              'audio',
+              Icons.multitrack_audio_rounded,
+              '音轨',
+              _audio?.label ?? '默认',
+              _openAudio,
+            ),
+          if (_danmaku.available)
+            row(
+              'danmaku',
+              danmakuIcon(_danmaku.settings.enabled),
+              '弹幕',
+              _danmaku.label,
+              _openDanmaku,
+            ),
           row(
             'volume',
             Icons.volume_up_rounded,
@@ -372,6 +388,37 @@ extension _PlayerPanels on _PlayerScreenState {
     });
   }
 
+  void _openAudio() {
+    _openDrawer((ctx) {
+      final options = _audios;
+      final hasCurrent = options.contains(_audio);
+      return _drawer(
+        title: '音轨',
+        note: '片源里的 ${options.length} 条音轨',
+        rows: [
+          for (final (i, a) in options.indexed)
+            SbOptionRow(
+              key: ValueKey('audio-${a.id}'),
+              debugLabel: 'playerAudio:${a.id}',
+              icon: Icons.multitrack_audio_rounded,
+              title: a.label,
+              subtitle: a.detail,
+              selected: a == _audio,
+              autofocus: hasCurrent ? a == _audio : i == 0,
+              onPressed: () => _pickAndClose(ctx, () {
+                if (a != _audio) unawaited(_selectAudio(a));
+              }),
+            ),
+        ],
+      );
+    });
+  }
+
+  void _openDanmaku() {
+    if (_error != null || _ended) return;
+    _openDrawer((ctx) => DanmakuPanel(controller: _danmaku));
+  }
+
   void _openVolume() {
     _openDrawer((ctx) {
       final now = (_volume * 100).round();
@@ -421,6 +468,8 @@ extension _PlayerPanels on _PlayerScreenState {
                       '画质',
                       _PlayerScreenState._qualityLabel(_currentQuality),
                     ),
+                    if (_audios.isNotEmpty)
+                      _infoLine('音轨', _audio?.label ?? '默认'),
                     _infoLine(
                       '播放进度',
                       p.hasKnownDuration

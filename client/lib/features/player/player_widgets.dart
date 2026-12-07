@@ -355,10 +355,9 @@ class _BufferPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final on = loading.isInitialLoading || loading.isRebuffering;
+    final on = loading.visible;
     final main =
-        loading.note ??
-        (loading.isInitialLoading ? '正在连接 $sourceName' : '正在缓冲');
+        loading.note ?? (loading.started ? '正在缓冲' : '正在连接 $sourceName');
     final details = <String>[
       if (loading.waitingSeconds >= 2) '已等待 ${loading.waitingSeconds} 秒',
       if (NetworkSpeedMonitor.format(loading.appRxBytesPerSecond).isNotEmpty)

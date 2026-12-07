@@ -13,7 +13,7 @@ import 'video_engine.dart';
 ///
 /// 修复了旧代码 `vo: null` 的 bug（`vo=null` 是"禁用视频输出"而非"软解"）。
 /// 现在 `vo` 固定为 `gpu`，硬解由 libmpv 属性 `hwdec` 控制。
-class MediaKitEngine implements VideoEngine {
+class MediaKitEngine implements VideoEngine, AudioTrackControl {
   final bool hardwareDecode;
   final PlaybackTarget target;
 
@@ -55,6 +55,13 @@ class MediaKitEngine implements VideoEngine {
 
   var _subtitleTracks = MediaKitSubtitles(const []);
   int _subtitleRevision = 0;
+
+  final _audioTracksCtrl = StreamController<List<AudioChoice>>.broadcast();
+  final _currentAudioCtrl = StreamController<AudioChoice?>.broadcast();
+  // 音轨 id → 原始 AudioTrack（setAudioTrack 需要原始对象）
+  Map<String, AudioTrack> _audioById = const {};
+  List<AudioChoice> _audioChoices = const [];
+  int _audioRevision = 0;
 
   // 画质 id → 原始 VideoTrack（setVideoTrack 需要原始对象）
   final Map<String, VideoTrack> _trackById = {};
@@ -163,10 +170,30 @@ class MediaKitEngine implements VideoEngine {
       _subtitleTracks = MediaKitSubtitles(tracks.subtitle);
       _subtitlesCtrl.add(_subtitleTracks.embedded);
       unawaited(_publishSubtitle());
+
+      final audio = [
+        for (final t in tracks.audio)
+          if (t.id != 'auto' && t.id != 'no' && !t.uri) t,
+      ];
+      _audioById = {for (final t in audio) t.id: t};
+      _audioChoices = List.unmodifiable([
+        for (final (i, t) in audio.indexed)
+          AudioChoice(
+            id: t.id,
+            label: trackLabel(t.title, t.language, '音轨 ${i + 1}'),
+            detail: audioDetail(t.codec, t.channelscount),
+          ),
+      ]);
+      // 只有一条音轨时没得选，播放器隐藏入口
+      _audioTracksCtrl.add(
+        _audioChoices.length > 1 ? _audioChoices : const [],
+      );
+      unawaited(_publishAudio());
     });
 
     _trackSub = _player.stream.track.listen((track) {
       unawaited(_publishSubtitle());
+      unawaited(_publishAudio());
       final v = track.video;
       if (v.id == 'auto' || v.id == 'no') {
         _selectedBitrate = null;
@@ -191,6 +218,25 @@ class MediaKitEngine implements VideoEngine {
     }
     if (revision == _subtitleRevision && !_currentSubtitleCtrl.isClosed) {
       _currentSubtitleCtrl.add(selected);
+    }
+  }
+
+  /// 当前音轨。选的是 auto 时问 libmpv 实际在放哪一条。
+  Future<void> _publishAudio() async {
+    final revision = ++_audioRevision;
+    var id = _player.state.track.audio.id;
+    final native = _player.platform;
+    if ((id == 'auto' || !_audioById.containsKey(id)) && native is NativePlayer) {
+      try {
+        final actual = await native.getProperty('current-tracks/audio/id');
+        if (actual.isNotEmpty) id = actual;
+      } catch (_) {
+        // 读不到就按 media_kit 报的算
+      }
+    }
+    final current = _audioChoices.where((a) => a.id == id).firstOrNull;
+    if (revision == _audioRevision && !_currentAudioCtrl.isClosed) {
+      _currentAudioCtrl.add(current);
     }
   }
 
@@ -265,12 +311,18 @@ class MediaKitEngine implements VideoEngine {
   Stream<VideoQuality> get currentQualityStream => _currentQualityCtrl.stream;
 
   @override
-  Future<void> open(String url, {Map<String, String>? headers}) {
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  }) {
     final validated = target.require(url, headers: headers);
     return _player.open(
       Media(
         validated.toString(),
         httpHeaders: target.isPrivate ? null : headers,
+        // libmpv 的 start：加载文件时直接定位
+        start: start > Duration.zero ? start : null,
       ),
     );
   }
@@ -313,6 +365,20 @@ class MediaKitEngine implements VideoEngine {
   }
 
   @override
+  Stream<List<AudioChoice>> get audioTracksStream => _audioTracksCtrl.stream;
+
+  @override
+  Stream<AudioChoice?> get currentAudioStream => _currentAudioCtrl.stream;
+
+  @override
+  Future<void> setAudioTrack(AudioChoice a) async {
+    final t = _audioById[a.id];
+    if (t == null) throw StateError('该音轨已不可用');
+    await _player.setAudioTrack(t);
+    await _publishAudio();
+  }
+
+  @override
   Future<void> setQuality(VideoQuality q) async {
     _selectedBitrate = q.bitrate;
     await _applyDynamicCacheTuning();
@@ -332,6 +398,7 @@ class MediaKitEngine implements VideoEngine {
   @override
   Future<void> dispose() async {
     _subtitleRevision++;
+    _audioRevision++;
     _positionThrottleTimer?.cancel();
     _bufferThrottleTimer?.cancel();
     await _posSub?.cancel();
@@ -352,6 +419,8 @@ class MediaKitEngine implements VideoEngine {
     await _currentQualityCtrl.close();
     await _subtitlesCtrl.close();
     await _currentSubtitleCtrl.close();
+    await _audioTracksCtrl.close();
+    await _currentAudioCtrl.close();
     await _player.dispose();
   }
 }

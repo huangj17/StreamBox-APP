@@ -5,3 +5,8 @@
 -keep class okio.** { *; }
 -keep class com.google.gson.** { *; }
 -keepattributes Signature,*Annotation*
+
+# 内嵌字幕（player/NativeSubtitlePlugin）按 playerId 反射读取 video_player 的播放器表。
+-keepclassmembers class io.flutter.plugins.videoplayer.VideoPlayerPlugin {
+    android.util.LongSparseArray videoPlayers;
+}

@@ -45,30 +45,9 @@ class MediaKitSubtitles {
     return _tracks[choice.id] ?? (throw StateError('该字幕轨已不可用'));
   }
 
-  static String _label(SubtitleTrack t, int? index) {
-    final title = t.title?.trim() ?? '';
-    if (title.isNotEmpty) return title;
-    final lang = (t.language ?? '').trim().toLowerCase();
-    const names = {
-      'chi': '中文',
-      'zho': '中文',
-      'zh': '中文',
-      'chs': '简体中文',
-      'cht': '繁体中文',
-      'zh-cn': '简体中文',
-      'zh-hans': '简体中文',
-      'zh-tw': '繁体中文',
-      'zh-hant': '繁体中文',
-      'eng': '英文',
-      'en': '英文',
-      'jpn': '日文',
-      'ja': '日文',
-      'kor': '韩文',
-      'ko': '韩文',
-    };
-    return names[lang] ??
-        (lang.isNotEmpty
-            ? lang.toUpperCase()
-            : '字幕 ${index == null ? t.id : index + 1}');
-  }
+  static String _label(SubtitleTrack t, int? index) => trackLabel(
+    t.title,
+    t.language,
+    '字幕 ${index == null ? t.id : index + 1}',
+  );
 }

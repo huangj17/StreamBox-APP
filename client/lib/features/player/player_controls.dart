@@ -268,6 +268,11 @@ extension _PlayerControls on _PlayerScreenState {
         _subtitle == null || _subtitle!.isAuto ? '字幕' : _subtitle!.label,
         _openSubtitles,
       ),
+      'danmaku' => button(
+        danmakuIcon(_danmaku.settings.enabled),
+        '弹幕',
+        _openDanmaku,
+      ),
       'settings' => button(Icons.tune_rounded, '设置', _openSettings),
       _ => round(
         _isFullscreen
@@ -288,6 +293,7 @@ extension _PlayerControls on _PlayerScreenState {
       'sources',
       'quality',
       'subtitles',
+      'danmaku',
       'settings',
     };
     final ids = _actionIds;

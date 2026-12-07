@@ -90,6 +90,38 @@ void main() {
         isTrue,
       );
     });
+
+    test('时钟第一次推进就算已动，确认仍要等第二次推进', () {
+      final evidence = PlaybackProgressEvidence()..arm(Duration.zero);
+
+      expect(evidence.observe(Duration.zero), isFalse);
+      expect(evidence.hasMoved, isFalse, reason: '基线本身不算推进');
+      expect(evidence.observe(const Duration(milliseconds: 250)), isFalse);
+      expect(evidence.hasMoved, isTrue);
+      expect(evidence.isArmed, isTrue, reason: '卡死检测还没确认');
+      expect(evidence.observe(const Duration(milliseconds: 500)), isTrue);
+      expect(evidence.hasMoved, isFalse);
+    });
+
+    test('大幅跳变和续播 seek 不算已动，重新等待推进', () {
+      final evidence = PlaybackProgressEvidence()..arm(Duration.zero);
+
+      evidence.observe(Duration.zero);
+      evidence.observe(const Duration(seconds: 8));
+      expect(evidence.hasMoved, isFalse);
+
+      evidence.observe(const Duration(seconds: 8, milliseconds: 250));
+      expect(evidence.hasMoved, isTrue);
+      evidence.expect(const Duration(minutes: 20));
+      expect(evidence.hasMoved, isFalse, reason: 'seek 后要重新等时钟推进');
+      evidence.observe(const Duration(minutes: 20));
+      expect(evidence.hasMoved, isFalse);
+      evidence.observe(const Duration(minutes: 20, milliseconds: 250));
+      expect(evidence.hasMoved, isTrue);
+
+      evidence.arm(Duration.zero);
+      expect(evidence.hasMoved, isFalse);
+    });
   });
 
   group('PlaybackProgressState', () {

@@ -8,6 +8,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:streambox/core/theme/app_theme.dart';
+import 'package:streambox/data/danmaku/danmaku_api.dart';
+import 'package:streambox/data/local/danmaku_settings.dart';
 import 'package:streambox/data/local/history_storage.dart';
 import 'package:streambox/data/local/player_settings_storage.dart';
 import 'package:streambox/data/models/cms_video_detail.dart';
@@ -20,6 +22,7 @@ import 'package:streambox/data/models/watch_history.dart';
 import 'package:streambox/data/sources/cms_api.dart';
 import 'package:streambox/features/detail/providers/cross_site_provider.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/player/danmaku/danmaku_layer.dart';
 import 'package:streambox/features/player/engine/video_engine.dart';
 import 'package:streambox/features/player/engine/video_engine_factory.dart';
 import 'package:streambox/features/player/player_screen.dart';
@@ -905,6 +908,101 @@ void main() {
     expect(find.text('字幕 自动'), findsOneWidget);
   });
 
+  testWidgets('多音轨时播放设置里出现音轨：焦点在当前音轨，选中后切换并提示', (tester) async {
+    await pumpPlayer(tester);
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(
+      find.byKey(const ValueKey('setting-audio')),
+      findsNothing,
+      reason: '只有一条音轨（或引擎没报）时不显示入口',
+    );
+    await key(tester, LogicalKeyboardKey.escape);
+
+    const mandarin = AudioChoice(id: 'a1', label: '国语', detail: 'AAC · 立体声');
+    const cantonese = AudioChoice(
+      id: 'a2',
+      label: '粤语',
+      detail: 'AC3 · 5.1 声道',
+    );
+    engine.audios.add(const [mandarin, cantonese]);
+    engine.currentAudio.add(mandarin);
+    await settle(tester);
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(find.byKey(const ValueKey('setting-audio')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('setting-audio')));
+    await settle(tester);
+    expect(drawer('音轨'), findsOneWidget);
+    expect(focus(), 'playerAudio:a1');
+    expect(find.text('AC3 · 5.1 声道'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'playerAudio:a2');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(engine.audioCalls, [cantonese]);
+    expect(find.text('音轨 粤语'), findsOneWidget);
+    expect(drawer('音轨'), findsNothing);
+
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(find.text('粤语'), findsOneWidget, reason: '播放设置里显示当前音轨');
+    await key(tester, LogicalKeyboardKey.escape);
+  });
+
+  testWidgets('填了弹幕服务器：按片名集数找弹幕，控件行进弹幕抽屉，开关和显示方式立即生效', (tester) async {
+    final danmaku = DanmakuSettings.memory()..serverUrl = 'http://nas:9321';
+    final api = _DanmakuApi();
+    await pumpPlayer(
+      tester,
+      episode: 1,
+      overrides: [
+        danmakuSettingsProvider.overrideWith((_) => danmaku),
+        danmakuApiProvider.overrideWithValue(api),
+      ],
+    );
+    expect(api.queries.single.title, '测试影片：这是一个较长的名字');
+    expect(api.queries.single.episode, 2);
+    expect(find.byType(DanmakuLayer), findsOneWidget);
+
+    await focusAction(tester, 'danmaku');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(drawer('弹幕'), findsOneWidget);
+    expect(focus(), 'danmaku:toggle');
+    expect(find.text('2 条'), findsOneWidget);
+    for (var i = 0; i < 3 && focus() != 'danmaku:area'; i++) {
+      await key(tester, LogicalKeyboardKey.arrowDown);
+    }
+    expect(focus(), 'danmaku:area');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(danmaku.area, 0.75);
+    expect(find.text('3/4 屏'), findsOneWidget);
+    expect(drawer('弹幕'), findsOneWidget, reason: '调显示方式不关抽屉');
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(drawer('弹幕'), findsNothing);
+
+    // 换一集：按新的集数找
+    await key(tester, LogicalKeyboardKey.mediaTrackNext);
+    expect(api.queries.last.episode, 3);
+
+    // 播放设置里也有弹幕，进去关掉
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(find.byKey(const ValueKey('setting-danmaku')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('setting-danmaku')));
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('danmaku-toggle')));
+    await settle(tester);
+    expect(danmaku.enabled, isFalse);
+    expect(find.byKey(const ValueKey('danmaku-area')), findsNothing);
+    await key(tester, LogicalKeyboardKey.escape);
+    await key(tester, LogicalKeyboardKey.escape);
+  });
+
+  testWidgets('没填弹幕服务器时没有弹幕入口', (tester) async {
+    await pumpPlayer(tester);
+    expect(find.byKey(const ValueKey('player-danmaku')), findsNothing);
+    expect(find.byType(DanmakuLayer), findsNothing);
+    await key(tester, LogicalKeyboardKey.contextMenu);
+    expect(find.byKey(const ValueKey('setting-danmaku')), findsNothing);
+    await key(tester, LogicalKeyboardKey.escape);
+  });
+
   testWidgets('选集抽屉定位第88集，每段 30 集，跨段导航到尾集，选中后恢复焦点', (tester) async {
     await pumpPlayer(tester, count: 100, episode: 87);
     await focusAction(tester, 'episodes');
@@ -1250,8 +1348,11 @@ class _History extends HistoryStorage {
   Future<void> save(WatchHistory history) async => saved.add(history);
 }
 
-class _Engine implements VideoEngine {
+class _Engine implements VideoEngine, AudioTrackControl {
   Completer<void>? pendingOpen;
+  final audios = StreamController<List<AudioChoice>>.broadcast();
+  final currentAudio = StreamController<AudioChoice?>.broadcast();
+  final audioCalls = <AudioChoice>[];
   final position = StreamController<Duration>.broadcast();
   final duration = StreamController<Duration>.broadcast();
   final buffering = StreamController<bool>.broadcast();
@@ -1292,7 +1393,11 @@ class _Engine implements VideoEngine {
   }
 
   @override
-  Future<void> open(String url, {Map<String, String>? headers}) async {
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  }) async {
     opens.add(url);
     final pending = pendingOpen;
     pendingOpen = null;
@@ -1343,6 +1448,16 @@ class _Engine implements VideoEngine {
   }
 
   @override
+  Stream<List<AudioChoice>> get audioTracksStream => audios.stream;
+  @override
+  Stream<AudioChoice?> get currentAudioStream => currentAudio.stream;
+  @override
+  Future<void> setAudioTrack(AudioChoice a) async {
+    audioCalls.add(a);
+    currentAudio.add(a);
+  }
+
+  @override
   Future<void> dispose() async {
     await Future.wait([
       position.close(),
@@ -1353,6 +1468,8 @@ class _Engine implements VideoEngine {
       qualities.close(),
       subtitles.close(),
       currentSubtitle.close(),
+      audios.close(),
+      currentAudio.close(),
     ]);
   }
 }
@@ -1421,4 +1538,38 @@ class _CrossApi extends CmsApi {
         '$name\$https://other.example/${name.replaceAll(RegExp(r'\D'), '')}.m3u8',
     ].join('#'),
   );
+}
+
+/// 假的弹幕服务器：每集两条弹幕
+class _DanmakuApi extends DanmakuApi {
+  _DanmakuApi() : super(DanmakuServer.parse('http://nas:9321')!);
+
+  final queries = <DanmakuQuery>[];
+
+  @override
+  Future<DanmakuResult?> find(DanmakuQuery q, {bool refresh = false}) async {
+    queries.add(q);
+    const white = Color(0xFFFFFFFF);
+    return DanmakuResult(
+      DanmakuMatch(
+        episodeId: '${q.episode}',
+        animeTitle: q.title,
+        episodeTitle: '第${q.episode}集',
+      ),
+      const [
+        DanmakuComment(
+          time: 0.2,
+          text: '前方高能',
+          mode: DanmakuMode.scroll,
+          color: white,
+        ),
+        DanmakuComment(
+          time: 1,
+          text: '好看',
+          mode: DanmakuMode.top,
+          color: white,
+        ),
+      ],
+    );
+  }
 }

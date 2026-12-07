@@ -51,14 +51,20 @@ class PlaybackProgressEvidence {
   Duration? _expectedPosition;
   Duration? _baseline;
   int _continuousAdvances = 0;
+  bool _moved = false;
 
   bool get isArmed => _armed;
+
+  /// 播放时钟已从基线往前走过一次：画面基本已在输出，界面可以先撤掉加载
+  /// 提示。卡死检测和线路结果仍要等 [observe] 返回 true 才算确认。
+  bool get hasMoved => _moved;
 
   void arm(Duration expectedPosition) {
     _armed = true;
     _expectedPosition = expectedPosition;
     _baseline = null;
     _continuousAdvances = 0;
+    _moved = false;
   }
 
   void expect(Duration position) {
@@ -66,6 +72,7 @@ class PlaybackProgressEvidence {
     _expectedPosition = position;
     _baseline = null;
     _continuousAdvances = 0;
+    _moved = false;
   }
 
   bool observe(Duration position) {
@@ -91,6 +98,7 @@ class PlaybackProgressEvidence {
         advance <= const Duration(seconds: 2)) {
       _baseline = position;
       _continuousAdvances++;
+      _moved = true;
       if (_continuousAdvances >= 2) {
         disarm();
         return true;
@@ -109,6 +117,7 @@ class PlaybackProgressEvidence {
     _expectedPosition = null;
     _baseline = null;
     _continuousAdvances = 0;
+    _moved = false;
   }
 }
 

@@ -6,7 +6,9 @@ import 'package:video_player/video_player.dart';
 
 import '../../../core/network/bounded_response.dart';
 import '../player_buffering.dart';
+import 'native_subtitles.dart';
 import 'playback_target.dart';
+import 'subtitle_cue_view.dart';
 import 'video_engine.dart';
 
 /// 移动/TV 端播放引擎：基于 video_player
@@ -19,10 +21,17 @@ import 'video_engine.dart';
 /// `#EXT-X-STREAM-INF` 得到画质列表（同时记录每个档位的 sub-playlist URL）。
 /// video_player 没有轨道选择 API，手动切画质通过 reopen sub-playlist URL
 /// 实现（保留播放位置 + 播放状态）。
-class NativeEngine implements VideoEngine {
-  NativeEngine({this.target = const PlaybackTarget.public()});
+///
+/// 内嵌字幕：video_player 同样没有文本轨 API，由 [NativeSubtitles] 通过自己的
+/// 平台通道选轨、取字幕，[SubtitleCueView] 画在画面上。
+class NativeEngine implements VideoEngine, AudioTrackControl {
+  NativeEngine({
+    this.target = const PlaybackTarget.public(),
+    NativeSubtitles? subtitles,
+  }) : _subtitles = subtitles ?? NativeSubtitles();
 
   final PlaybackTarget target;
+  final NativeSubtitles _subtitles;
   VideoPlayerController? _controller;
   Timer? _posTimer;
   // ExoPlayer/AVPlayer 有内部重试机制，瞬态错误（网络抖动、HLS master 首次
@@ -62,6 +71,11 @@ class NativeEngine implements VideoEngine {
   final _errorCtrl = StreamController<String>.broadcast();
   final _qualitiesCtrl = StreamController<List<VideoQuality>>.broadcast();
   final _currentQualityCtrl = StreamController<VideoQuality>.broadcast();
+  final _audioTracksCtrl = StreamController<List<AudioChoice>>.broadcast();
+  final _currentAudioCtrl = StreamController<AudioChoice?>.broadcast();
+
+  // 用户选过的音轨：切画质重开地址后再选回来
+  String? _audioId;
 
   // Widget 重建触发器（controller 切换时通知）
   final _controllerNotifier = ValueNotifier<VideoPlayerController?>(null);
@@ -94,7 +108,11 @@ class NativeEngine implements VideoEngine {
   Stream<VideoQuality> get currentQualityStream => _currentQualityCtrl.stream;
 
   @override
-  Future<void> open(String url, {Map<String, String>? headers}) async {
+  Future<void> open(
+    String url, {
+    Map<String, String>? headers,
+    Duration start = Duration.zero,
+  }) async {
     url = target.require(url, headers: headers).toString();
     final generation = ++_openGeneration;
     _masterUrl = url;
@@ -104,13 +122,21 @@ class NativeEngine implements VideoEngine {
     _desiredPlaying = true;
     _qualitiesCtrl.add(const []);
     _currentQualityCtrl.add(const VideoQuality.auto());
+    _audioId = null;
+    _audioTracksCtrl.add(const []);
+    _subtitles.reset();
 
     // 异步嗅探 HLS 画质列表（不阻塞播放）
     if (!target.isPrivate) {
       unawaited(_probeQualities(url, generation, _masterHeaders));
     }
 
-    await _openUrl(url, generation: generation, headers: _masterHeaders);
+    await _openUrl(
+      url,
+      generation: generation,
+      headers: _masterHeaders,
+      resumePosition: start,
+    );
   }
 
   /// 内部：打开指定 URL（切画质时复用），保留当前位置 + 播放状态
@@ -185,6 +211,10 @@ class NativeEngine implements VideoEngine {
     }
 
     _startPositionTimer();
+    unawaited(_loadAudioTracks(controller, generation));
+    // video_player 只在测试里公开 playerId；字幕通道要用它在原生侧找到同一个播放器。
+    // ignore: invalid_use_of_visible_for_testing_member
+    unawaited(_subtitles.attach(controller.playerId));
 
     try {
       if (_desiredPlaying) {
@@ -194,6 +224,46 @@ class NativeEngine implements VideoEngine {
       if (!_disposed && generation == _openGeneration) {
         _errorCtrl.add(target.errorMessage(e.toString()));
       }
+    }
+  }
+
+  bool _stale(VideoPlayerController c, int generation) =>
+      _disposed || generation != _openGeneration || !identical(_controller, c);
+
+  /// ExoPlayer / AVPlayer 打开文件后就知道有哪些音轨；没有变化通知，选完再读一次。
+  Future<void> _loadAudioTracks(
+    VideoPlayerController c,
+    int generation, {
+    bool restore = true,
+  }) async {
+    try {
+      if (!c.isAudioTrackSupportAvailable()) return;
+      var tracks = await c.getAudioTracks();
+      if (_stale(c, generation)) return;
+      final wanted = _audioId;
+      if (restore &&
+          wanted != null &&
+          tracks.any((t) => t.id == wanted && !t.isSelected)) {
+        await c.selectAudioTrack(wanted);
+        tracks = await c.getAudioTracks();
+        if (_stale(c, generation)) return;
+      }
+      final choices = [
+        for (final (i, t) in tracks.indexed)
+          AudioChoice(
+            id: t.id,
+            label: trackLabel(t.label, t.language, '音轨 ${i + 1}'),
+            detail: audioDetail(t.codec, t.channelCount),
+          ),
+      ];
+      // 只有一条音轨时没得选，播放器隐藏入口
+      _audioTracksCtrl.add(choices.length > 1 ? choices : const []);
+      final selected = tracks.where((t) => t.isSelected).firstOrNull;
+      _currentAudioCtrl.add(
+        choices.where((a) => a.id == selected?.id).firstOrNull,
+      );
+    } catch (error) {
+      debugPrint('读取音轨失败: $error');
     }
   }
 
@@ -296,6 +366,8 @@ class NativeEngine implements VideoEngine {
     _controllerNotifier.value = null;
     if (old != null) {
       old.removeListener(_onControllerChanged);
+      // 原生播放器还在时先拆字幕会话
+      await _subtitles.detach();
       await old.dispose();
     }
   }
@@ -448,15 +520,29 @@ class NativeEngine implements VideoEngine {
     await _controller?.setVolume(_volume);
   }
 
-  // video_player 不能选内嵌字幕轨：字幕入口隐藏
   @override
-  Stream<List<SubtitleChoice>> get subtitlesStream => const Stream.empty();
+  Stream<List<AudioChoice>> get audioTracksStream => _audioTracksCtrl.stream;
 
   @override
-  Stream<SubtitleChoice?> get currentSubtitleStream => const Stream.empty();
+  Stream<AudioChoice?> get currentAudioStream => _currentAudioCtrl.stream;
 
   @override
-  Future<void> setSubtitle(SubtitleChoice? s) async {}
+  Future<void> setAudioTrack(AudioChoice a) async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return;
+    _audioId = a.id;
+    await c.selectAudioTrack(a.id);
+    await _loadAudioTracks(c, _openGeneration, restore: false);
+  }
+
+  @override
+  Stream<List<SubtitleChoice>> get subtitlesStream => _subtitles.tracks;
+
+  @override
+  Stream<SubtitleChoice?> get currentSubtitleStream => _subtitles.current;
+
+  @override
+  Future<void> setSubtitle(SubtitleChoice? s) => _subtitles.select(s);
 
   @override
   Future<void> setQuality(VideoQuality q) async {
@@ -497,7 +583,13 @@ class NativeEngine implements VideoEngine {
             return Center(
               child: AspectRatio(
                 aspectRatio: c.value.aspectRatio,
-                child: VideoPlayer(c),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    VideoPlayer(c),
+                    SubtitleCueView(cues: _subtitles.cues),
+                  ],
+                ),
               ),
             );
           },
@@ -511,6 +603,7 @@ class NativeEngine implements VideoEngine {
     _disposed = true;
     _openGeneration++;
     await _disposeController();
+    await _subtitles.dispose();
     _controllerNotifier.dispose();
     await _positionCtrl.close();
     await _durationCtrl.close();
@@ -521,5 +614,7 @@ class NativeEngine implements VideoEngine {
     await _errorCtrl.close();
     await _qualitiesCtrl.close();
     await _currentQualityCtrl.close();
+    await _audioTracksCtrl.close();
+    await _currentAudioCtrl.close();
   }
 }

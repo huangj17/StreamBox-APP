@@ -12,7 +12,9 @@ import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import com.streambox.streambox.player.NativeSubtitlePlugin
 import com.streambox.streambox.update.AppUpdateInstaller
+import io.flutter.plugins.videoplayer.VideoPlayerPlugin
 
 class MainActivity : FlutterActivity() {
     private var updates: AppUpdateInstaller? = null
@@ -24,6 +26,12 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         if (!flutterEngine.plugins.has(com.streambox.streambox.spider.AndroidSpiderPlugin::class.java)) {
             flutterEngine.plugins.add(com.streambox.streambox.spider.AndroidSpiderPlugin())
+        }
+        // 内嵌字幕：要用 video_player 插件里的 ExoPlayer，所以在生成的插件注册之后再加
+        if (!flutterEngine.plugins.has(NativeSubtitlePlugin::class.java)) {
+            flutterEngine.plugins.add(
+                NativeSubtitlePlugin { flutterEngine.plugins.get(VideoPlayerPlugin::class.java) as? VideoPlayerPlugin },
+            )
         }
 
         updates?.close()

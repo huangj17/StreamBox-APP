@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/local/danmaku_settings.dart';
 import 'package:streambox/features/shared/phone_input_sheet.dart';
 import 'package:streambox/data/lan/phone_input_server.dart';
 import 'package:go_router/go_router.dart';
@@ -316,8 +317,11 @@ void main() {
     expect(focus(), 'skip-intro-toggle');
     await key(tester, LogicalKeyboardKey.select);
     expect(playerSettings.skipIntro, isFalse);
-    // 「直播」分组：上键换台方向
+    // 「弹幕」分组
     await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'danmaku-server');
+    // 「直播」分组：上键换台方向
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'live-up-row');
     expect(focus(), 'live-up-row');
     expect(find.text('上一台'), findsOneWidget);
     await key(tester, LogicalKeyboardKey.select);
@@ -394,6 +398,44 @@ void main() {
     await key(tester, LogicalKeyboardKey.select);
     expect(focus(), 'tmdb-key');
     expect(find.text('已填写 · 尾号 1234'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: 弹幕服务器在浮层里填写，上下键在输入框之间走，完成后回到这一行', (tester) async {
+    await pumpPage(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'danmaku-server');
+    expect(find.text('未设置 · 私人服务器装了弹幕插件时不用填'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'danmaku-url-input');
+    await tester.enterText(
+      find.byType(TextField).first,
+      '192.168.1.10:9321/87654321',
+    );
+    await tester.pumpAndSettle();
+    final page = find.byType(SettingsScreen);
+    final danmaku = ProviderScope.containerOf(
+      tester.element(page),
+    ).read(danmakuSettingsProvider);
+    expect(
+      danmaku.server!.base.toString(),
+      'http://192.168.1.10:9321/87654321',
+    );
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'danmaku-appid-input');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'danmaku-secret-input');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'danmaku-done');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'danmaku-server');
+    // 只显示主机和端口，不把地址里的 TOKEN 露出来
+    expect(find.text('192.168.1.10:9321'), findsOneWidget);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'danmaku-toggle');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(danmaku.enabled, isFalse);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
