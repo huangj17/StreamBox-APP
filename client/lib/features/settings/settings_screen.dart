@@ -23,6 +23,7 @@ import '../../ui/overlays.dart';
 import '../../ui/shell.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart';
+import '../live/live_subscriptions_screen.dart';
 import '../source/source_tabs_panel.dart';
 import '../update/app_update_controller.dart';
 import '../update/app_update_widgets.dart';
@@ -57,6 +58,8 @@ enum _Section {
     Icons.link_rounded,
     Color(0xFF4B8DFF),
   ),
+  // 直播源和点播片源分开管理：换点播片源不影响直播
+  live('直播源', 'M3U 直播订阅，和点播片源分开', Icons.live_tv_rounded, Color(0xFFF2557A)),
   player(
     '播放',
     '硬件解码、默认播放速度',
@@ -523,6 +526,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       entryFocusNode: _sourceEntry,
       preferPrivate: _preferPrivate,
     ),
+    _Section.live => const LiveSourcesPanel(embedded: true),
     _Section.player => const _PlayerPanel(),
     _Section.look => const _LookPanel(),
     _Section.cover => const _CoverPanel(),

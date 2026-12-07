@@ -27,7 +27,7 @@ const _publicTab = '';
 ///
 /// 正在使用的配置源在分页上带一个小圆点。使用私人服务器时公共片源保持休眠
 /// （不读取配置目录、不检测片源），这时「公共片源」分页只提供「切回公共片源」。
-/// 直播源不在这里：它在直播页自己管理，不跟着点播片源切换。
+/// 直播源不在这里：设置 › 直播源和直播页的「直播设置」单独管理，不跟着点播片源切换。
 ///
 /// 焦点：请求 [entryFocusNode] 会落在当前分页上；分页上停留 400ms 或按 OK 切换。
 class SourceTabsPanel extends ConsumerStatefulWidget {
@@ -334,7 +334,7 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
         children: [
           const SetHeader(
             title: '配置源',
-            lead: 'CMS 和 TVBox 在「公共片源」里，每个私人服务器一个分页。',
+            lead: 'CMS 和 TVBox 在「公共片源」里，每个私人服务器一个分页。直播源在「直播源」里单独管理。',
           ),
           bar,
           const SizedBox(height: 30),

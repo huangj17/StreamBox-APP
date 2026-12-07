@@ -23,6 +23,7 @@ import 'package:streambox/data/models/source_health.dart';
 import 'package:streambox/data/sources/source_health_checker.dart';
 import 'package:streambox/data/sources/source_parser.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/live/providers/live_provider.dart';
 import 'package:streambox/features/settings/settings_screen.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/features/source/providers/source_provider.dart';
@@ -33,6 +34,7 @@ import 'package:streambox/ui/overlays.dart';
 import 'package:streambox/ui/root.dart';
 import 'package:streambox/ui/shell.dart';
 
+import 'support/fake_live.dart';
 import 'support/fake_phone.dart';
 import 'support/sb_harness.dart';
 
@@ -68,6 +70,8 @@ void main() {
   FakePhoneSession? phone;
   late _Health health;
   late Dio dio;
+  late FakeLiveStorage liveStorage;
+  late FakeLiveRepository liveRepository;
 
   setUp(() async {
     temp = await Directory.systemTemp.createTemp('settings-tv-');
@@ -96,6 +100,9 @@ void main() {
     );
     health = _Health()
       ..update({for (final site in _sites) site.api: SourceHealth.available()});
+    liveStorage = FakeLiveStorage();
+    liveRepository = FakeLiveRepository()
+      ..catalogResponse = (() async => liveTestCatalog());
   });
 
   tearDown(() async {
@@ -112,6 +119,8 @@ void main() {
     sourceLibraryProvider.overrideWith((ref) => library),
     sourceHealthProvider.overrideWith((ref) => health),
     coverResolverProvider.overrideWithValue(SbNoCover()),
+    liveStorageProvider.overrideWithValue(liveStorage),
+    liveRepositoryProvider.overrideWithValue(liveRepository),
     phoneInputStarterProvider.overrideWithValue(
       (kind) async => phone = FakePhoneSession(kind),
     ),
@@ -219,13 +228,19 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     // 还没停够：内容不变
-    expect(focus(), 'settings-nav-player');
+    expect(focus(), 'settings-nav-live');
     expect(find.text('首页片源'), findsOneWidget);
-    expect(find.text('硬件解码'), findsNothing);
+    expect(find.text('添加订阅'), findsNothing);
+    await dwell(tester);
+    expect(focus(), 'settings-nav-live');
+    expect(find.text('添加订阅'), findsOneWidget);
+    expect(find.text('首页片源'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
     await dwell(tester);
     expect(focus(), 'settings-nav-player');
     expect(find.text('硬件解码'), findsOneWidget);
-    expect(find.text('首页片源'), findsNothing);
+    expect(find.text('添加订阅'), findsNothing);
     // 快速划过的分区不会切换
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump(const Duration(milliseconds: 100));
@@ -246,6 +261,7 @@ void main() {
 
   testWidgets('TV: 左右键在两栏之间移动，回到内容时恢复上次位置', (tester) async {
     await pumpPage(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
     await key(tester, LogicalKeyboardKey.arrowDown);
     // OK 立即切换分区
     await key(tester, LogicalKeyboardKey.select);
@@ -273,9 +289,32 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('TV: 直播源单独一个分区，在设置里切换订阅不离开设置', (tester) async {
+    await pumpPage(tester);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-live');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'live:add');
+    // 设置里没有「返回直播」；订阅来自直播源（打开时同步一次直播配置）
+    expect(find.text('返回直播'), findsNothing);
+    expect(liveRepository.catalogTokens, hasLength(1));
+    expect(find.text(liveTestRecommendation.name), findsOneWidget);
+    expect(liveStorage.selection, liveTestSubscriptions.first.url);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'live:use:0');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(liveStorage.selection, liveTestRecommendation.url);
+    // 只切换订阅，留在设置里
+    expect(find.byType(SettingsScreen), findsOneWidget);
+    expect(focus(), 'live:use:0');
+    expect(find.text('当前订阅'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'settings-nav-live');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('TV: 播放分区的开关和默认速度立即保存', (tester) async {
     await pumpPage(tester);
-    await key(tester, LogicalKeyboardKey.arrowDown);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-player');
     await key(tester, LogicalKeyboardKey.arrowRight);
     expect(focus(), 'hwdec-toggle');
     expect(playerSettings.hardwareDecode, isTrue);
@@ -305,7 +344,7 @@ void main() {
 
   testWidgets('TV: 自动下一集、跳过片头和直播上键换台立即保存', (tester) async {
     await pumpPage(tester);
-    await key(tester, LogicalKeyboardKey.arrowDown);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-player');
     await key(tester, LogicalKeyboardKey.arrowRight);
     expect(focus(), 'hwdec-toggle');
     await moveTo(tester, LogicalKeyboardKey.arrowDown, 'auto-next-toggle');
@@ -404,7 +443,7 @@ void main() {
 
   testWidgets('TV: 弹幕服务器在浮层里填写，上下键在输入框之间走，完成后回到这一行', (tester) async {
     await pumpPage(tester);
-    await key(tester, LogicalKeyboardKey.arrowDown);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-player');
     await key(tester, LogicalKeyboardKey.arrowRight);
     await moveTo(tester, LogicalKeyboardKey.arrowDown, 'danmaku-server');
     expect(find.text('未设置 · 私人服务器装了弹幕插件时不用填'), findsOneWidget);
@@ -840,7 +879,7 @@ void main() {
       await key(tester, LogicalKeyboardKey.arrowLeft);
       expect(focus(), 'settings-nav-source');
       await key(tester, LogicalKeyboardKey.arrowDown);
-      expect(focus(), 'settings-nav-player');
+      expect(focus(), 'settings-nav-live');
       await key(tester, LogicalKeyboardKey.arrowUp);
       await key(tester, LogicalKeyboardKey.arrowRight);
       await key(tester, LogicalKeyboardKey.escape);

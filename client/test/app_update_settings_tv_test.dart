@@ -11,6 +11,7 @@ import 'package:streambox/data/local/app_settings_storage.dart';
 import 'package:streambox/data/local/player_settings_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/live/providers/live_provider.dart';
 import 'package:streambox/features/source/providers/source_provider.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/data/sources/source_parser.dart';
@@ -19,6 +20,7 @@ import 'package:streambox/features/update/app_update_controller.dart';
 import 'package:streambox/features/update/app_update_widgets.dart';
 
 import 'support/fake_app_updates.dart';
+import 'support/fake_live.dart';
 import 'support/sb_harness.dart';
 
 void main() {
@@ -62,6 +64,9 @@ void main() {
             appUpdateRepositoryProvider.overrideWithValue(repository),
             appSettingsStorageProvider.overrideWithValue(appSettings),
             playerSettingsStorageProvider.overrideWithValue(playerSettings),
+            // 左栏一路往下会经过「直播源」分区
+            liveStorageProvider.overrideWithValue(FakeLiveStorage()),
+            liveRepositoryProvider.overrideWithValue(FakeLiveRepository()),
             ...sbTestOverrides(),
           ],
           child: sbTestApp(home: const SettingsScreen()),

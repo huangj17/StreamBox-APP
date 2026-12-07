@@ -12,20 +12,70 @@ import '../../ui/design_canvas.dart';
 import '../../ui/glass.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
+import '../settings/settings_kit.dart';
 import 'live_widgets.dart';
 import 'providers/live_provider.dart';
 
-/// 直播设置（推入页面）：添加、切换、刷新、移除 M3U 订阅，更新服务器下发的
-/// 直播配置。visionOS 式的深色玻璃窗口，返回键回到直播。
-class LiveSubscriptionsScreen extends ConsumerStatefulWidget {
+/// 直播设置（推入页面）：直播页上的「直播设置」。visionOS 式的深色玻璃窗口，
+/// 里面是 [LiveSourcesPanel]；「使用」一个订阅后、或按返回键，回到直播。
+class LiveSubscriptionsScreen extends StatelessWidget {
   const LiveSubscriptionsScreen({super.key});
+
   @override
-  ConsumerState<LiveSubscriptionsScreen> createState() =>
-      _LiveSubscriptionsScreenState();
+  Widget build(BuildContext context) {
+    final design = context.design;
+    final compact = design.compact;
+    final side = compact ? 24.0 : SbSize.safeX;
+    final width = (design.size.width - side * 2).clamp(0, 1500).toDouble();
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      body: Padding(
+        padding: EdgeInsets.fromLTRB(
+          0,
+          compact ? 24 : SbSize.safeY + 6,
+          0,
+          compact ? 24 : 60,
+        ),
+        child: Center(
+          child: Glass(
+            width: width,
+            height: double.infinity,
+            dark: true,
+            radius: compact ? 36 : 52,
+            child: SingleChildScrollView(
+              clipBehavior: Clip.hardEdge,
+              padding: EdgeInsets.fromLTRB(
+                compact ? 28 : 56,
+                compact ? 32 : 44,
+                compact ? 28 : 56,
+                compact ? 60 : 120,
+              ),
+              child: const LiveSourcesPanel(),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
-class _LiveSubscriptionsScreenState
-    extends ConsumerState<LiveSubscriptionsScreen> {
+/// 直播源：添加、切换、刷新、移除 M3U 订阅，更新服务器下发的直播配置。
+///
+/// 直播源和点播片源（公共片源、WebDAV / Emby / Jellyfin）分开，换点播片源不影响
+/// 这里。两个入口共用这一块：
+/// - 直播页的「直播设置」（[LiveSubscriptionsScreen]）：「使用」切换后回到直播。
+/// - 设置 › 直播源（[embedded]）：设置分区的内容，「使用」只切换订阅、留在原地；
+///   没有「返回直播」，焦点由设置页带进来（不自动聚焦）。
+class LiveSourcesPanel extends ConsumerStatefulWidget {
+  const LiveSourcesPanel({super.key, this.embedded = false});
+
+  final bool embedded;
+
+  @override
+  ConsumerState<LiveSourcesPanel> createState() => _LiveSourcesPanelState();
+}
+
+class _LiveSourcesPanelState extends ConsumerState<LiveSourcesPanel> {
   final _addFocus = FocusNode(debugLabel: 'live:add');
   final _catalogFocus = FocusNode(debugLabel: 'live:catalogRefresh');
   bool _adding = false;
@@ -90,11 +140,18 @@ class _LiveSubscriptionsScreenState
     if (mounted) _addFocus.requestFocus();
   }
 
-  /// 使用这个订阅并回到直播。把地址交还给直播页：切换是异步的，直播页等
-  /// 选中的订阅真正生效后再继续播放。
-  void _use(String url) {
-    unawaited(ref.read(liveProvider.notifier).select(url));
-    _leave(url);
+  /// 使用这个订阅。直播页进来的：把地址交还给直播页并回去（切换是异步的，
+  /// 直播页等选中的订阅真正生效后再继续播放）。设置里：只切换，留在原地。
+  void _use(LiveSubscription item) {
+    final live = ref.read(liveProvider.notifier);
+    if (!widget.embedded) {
+      unawaited(live.select(item.url));
+      _leave(item.url);
+      return;
+    }
+    if (ref.read(liveProvider).selectedUrl == item.url) return;
+    unawaited(live.select(item.url));
+    SbToast.show('直播改用“${item.name}”');
   }
 
   /// 回到直播（直接打开本页时没有上一页，切到直播页）
@@ -131,160 +188,133 @@ class _LiveSubscriptionsScreenState
         }
       });
     });
-    final design = context.design;
-    final compact = design.compact;
-    final side = compact ? 24.0 : SbSize.safeX;
-    final width = (design.size.width - side * 2).clamp(0, 1500).toDouble();
+    final embedded = widget.embedded;
+    final compact = context.design.compact;
     final status = state.catalogLoading
         ? '正在同步服务器直播订阅…'
         : state.catalogError ??
               (state.catalogSyncedAt == null
                   ? '尚未获取服务器直播配置'
                   : '直播配置已同步 · 自定义订阅单独保留');
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      body: Padding(
-        padding: EdgeInsets.fromLTRB(
-          0,
-          compact ? 24 : SbSize.safeY + 6,
-          0,
-          compact ? 24 : 60,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (embedded)
+          const SetHeader(
+            title: '直播源',
+            lead:
+                '直播频道来自这里的 M3U 订阅，和首页、片库用的点播片源分开：'
+                '点播换成 Emby 等私人服务器也照常能看直播。IPv6 频道需要当前网络支持 IPv6。',
+          )
+        else ...[
+          Text('直播设置', style: SbText.h1),
+          const SizedBox(height: 8),
+          Text('支持 M3U 频道列表订阅。IPv6 频道需要当前网络支持 IPv6。', style: SbText.body),
+          const SizedBox(height: 28),
+        ],
+        Wrap(
+          spacing: 18,
+          runSpacing: 18,
+          children: [
+            SbButton(
+              label: _adding ? '正在添加' : '添加订阅',
+              icon: Icons.add_rounded,
+              primary: true,
+              autofocus: !embedded,
+              over: GlassOver.content,
+              focusNode: _addFocus,
+              onPressed: _add,
+            ),
+            if (!embedded)
+              SbButton(
+                label: '返回直播',
+                icon: Icons.chevron_left_rounded,
+                over: GlassOver.content,
+                onPressed: () => _leave(),
+              ),
+            SbButton(
+              label: state.catalogLoading ? '正在更新配置' : '更新直播配置',
+              icon: Icons.sync_rounded,
+              over: GlassOver.content,
+              focusNode: _catalogFocus,
+              onPressed: () => unawaited(
+                ref.read(liveProvider.notifier).syncCatalog(force: true),
+              ),
+            ),
+            if (state.hiddenOfficialCount > 0)
+              SbButton(
+                label: '恢复预置订阅',
+                icon: Icons.restore_rounded,
+                over: GlassOver.content,
+                onPressed: () {
+                  _catalogFocus.requestFocus();
+                  unawaited(ref.read(liveProvider.notifier).restoreOfficial());
+                },
+              ),
+          ],
         ),
-        child: Center(
-          child: Glass(
-            width: width,
-            height: double.infinity,
-            dark: true,
-            radius: compact ? 36 : 52,
-            child: SingleChildScrollView(
-              clipBehavior: Clip.hardEdge,
-              padding: EdgeInsets.fromLTRB(
-                compact ? 28 : 56,
-                compact ? 32 : 44,
-                compact ? 28 : 56,
-                compact ? 60 : 120,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text('直播设置', style: SbText.h1),
-                  const SizedBox(height: 8),
-                  Text(
-                    '支持 M3U 频道列表订阅。IPv6 频道需要当前网络支持 IPv6。',
-                    style: SbText.body,
-                  ),
-                  const SizedBox(height: 28),
-                  Wrap(
-                    spacing: 18,
-                    runSpacing: 18,
-                    children: [
-                      SbButton(
-                        label: _adding ? '正在添加' : '添加订阅',
-                        icon: Icons.add_rounded,
-                        primary: true,
-                        autofocus: true,
-                        over: GlassOver.content,
-                        focusNode: _addFocus,
-                        onPressed: _add,
-                      ),
-                      SbButton(
-                        label: '返回直播',
-                        icon: Icons.chevron_left_rounded,
-                        over: GlassOver.content,
-                        onPressed: () => _leave(),
-                      ),
-                      SbButton(
-                        label: state.catalogLoading ? '正在更新配置' : '更新直播配置',
-                        icon: Icons.sync_rounded,
-                        over: GlassOver.content,
-                        focusNode: _catalogFocus,
-                        onPressed: () => unawaited(
-                          ref
-                              .read(liveProvider.notifier)
-                              .syncCatalog(force: true),
-                        ),
-                      ),
-                      if (state.hiddenOfficialCount > 0)
-                        SbButton(
-                          label: '恢复预置订阅',
-                          icon: Icons.restore_rounded,
-                          over: GlassOver.content,
-                          onPressed: () {
-                            _catalogFocus.requestFocus();
-                            unawaited(
-                              ref.read(liveProvider.notifier).restoreOfficial(),
-                            );
-                          },
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 22),
-                  // 固定高度：同步状态变化时下面的列表不跳动
-                  SizedBox(
-                    height: MediaQuery.textScalerOf(context).scale(22) * 3 + 8,
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: Row(
-                        children: [
-                          SbDot(
-                            tone: state.catalogLoading
-                                ? SbDotTone.warn
-                                : state.catalogError != null
-                                ? SbDotTone.bad
-                                : SbDotTone.ok,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              status,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: SbText.sub.copyWith(
-                                color: state.catalogError == null
-                                    ? SbColors.text2
-                                    : SbColors.warn,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+        const SizedBox(height: 22),
+        // 固定高度：同步状态变化时下面的列表不跳动
+        SizedBox(
+          height: MediaQuery.textScalerOf(context).scale(22) * 3 + 8,
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Row(
+              children: [
+                SbDot(
+                  tone: state.catalogLoading
+                      ? SbDotTone.warn
+                      : state.catalogError != null
+                      ? SbDotTone.bad
+                      : SbDotTone.ok,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    status,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: SbText.sub.copyWith(
+                      color: state.catalogError == null
+                          ? SbColors.text2
+                          : SbColors.warn,
                     ),
                   ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(22, 20, 22, 12),
-                    child: Text(
-                      '订阅',
-                      style: SbText.sub.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  _Group(
-                    children: [
-                      if (state.subscriptions.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Text('暂无订阅，请添加 M3U 地址', style: SbText.label),
-                        ),
-                      for (final (i, item) in state.subscriptions.indexed)
-                        _SubscriptionRow(
-                          key: ValueKey(item.id ?? item.url),
-                          index: i,
-                          item: item,
-                          state: state,
-                          compact: compact,
-                          onUse: () => _use(item.url),
-                          onRefresh: () => unawaited(
-                            ref.read(liveProvider.notifier).refresh(item.url),
-                          ),
-                          onRemove: () => _remove(item.name, item.url),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
-      ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 20, 22, 12),
+          child: Text(
+            '订阅',
+            style: SbText.sub.copyWith(fontWeight: FontWeight.w600),
+          ),
+        ),
+        _Group(
+          children: [
+            if (state.subscriptions.isEmpty)
+              Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text('暂无订阅，请添加 M3U 地址', style: SbText.label),
+              ),
+            for (final (i, item) in state.subscriptions.indexed)
+              _SubscriptionRow(
+                key: ValueKey(item.id ?? item.url),
+                index: i,
+                item: item,
+                state: state,
+                compact: compact,
+                onUse: () => _use(item),
+                onRefresh: () => unawaited(
+                  ref.read(liveProvider.notifier).refresh(item.url),
+                ),
+                onRemove: () => _remove(item.name, item.url),
+              ),
+          ],
+        ),
+      ],
     );
   }
 }
