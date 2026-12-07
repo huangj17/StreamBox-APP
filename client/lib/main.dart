@@ -122,21 +122,35 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     with WidgetsBindingObserver {
   bool _foreground = true;
   bool _publicStarted = false;
+  bool _liveStarted = false;
 
   void _updateCatalogActivity({bool force = false}) {
+    _updateLiveActivity(force: force);
+    _updatePublicActivity();
+  }
+
+  /// 直播源和点播片源分开：用着私人服务器时直播配置照常同步，只看前后台。
+  void _updateLiveActivity({bool force = false}) {
+    final live = ref.read(liveProvider.notifier);
+    live.setForeground(_foreground);
+    if (!_foreground) return;
+    final first = !_liveStarted;
+    _liveStarted = true;
+    unawaited(live.syncCatalog(force: force || first));
+  }
+
+  /// 公共点播片源（CMS / TVBox）：用着私人服务器时休眠。
+  void _updatePublicActivity() {
     final active =
         _foreground && ref.read(activePrivateConnectionProvider) == null;
     if (!active && !_publicStarted) return; // cold start straight into a NAS
-    final live = ref.read(liveProvider.notifier);
     final sources = ref.read(sourceLibraryProvider.notifier);
-    live.setForeground(active);
     sources.setForeground(active);
     if (!active) return;
     final first = !_publicStarted;
     _publicStarted = true;
     final health = ref.read(sourceHealthProvider.notifier);
     unawaited(sources.restore());
-    unawaited(live.syncCatalog(force: force || first));
     if (!first) unawaited(health.refreshStale());
   }
 
@@ -176,7 +190,7 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     ref.watch(currentPrivateAdapterProvider);
     ref.listen(
       activePrivateConnectionProvider.select((c) => c == null),
-      (_, _) => _updateCatalogActivity(),
+      (_, _) => _updatePublicActivity(),
     );
     return MaterialApp.router(
       title: 'StreamBox',

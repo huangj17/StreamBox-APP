@@ -29,7 +29,6 @@ import '../home/home_screen.dart';
 import '../library/library_data.dart';
 import '../library/library_grid.dart';
 import '../search/search_screen.dart';
-import '../source/home_source_picker.dart';
 import 'private_library_screen.dart';
 import 'private_player_screen.dart';
 import 'private_titles.dart';
@@ -40,7 +39,8 @@ part 'private_section_page.dart';
 part 'private_section_widgets.dart';
 part 'private_title_page.dart';
 
-/// 私人服务器是六栏导航的当前片源；目录栈只属于当前账号、当前分区。
+/// 私人服务器是首页、片库、我的和搜索的当前点播片源（直播源单独管理，不跟着换）；
+/// 目录栈只属于当前账号、当前分区。
 class PrivateSection extends StatelessWidget {
   const PrivateSection({
     super.key,
@@ -116,8 +116,8 @@ class _BrowserState extends State<_Browser> {
     return true;
   }
 
-  /// 第一层：首页、片库、搜索和公共片源同一套页面；我的、直播是私人服务器
-  /// 自己的列表页
+  /// 第一层：首页、片库、搜索和公共片源同一套页面；我的是私人服务器自己的
+  /// 列表页。直播不在这里：直播源和点播片源分开，路由直接显示直播页
   Widget _root(PrivateSection section, bool active) => switch (section.path) {
     '/' => HomeScreen(private: section.connection),
     '/library' => PrivateLibraryScreen(

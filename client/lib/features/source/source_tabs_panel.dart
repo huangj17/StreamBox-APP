@@ -27,6 +27,7 @@ const _publicTab = '';
 ///
 /// 正在使用的配置源在分页上带一个小圆点。使用私人服务器时公共片源保持休眠
 /// （不读取配置目录、不检测片源），这时「公共片源」分页只提供「切回公共片源」。
+/// 直播源不在这里：它在直播页自己管理，不跟着点播片源切换。
 ///
 /// 焦点：请求 [entryFocusNode] 会落在当前分页上；分页上停留 400ms 或按 OK 切换。
 class SourceTabsPanel extends ConsumerStatefulWidget {
@@ -387,7 +388,10 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
                 color: _kindColor(c.kind),
               ),
               title: active ? '正在使用' : '使用这个服务器',
-              subtitle: active ? '首页、片库和搜索都来自这个服务器' : '首页、片库和搜索改为这个服务器的内容',
+              // 直播源单独管理：换点播片源不影响直播
+              subtitle: active
+                  ? '首页、片库和搜索都来自这个服务器，直播不受影响'
+                  : '首页、片库和搜索改为这个服务器的内容，直播不受影响',
               trailing: active
                   ? null
                   : const Icon(Icons.chevron_right_rounded, size: 30),

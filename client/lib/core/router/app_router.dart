@@ -35,15 +35,15 @@ import 'locations.dart';
 GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
   initialLocation: initialLocation,
   redirect: (context, state) {
-    // These pages require a public catalog/playlist as input. A restored or
-    // externally opened public detail URL must never load inside a NAS account.
+    // These pages require a public catalog as input. A restored or externally
+    // opened public detail URL must never load inside a NAS account. Live TV
+    // has its own sources and stays available whichever VOD source is active.
     if (!const {
       '/detail',
       '/aggregate-detail',
       '/player',
       '/category',
       '/source',
-      '/live/subscriptions',
     }.contains(state.uri.path)) {
       return null;
     }
@@ -73,9 +73,10 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
           pageBuilder: (_, state) =>
               _sourceSection(state, _library(state.extra)),
         ),
+        // 直播源和点播片源分开：用着私人服务器时直播照常可看
         GoRoute(
           path: '/live',
-          pageBuilder: (_, state) => _sourceSection(state, const LiveScreen()),
+          pageBuilder: (_, state) => sbSectionPage(state, const LiveScreen()),
         ),
         GoRoute(
           path: '/mine',

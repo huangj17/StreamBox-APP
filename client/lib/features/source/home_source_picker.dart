@@ -14,7 +14,7 @@ import '../home/providers/categories_provider.dart';
 import 'providers/source_library_provider.dart';
 import 'providers/source_provider.dart';
 
-/// 首页、私人直播和设置共用。
+/// 首页和设置共用。
 ///
 /// 「管理私人连接」关闭浮层后跳到设置 › 配置源的私人服务器分页
 /// （[privateSourcesLocation]）；本来就在配置源里时传 `manage: false` 不显示这一行。

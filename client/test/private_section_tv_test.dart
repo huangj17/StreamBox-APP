@@ -286,7 +286,12 @@ Future<GoRouter> _pump(
           name: 'shell',
         ),
         routes: [
-          for (final section in ['/', '/library', '/mine', '/search', '/live'])
+          // 直播不归私人分区管（直播源单独），这里只给导航一个落脚的空页
+          GoRoute(
+            path: '/live',
+            pageBuilder: (_, s) => sbSectionPage(s, const SizedBox.shrink()),
+          ),
+          for (final section in ['/', '/library', '/mine', '/search'])
             GoRoute(
               path: section,
               pageBuilder: (_, s) {
@@ -1054,9 +1059,9 @@ void main() {
     otherAccount.complete();
   });
 
-  testWidgets('搜索支持路由关键词和系统语音；私源直播不显示公共频道', (tester) async {
+  testWidgets('搜索支持路由关键词和系统语音', (tester) async {
     final catalog = _Catalog();
-    final router = await _pump(
+    await _pump(
       tester,
       path: '/search',
       keyword: '初次搜索',
@@ -1068,10 +1073,6 @@ void main() {
     expect(catalog.searches, ['启航']);
     expect(find.text('启航'), findsWidgets);
     expect(find.text('初次搜索'), findsNothing);
-    router.go('/live');
-    await tester.pumpAndSettle();
-    expect(find.textContaining('暂不支持直播'), findsOneWidget);
-    expect(find.text('切换片源'), findsOneWidget);
   });
 
   testWidgets('切换同一服务器上的账号后，晚到的旧搜索结果不会写入新页面', (tester) async {

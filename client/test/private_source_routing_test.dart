@@ -27,6 +27,7 @@ import 'package:streambox/features/home/home_screen.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/library/library_screen.dart';
 import 'package:streambox/features/live/live_screen.dart';
+import 'package:streambox/features/live/live_subscriptions_screen.dart';
 import 'package:streambox/features/live/providers/live_provider.dart';
 import 'package:streambox/features/mine/mine_screen.dart';
 import 'package:streambox/features/private_media/private_library_screen.dart';
@@ -556,10 +557,13 @@ void main() {
       expect(f.path, '/');
       f.expectPrivate(id, '/');
 
+      // 直播源和点播片源分开：用着私人服务器照样是直播页，频道照常加载
       await f.go(tester, '/live');
-      f.expectPrivate(id, '/live');
-      expect(find.textContaining('暂不支持直播'), findsOneWidget);
-      expect(f.live.requests, isEmpty);
+      expect(find.byType(LiveScreen), findsOneWidget);
+      expect(find.byType(PrivateSection), findsNothing);
+      expect(find.textContaining('暂不支持直播'), findsNothing);
+      expect(find.text('测试频道 1'), findsWidgets);
+      expect(f.live.requests, contains(liveTestSubscriptions.first.url));
       await f.go(tester, '/search', extra: {'keyword': '私有查询 $id'});
       f.expectPrivate(id, '/search');
       expect(find.text('$id 的搜索结果'), findsOneWidget);
@@ -588,24 +592,27 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('私源冷启动与前后台恢复不启动公共服务；设置和管理可返回，切回公共后恢复同步与健康检查', (tester) async {
+  testWidgets('私源冷启动与前后台恢复不启动公共点播服务、直播照常同步；设置和管理可返回，切回公共后恢复同步与健康检查', (
+    tester,
+  ) async {
     final f = _Fixture(active: 'A');
     await f.mount(tester, app: true);
     void expectDormant() {
       final exists = f.container.exists;
       expect(exists(sourceLibraryProvider), isFalse);
       expect(exists(sourceHealthProvider), isFalse);
-      expect(exists(liveProvider), isFalse);
       expect(exists(searchProvider), isFalse);
       expect(exists(hotSearchProvider), isFalse);
       expect(exists(cmsApiProvider), isFalse);
       expect(f.storage.restores, 0);
       expect(f.parser.syncs, 0);
-      expect(f.live.catalogTokens, isEmpty);
       expect(f.checker.probes, isEmpty);
     }
 
     expectDormant();
+    // 直播源和点播片源分开：冷启动直接进私人服务器，直播配置照常同步
+    expect(f.container.exists(liveProvider), isTrue);
+    expect(f.live.catalogTokens, hasLength(1));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump(const Duration(hours: 1));
@@ -615,12 +622,19 @@ void main() {
         await _key(tester, LogicalKeyboardKey.arrowRight);
         await _frames(tester); // 400ms 导航停留后，等两个分区交叉淡入淡出结束。
       }
-      f.expectPrivate('A', section == 'home' ? '/' : '/$section');
+      if (section == 'live') {
+        // 直播不归私人服务器管：同一个直播页，频道来自直播源
+        expect(find.byType(LiveScreen), findsOneWidget);
+        expect(find.byType(PrivateSection), findsNothing);
+      } else {
+        f.expectPrivate('A', section == 'home' ? '/' : '/$section');
+      }
       expect(_focus, 'nav-$section');
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(_focus, switch (section) {
         'home' => 'home-play',
         'library' => 'lib-cat:shared-id',
+        'live' => startsWith('live:channel:'),
         // 和公共搜索页一样落在键盘上
         'search' => 'search-key-A',
         _ => 'private-page-action',
@@ -662,20 +676,23 @@ void main() {
     await f.go(tester, '/');
     f.expectPrivate('B', '/');
     expectDormant();
+    final liveSyncs = f.live.catalogTokens.length;
     await f.pick(tester, null);
     await tester.pump(const Duration(seconds: 3));
     await _frames(tester);
     expect(find.byType(HomeScreen), findsOneWidget);
     expect(f.storage.restores, 1);
     expect(f.parser.syncs, 1);
-    expect(f.live.catalogTokens, hasLength(1));
+    // 换点播片源不牵动直播
+    expect(f.live.catalogTokens, hasLength(liveSyncs));
     expect(f.checker.probes, [f.storage.catalog.config.sites.single.api]);
     await f.pick(tester, 'A');
     await tester.pump(const Duration(hours: 1));
     await _frames(tester);
     expect(f.parser.syncs, 1);
-    expect(f.live.catalogTokens, hasLength(1));
     expect(f.checker.probes, hasLength(1));
+    // 用着私人服务器，直播配置照常定时刷新
+    expect(f.live.catalogTokens.length, greaterThan(liveSyncs));
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -802,13 +819,18 @@ void main() {
       '/aggregate-detail',
       '/player',
       '/category',
-      '/live/subscriptions',
       '/detail',
     ]) {
       await f.go(tester, path);
       expect(f.path, '/', reason: path);
       f.expectPrivate('A', '/');
     }
+    // 直播源设置不跟着点播片源走：用着私人服务器也能打开
+    await f.go(tester, '/live/subscriptions');
+    expect(f.path, '/live/subscriptions');
+    expect(find.byType(LiveSubscriptionsScreen), findsOneWidget);
+    await f.go(tester, '/');
+    f.expectPrivate('A', '/');
     // /source 和旧的私人服务器页地址都转到设置 › 配置源
     for (final path in ['/source', '/private-media']) {
       await f.go(tester, path);

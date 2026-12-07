@@ -128,39 +128,23 @@ class _CatalogPageState extends ConsumerState<_CatalogPage> {
     if (widget.active && scope?.section.path == path) scope?.setEntry(_entry);
     final compact = context.design.compact;
     final gutter = compact ? 40.0 : SbSize.safeX;
-    String title;
-    String action;
-    IconData icon;
-    VoidCallback activate;
-    String? note;
+    const title = '我的媒体';
+    ref.watch(privateFavoriteRevisionProvider(_account.id));
     final slivers = <Widget>[];
-    if (path == '/mine') {
-      ref.watch(privateFavoriteRevisionProvider(_account.id));
-      title = '我的媒体';
-      action = '管理服务器';
-      icon = Icons.dns_outlined;
-      activate = () => context.go(privateSourcesLocation);
-      _addContinue(slivers);
-      final store = ref.watch(privateStoreProvider);
-      slivers.addAll(
-        _items('我的收藏', store.favorites(_account.id), '收藏的媒体会出现在这里。'),
-      );
-      slivers.addAll(
-        _items('播放记录', store.history(_account.id), '还没有播放记录。', direct: true),
-      );
-    } else {
-      title = '私人直播';
-      note = '当前私人服务器暂不支持直播。';
-      action = '切换片源';
-      icon = Icons.swap_horiz_rounded;
-      activate = () => showHomeSourcePicker(context);
-    }
+    _addContinue(slivers);
+    final store = ref.watch(privateStoreProvider);
+    slivers.addAll(
+      _items('我的收藏', store.favorites(_account.id), '收藏的媒体会出现在这里。'),
+    );
+    slivers.addAll(
+      _items('播放记录', store.history(_account.id), '还没有播放记录。', direct: true),
+    );
     final button = SbButton(
-      label: action,
-      icon: icon,
+      label: '管理服务器',
+      icon: Icons.dns_outlined,
       focusNode: _entry,
       autofocus: widget.active && _autofocus!,
-      onPressed: activate,
+      onPressed: () => context.go(privateSourcesLocation),
       onKeyEvent: (_, event) {
         if (scope != null &&
             event.logicalKey == LogicalKeyboardKey.arrowUp &&
@@ -201,11 +185,6 @@ class _CatalogPageState extends ConsumerState<_CatalogPage> {
               button,
             ],
           ),
-          if (note != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 18),
-              child: Text(note, style: SbText.body),
-            ),
           const SizedBox(height: 22),
           Expanded(
             child: CustomScrollView(

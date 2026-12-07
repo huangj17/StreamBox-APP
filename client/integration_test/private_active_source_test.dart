@@ -21,6 +21,7 @@ import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/data/sources/source_parser.dart';
 import 'package:streambox/features/home/home_screen.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/live/live_screen.dart';
 import 'package:streambox/features/live/providers/live_provider.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
@@ -286,10 +287,12 @@ void main() {
         // 片库同样是分段 + 海报网格；WebDAV 根目录里的视频在「根目录」
         expect(find.text('根目录'), findsOneWidget);
         expect(find.text(_other), findsOneWidget);
+        // 直播源和点播片源分开：用着私人服务器照样是直播页
         await nav(right, 'live', '/live');
-        expect(find.text('当前私人服务器暂不支持直播。'), findsOneWidget);
-        expect(container.exists(liveProvider), isFalse);
-        debugPrint('Active source: private library and live placeholder');
+        expect(find.byType(LiveScreen), findsOneWidget);
+        expect(find.byType(PrivateSection), findsNothing);
+        expect(container.exists(liveProvider), isTrue);
+        debugPrint('Active source: private library and independent live');
         await nav(right, 'mine', '/mine');
         expect(find.text(_watched), findsWidgets);
         expect(find.text(_movie), findsNothing);
