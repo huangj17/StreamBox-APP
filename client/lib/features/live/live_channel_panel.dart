@@ -666,10 +666,13 @@ class LiveChannelRow extends StatelessWidget {
       builder: (context, focused) => Row(
         children: [
           SizedBox(
-            width: math.max(44, numberWidth * 15.0),
+            // 22 号粗体数字在 macOS 的系统字体里每位约 16px，按 15px 算会把
+            // 「001」挤成两行只露出「00」
+            width: math.max(44, numberWidth * 17.0),
             child: Text(
               liveNumber(station, numberWidth),
               maxLines: 1,
+              softWrap: false,
               style: SbText.sub.copyWith(
                 fontWeight: FontWeight.w700,
                 color: focused
