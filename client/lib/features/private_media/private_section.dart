@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/platform/voice_input.dart';
+import '../../core/router/locations.dart';
 import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
 import '../../data/private_media/runtime.dart';

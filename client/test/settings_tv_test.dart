@@ -126,6 +126,7 @@ void main() {
     bool settings = true,
     double textScale = 1,
     bool persistLook = false,
+    bool privateSources = false,
   }) async {
     useTvScreen(tester, size: size);
     if (persistLook) appSettings.fx = FxSetting.mid.name;
@@ -146,7 +147,9 @@ void main() {
               child: child!,
             ),
           ),
-          home: settings ? const SettingsScreen() : const SourceManagePage(),
+          home: settings
+              ? SettingsScreen(privateSources: privateSources)
+              : const SourceManagePage(),
         ),
       ),
     );
@@ -171,6 +174,16 @@ void main() {
       await key(tester, direction);
     }
     expect(focus(), label);
+  }
+
+  /// 从左栏进入配置源：先落在「公共片源」分页，再按下键走到当前配置源分组
+  Future<void> enterGroups(WidgetTester tester) async {
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'source-tab-public');
+    for (var i = 0; i < 6; i++) {
+      if (focus()?.startsWith('source-action-') ?? false) break;
+      await key(tester, LogicalKeyboardKey.arrowDown);
+    }
   }
 
   /// 在左栏分区上停留超过 400ms
@@ -435,7 +448,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(focus(), 'settings-nav-source');
     await key(tester, LogicalKeyboardKey.arrowRight);
-    expect(focus(), 'source-action-官方片源');
+    expect(focus(), 'source-tab-public');
     await key(tester, LogicalKeyboardKey.escape);
     expect(focus(), 'settings-nav-source');
     await key(tester, LogicalKeyboardKey.escape);
@@ -526,7 +539,7 @@ void main() {
     expect(find.text('第三方片源'), findsOneWidget);
     expect(find.text('2 个片源'), findsOneWidget);
     expect(find.text('测试片源 0'), findsNothing);
-    await key(tester, LogicalKeyboardKey.arrowRight);
+    await enterGroups(tester);
     expect(focus(), 'source-action-默认片源');
     await key(tester, LogicalKeyboardKey.select);
     expect(find.text('2 个片源'), findsOneWidget);
@@ -580,7 +593,7 @@ void main() {
   testWidgets('TV: 后台重排分组后保持选中组和焦点，侧栏重新进入仍回到该组', (tester) async {
     final original = library.state.groups;
     await pumpPage(tester);
-    await key(tester, LogicalKeyboardKey.arrowRight);
+    await enterGroups(tester);
     await key(tester, LogicalKeyboardKey.select);
     library.replace(
       library.state.copyWith(
@@ -630,7 +643,7 @@ void main() {
     await pumpPage(tester);
     expect(find.text('官方片源'), findsNothing);
     expect(find.textContaining('配置目录：更新失败'), findsOneWidget);
-    await key(tester, LogicalKeyboardKey.arrowRight);
+    await enterGroups(tester);
     await key(tester, LogicalKeyboardKey.arrowUp);
     expect(focus(), 'source-catalog-retry');
     await key(tester, LogicalKeyboardKey.select);
@@ -771,7 +784,7 @@ void main() {
         findsNothing,
       );
       expect(find.textContaining('HTTP 未加密'), findsOneWidget);
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       expect(focus(), 'source-action-官方片源');
       await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-row-red');
       await key(tester, LogicalKeyboardKey.arrowDown);
@@ -795,13 +808,31 @@ void main() {
     },
   );
 
+  testWidgets('TV: 从「管理私人连接」跳过来，还没有私人服务器时焦点落在「新增配置源」', (tester) async {
+    await pumpPage(tester, privateSources: true);
+    expect(focus(), 'source-tab-add');
+    // 用着公共片源，内容仍是公共片源分页
+    expect(find.byType(SourceManagePage), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'source-tab-public');
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'settings-nav-source');
+    // 再次进入按平常的规则落在当前分页上
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'source-tab-public');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('TV: 首页片源行打开选择浮层，选择后立即生效', (tester) async {
     await pumpPage(tester);
     await key(tester, LogicalKeyboardKey.arrowRight);
-    await moveTo(tester, LogicalKeyboardKey.arrowUp, 'source-home');
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'source-home');
     expect(find.text('红牛资源'), findsNWidgets(2));
     await key(tester, LogicalKeyboardKey.select);
     expect(find.byKey(const ValueKey('home-source-sheet')), findsOneWidget);
+    // 已经在配置源里，浮层不再提供「管理私人连接」
+    expect(find.byKey(const ValueKey('manage-private')), findsNothing);
     expect(focus(), 'home-source-red');
     await key(tester, LogicalKeyboardKey.arrowDown);
     await tester.runAsync(() async {
@@ -919,7 +950,7 @@ void main() {
       expect(find.textContaining('同步失败，暂无缓存'), findsOneWidget);
       expect(find.text('尚未获取官方片源，请选择「立即更新」'), findsOneWidget);
 
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       expect(focus(), 'source-action-官方片源');
       await key(tester, LogicalKeyboardKey.arrowDown);
       expect(focus(), 'source-sync-details');
@@ -1038,7 +1069,7 @@ void main() {
       await pumpPage(tester, size: const Size(960, 540));
       expect(find.textContaining('同步失败，沿用缓存'), findsOneWidget);
       expect(find.textContaining('DioException'), findsNothing);
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       await key(tester, LogicalKeyboardKey.arrowDown);
       await moveTo(
         tester,
@@ -1122,7 +1153,7 @@ void main() {
         ),
       );
       await pumpPage(tester, size: const Size(960, 540));
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       await key(tester, LogicalKeyboardKey.select);
       expect(find.textContaining('无法解析域名'), findsOneWidget);
       expect(find.textContaining('DioException'), findsNothing);
@@ -1285,7 +1316,7 @@ void main() {
     'TV: group switching, offscreen rows and health updates preserve focus',
     (tester) async {
       await pumpPage(tester);
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
       expect(focus(), 'source-action-OuonnkiTV Lite');
       await key(tester, LogicalKeyboardKey.enter);
@@ -1359,7 +1390,7 @@ void main() {
     'TV: add dialog supports D-pad, validation and focus restoration',
     (tester) async {
       await pumpPage(tester);
-      await tester.tap(find.text('添加配置源'));
+      await tester.tap(find.text('添加 CMS / TVBox 配置'));
       await tester.pumpAndSettle();
       // 先是扫码弹层，选「在电视上输入地址」才出输入框
       expect(phone?.kind, PhoneInputKind.source);
@@ -1394,7 +1425,7 @@ void main() {
     'TV: removing a selected collection restores the surviving group',
     (tester) async {
       await pumpPage(tester);
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       await key(tester, LogicalKeyboardKey.arrowRight);
       await key(tester, LogicalKeyboardKey.enter);
       await key(tester, LogicalKeyboardKey.arrowDown);
@@ -1480,7 +1511,7 @@ void main() {
         ),
       );
       await pumpPage(tester, size: const Size(960, 540));
-      await key(tester, LogicalKeyboardKey.arrowRight);
+      await enterGroups(tester);
       await key(tester, LogicalKeyboardKey.enter);
       expect(find.text('正在加载片源…'), findsOneWidget);
       library.replace(
@@ -1553,9 +1584,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(siteSheet, findsOneWidget);
         await key(tester, LogicalKeyboardKey.escape);
-        await tester.ensureVisible(find.text('添加配置源'));
+        await tester.ensureVisible(find.text('添加 CMS / TVBox 配置'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('添加配置源'));
+        await tester.tap(find.text('添加 CMS / TVBox 配置'));
         tester.view.viewInsets = const FakeViewPadding(bottom: 300);
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);

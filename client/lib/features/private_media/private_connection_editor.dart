@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../data/private_media/adapters.dart';
 import '../../data/private_media/media_server.dart';
@@ -11,8 +10,6 @@ import '../../data/private_media/models.dart';
 import '../../data/private_media/runtime.dart';
 import '../../data/private_media/store.dart';
 import '../../ui/controls.dart';
-import '../../ui/design_canvas.dart';
-import '../../ui/glass.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../settings/settings_kit.dart';
@@ -20,229 +17,84 @@ import '../settings/settings_kit.dart';
 typedef PrivateLoginAdapterFactory =
     PrivateAdapter Function(PrivateConnection, String);
 
-String _label(PrivateKind kind) => switch (kind) {
+String privateKindLabel(PrivateKind kind) => switch (kind) {
   PrivateKind.webdav => 'WebDAV',
   PrivateKind.jellyfin => 'Jellyfin',
   PrivateKind.emby => 'Emby',
 };
 
-class PrivateConnectionsScreen extends ConsumerStatefulWidget {
-  const PrivateConnectionsScreen({
-    super.key,
-    this.createAdapter = createPrivateAdapter,
-  });
-  final PrivateLoginAdapterFactory createAdapter;
-
-  @override
-  ConsumerState<PrivateConnectionsScreen> createState() => _ScreenState();
-}
-
-class _ScreenState extends ConsumerState<PrivateConnectionsScreen> {
-  final _add = FocusNode(debugLabel: 'private:add');
-  bool _changing = false;
-
-  @override
-  void dispose() {
-    _add.dispose();
-    super.dispose();
-  }
-
-  Future<void> _select(String? id) async {
-    if (_changing) return;
-    _changing = true;
-    final revision = ref.read(privateSourceRevisionProvider.notifier);
-    try {
-      await ref.read(privateStoreProvider).select(id);
-      revision.state++;
-      if (mounted && ModalRoute.of(context)?.isCurrent == true) context.go('/');
-    } catch (_) {
-      if (mounted) SbToast.show('切换失败，请重试', tone: SbTone.bad);
-    } finally {
-      _changing = false;
-    }
-  }
-
-  Future<void> _edit([PrivateConnection? old]) async {
-    if (_changing) return;
-    final store = ref.read(privateStoreProvider);
-    final revision = ref.read(privateSourceRevisionProvider.notifier);
-    final route = ModalRoute.of(context);
-    bool? saved;
-    _changing = true;
-    try {
-      final previous = old == null ? null : await store.accessForEdit(old);
-      if (!mounted || route?.isCurrent == false) return;
-      saved = await showSbSheet<bool>(
-        context,
-        width: 900,
-        builder: (_) => _Editor(
-          old: previous?.$1 ?? old,
-          // A lost envelope has no recoverable path. Never silently substitute
-          // the display origin: ask for the URL and match its saved root ID.
-          initialAddress: previous?.$1.base.toString() ?? '',
-          previousSecret: previous?.$2,
-          matchesExisting: old == null
-              ? null
-              : (c) => store.matchesAccount(old, c),
-          createAdapter: widget.createAdapter,
-          save: (c, secret) async {
-            if (old == null) {
-              await store.add(c, secret);
-            } else {
-              await store.replace(old, c, secret);
-            }
-            revision.state++;
-          },
-        ),
-      );
-    } catch (_) {
-      if (mounted && route?.isCurrent != false) {
-        SbToast.show('无法读取连接信息，请检查设备安全存储后重试', tone: SbTone.bad);
-      }
-      return;
-    } finally {
-      _changing = false;
-    }
-    if (!mounted || saved != true) return;
-    // The edit button disappears if authentication yielded a different user.
-    if (old == null || !store.connections.any((c) => c.id == old.id)) {
-      _add.requestFocus();
-    }
-    SbToast.show('连接已保存', tone: SbTone.ok);
-  }
-
-  Future<void> _remove(PrivateConnection c) async {
-    if (_changing) return;
-    final yes = await showSetConfirm(
+/// 新建或编辑私人连接（认证并保存），设置 › 配置源的私人服务器分页使用。
+///
+/// 保存成功返回保存后的连接编号：编辑时换了服务器或账号，编号会变（原连接在
+/// 本机的记录随之移除）。取消、失败返回 null。[kind] 为新建时预选的类型。
+Future<String?> showPrivateConnectionEditor(
+  BuildContext context,
+  WidgetRef ref, {
+  PrivateConnection? old,
+  PrivateKind? kind,
+  String? title,
+  PrivateLoginAdapterFactory createAdapter = createPrivateAdapter,
+}) async {
+  final store = ref.read(privateStoreProvider);
+  final revision = ref.read(privateSourceRevisionProvider.notifier);
+  final route = ModalRoute.of(context);
+  String? savedId;
+  try {
+    final previous = old == null ? null : await store.accessForEdit(old);
+    if (!context.mounted || route?.isCurrent == false) return null;
+    final saved = await showSbSheet<bool>(
       context,
-      title: '断开连接？',
-      lead: '将移除「${c.name}」的本机凭证、播放记录和收藏，不影响服务器上的内容。',
-      confirmLabel: '断开并删除',
-      cancelLabel: '保留连接',
-      destructive: true,
-    );
-    if (!yes || !mounted || _changing) return;
-    _changing = true;
-    final revision = ref.read(privateSourceRevisionProvider.notifier);
-    try {
-      await ref.read(privateStoreProvider).remove(c.id);
-      revision.state++;
-      if (mounted) _add.requestFocus();
-    } catch (_) {
-      if (mounted) SbToast.show('无法移除连接，请重试', tone: SbTone.bad);
-    } finally {
-      _changing = false;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    ref.watch(privateSourceRevisionProvider);
-    final connections = ref.watch(privateStoreProvider).connections;
-    final selected = ref.watch(activePrivateConnectionProvider)?.id;
-    final compact = context.design.compact;
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      body: SafeArea(
-        child: Padding(
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 24 : SbSize.safeX,
-            vertical: compact ? 24 : SbSize.safeY,
-          ),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 1400),
-              child: Glass(
-                dark: true,
-                radius: 40,
-                child: SingleChildScrollView(
-                  padding: EdgeInsets.all(compact ? 28 : 48),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const SetHeader(
-                        title: '私人服务器',
-                        lead: '选择一个连接即可回到首页，浏览这个账号的媒体库。',
-                      ),
-                      Wrap(
-                        spacing: 20,
-                        runSpacing: 12,
-                        children: [
-                          SbButton(
-                            label: '新建连接',
-                            icon: Icons.add_rounded,
-                            primary: true,
-                            autofocus: true,
-                            focusNode: _add,
-                            onPressed: _edit,
-                          ),
-                          SbButton(
-                            label: '返回',
-                            icon: Icons.chevron_left_rounded,
-                            onPressed: () => context.canPop()
-                                ? context.pop()
-                                : context.go('/'),
-                          ),
-                        ],
-                      ),
-                      const SetGroupTitle('可用片源'),
-                      SetGroup(
-                        children: [
-                          SbOptionRow(
-                            title: '公共片源',
-                            subtitle: '使用已配置的公共站点',
-                            icon: Icons.public_rounded,
-                            selected: selected == null,
-                            debugLabel: 'private:public',
-                            onPressed: () => _select(null),
-                          ),
-                          for (final c in connections)
-                            Row(
-                              key: ValueKey(c.id),
-                              children: [
-                                Expanded(
-                                  child: SbOptionRow(
-                                    title: c.name,
-                                    subtitle:
-                                        '${_label(c.kind)} · ${c.username.isEmpty ? c.base.host : '${c.username} @ ${c.base.host}'}',
-                                    icon: Icons.dns_outlined,
-                                    selected: c.id == selected,
-                                    debugLabel: 'private:use:${c.id}',
-                                    onPressed: () => _select(c.id),
-                                  ),
-                                ),
-                                SbRoundButton(
-                                  icon: Icons.edit_outlined,
-                                  tooltip: '编辑连接',
-                                  debugLabel: 'private:edit:${c.id}',
-                                  onPressed: () => _edit(c),
-                                ),
-                                const SizedBox(width: 8),
-                                SbRoundButton(
-                                  icon: Icons.link_off_rounded,
-                                  tooltip: '断开并删除',
-                                  debugLabel: 'private:remove:${c.id}',
-                                  onPressed: () => _remove(c),
-                                ),
-                              ],
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+      width: setSheetWidth(context, 900),
+      builder: (_) => _Editor(
+        old: previous?.$1 ?? old,
+        initialKind: kind,
+        title: title,
+        // A lost envelope has no recoverable path. Never silently substitute
+        // the display origin: ask for the URL and match its saved root ID.
+        initialAddress: previous?.$1.base.toString() ?? '',
+        previousSecret: previous?.$2,
+        matchesExisting: old == null
+            ? null
+            : (c) => store.matchesAccount(old, c),
+        createAdapter: createAdapter,
+        save: (c, secret) async {
+          if (old == null) {
+            await store.add(c, secret);
+          } else {
+            await store.replace(old, c, secret);
+          }
+          savedId = c.id;
+          revision.state++;
+        },
       ),
     );
+    return saved == true ? savedId : null;
+  } catch (_) {
+    if (context.mounted && route?.isCurrent != false) {
+      SbToast.show('无法读取连接信息，请检查设备安全存储后重试', tone: SbTone.bad);
+    }
+    return null;
   }
 }
+
+/// 断开并删除私人连接前的确认
+Future<bool> confirmRemovePrivateConnection(
+  BuildContext context,
+  PrivateConnection c,
+) => showSetConfirm(
+  context,
+  title: '断开连接？',
+  lead: '将移除「${c.name}」的本机凭证、播放记录和收藏，不影响服务器上的内容。',
+  confirmLabel: '断开并删除',
+  cancelLabel: '保留连接',
+  destructive: true,
+);
 
 class _Editor extends StatefulWidget {
   const _Editor({
     required this.old,
+    this.initialKind,
+    this.title,
     this.previousSecret,
     this.initialAddress,
     this.matchesExisting,
@@ -250,6 +102,8 @@ class _Editor extends StatefulWidget {
     required this.save,
   });
   final PrivateConnection? old;
+  final PrivateKind? initialKind;
+  final String? title;
   final String? previousSecret;
   final String? initialAddress;
   final bool Function(PrivateConnection)? matchesExisting;
@@ -260,7 +114,8 @@ class _Editor extends StatefulWidget {
 }
 
 class _EditorState extends State<_Editor> {
-  late PrivateKind _kind = widget.old?.kind ?? PrivateKind.webdav;
+  late PrivateKind _kind =
+      widget.old?.kind ?? widget.initialKind ?? PrivateKind.webdav;
   late final _name = TextEditingController(text: widget.old?.name);
   late final _address = TextEditingController(
     text: widget.initialAddress ?? widget.old?.base.toString(),
@@ -516,14 +371,14 @@ class _EditorState extends State<_Editor> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SbSheetHeader(
-                title: widget.old == null ? '新建连接' : '编辑连接',
+                title: widget.title ?? (widget.old == null ? '新建连接' : '编辑连接'),
                 lead: widget.old == null
                     ? '凭证仅保存在本机；请优先使用 HTTPS。'
                     : '重新输入凭证以认证。更换账号或服务器会移除原连接在本机的收藏和记录。',
               ),
               SbSettingRow(
                 title: '服务器类型',
-                trailing: SbValueTrailing(_label(_kind)),
+                trailing: SbValueTrailing(privateKindLabel(_kind)),
                 focusNode: _nodes[0],
                 autofocus: true,
                 onPressed: () {
@@ -533,7 +388,7 @@ class _EditorState extends State<_Editor> {
                     title: '服务器类型',
                     options: PrivateKind.values,
                     selected: _kind,
-                    labelOf: _label,
+                    labelOf: privateKindLabel,
                     onSelected: (kind) {
                       _changed();
                       setState(() => _kind = kind);

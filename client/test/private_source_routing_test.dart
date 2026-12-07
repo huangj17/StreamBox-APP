@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:streambox/core/router/app_router.dart';
+import 'package:streambox/core/router/locations.dart';
 import 'package:streambox/data/local/search_history_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
 import 'package:streambox/data/models/official_source_catalog.dart';
@@ -28,7 +29,6 @@ import 'package:streambox/features/library/library_screen.dart';
 import 'package:streambox/features/live/live_screen.dart';
 import 'package:streambox/features/live/providers/live_provider.dart';
 import 'package:streambox/features/mine/mine_screen.dart';
-import 'package:streambox/features/private_media/private_connections_screen.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/features/search/providers/search_provider.dart';
@@ -371,7 +371,9 @@ Future<void> _openStandalonePicker(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('独立 /source：从公共首页推入，在浮层确认私源后仅替换栈顶，返回可操作的私人首页', (tester) async {
+  testWidgets('独立 /source：从公共首页推入，在浮层确认私源后转到设置 › 配置源，返回可操作的私人首页', (
+    tester,
+  ) async {
     final f = _Fixture();
     f.storage.enabled[f.storage.getHomeSite()] = false;
     await f.mount(tester);
@@ -384,23 +386,42 @@ void main() {
     expect(_focus, 'home-source-private-A');
     await _key(tester, LogicalKeyboardKey.select);
     expect(f.accounts.activeId, 'A');
-    expect(f.path, '/private-media');
+    // 私人服务器在设置 › 配置源里管理：焦点直接落在 A 的分页上
+    expect(f.path, '/settings');
+    expect(opensPrivateSources(f.router.state.uri), isTrue);
     expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
-    expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
-    expect(_focus, 'private:add');
+    expect(_focus, 'source-tab-A');
+    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    // 返回：内容 → 左栏 → 导航 → 首页
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(_focus, 'settings-nav-source');
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
     await _key(tester, LogicalKeyboardKey.gameButtonB);
     expect(f.path, '/');
+    expect(f.router.canPop(), isFalse);
     f.expectPrivate('A', '/');
+    await _key(tester, LogicalKeyboardKey.arrowDown);
     expect(_focus, 'private-page-action');
     await _key(tester, LogicalKeyboardKey.select);
     expect(_focus, 'home-source-private-A');
     await _key(tester, LogicalKeyboardKey.gameButtonB);
     expect(_focus, 'private-page-action');
+    // 首页片源选择里的「管理私人连接」同样跳到设置 › 配置源
+    await _key(tester, LogicalKeyboardKey.select);
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(_focus, 'home-source-private-B');
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(_focus, 'home-source-manage-private');
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(f.path, '/settings');
+    expect(opensPrivateSources(f.router.state.uri), isTrue);
+    expect(_focus, 'source-tab-A');
+    expect(find.text('正在使用这个配置源'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('独立 /source 深链被其他页面和浮层覆盖时不抢路由，重新可见才替换', (tester) async {
+  testWidgets('独立 /source 深链被其他页面和浮层覆盖时不抢路由，重新可见才转到设置', (tester) async {
     final f = _Fixture();
     await f.mount(tester, initial: '/source');
     await _openStandalonePicker(tester);
@@ -423,15 +444,26 @@ void main() {
     await _key(tester, LogicalKeyboardKey.contextMenu);
     expect(_focus, 'source-action-启停');
     // Both layers belong to later navigation, not to the pending write.
-    unawaited(f.router.push('/private-media'));
+    final cover = MaterialPageRoute<void>(
+      builder: (_) => const Scaffold(
+        body: Center(
+          child: Focus(
+            debugLabel: 'cover',
+            autofocus: true,
+            child: Text('覆盖页'),
+          ),
+        ),
+      ),
+    );
+    unawaited(f.router.routerDelegate.navigatorKey.currentState!.push(cover));
     await _frames(tester);
-    final manager = tester.state(find.byType(PrivateConnectionsScreen));
     writing.complete();
     await _frames(tester);
     expect(f.accounts.activeId, 'A');
-    expect(tester.state(find.byType(PrivateConnectionsScreen)), same(manager));
+    expect(cover.isCurrent, isTrue);
+    expect(f.path, '/source');
     expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
-    expect(_focus, 'private:add');
+    expect(_focus, 'cover');
     await _key(tester, LogicalKeyboardKey.gameButtonB);
     expect(find.byKey(const ValueKey('source-site-sheet')), findsOneWidget);
     expect(_focus, 'source-action-返回');
@@ -439,9 +471,11 @@ void main() {
     expect(find.text('停用此片源'), findsNothing);
     expect(f.path, '/source');
     await _key(tester, LogicalKeyboardKey.select);
-    expect(f.path, '/private-media');
+    // Visible again: leave for Settings › 配置源 on the active server's tab.
+    expect(f.path, '/settings');
+    expect(opensPrivateSources(f.router.state.uri), isTrue);
     expect(f.router.canPop(), isFalse); // Deep link: no synthetic home entry.
-    expect(_focus, 'private:add');
+    expect(_focus, 'source-tab-A');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -546,19 +580,32 @@ void main() {
     await _key(tester, LogicalKeyboardKey.arrowDown);
     expect(find.byType(SettingsScreen), findsOneWidget);
     expect(find.byType(SourceManagePage), findsNothing);
-    expect(find.text('管理私人服务器'), findsOneWidget);
+    // 配置源分页：落在正在使用的 A 分页上
     await _key(tester, LogicalKeyboardKey.arrowRight);
-    final origin = FocusManager.instance.primaryFocus;
-    await _key(tester, LogicalKeyboardKey.select);
-    expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
-    expect(_focus, 'private:add');
-    await _key(tester, LogicalKeyboardKey.gameButtonB);
-    expect(f.path, '/settings');
-    expect(FocusManager.instance.primaryFocus, same(origin));
+    expect(_focus, 'source-tab-A');
+    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    // 公共片源分页休眠：只提供切回，不加载公共目录
+    await _key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(_focus, 'source-tab-public');
+    expect(find.text('切回公共片源'), findsOneWidget);
+    expect(find.byType(SourceManagePage), findsNothing);
     expectDormant();
+    // 停留切到 B 分页，在分页里改用 B
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+    expect(_focus, 'source-tab-B');
+    expect(find.text('使用这个配置源'), findsOneWidget);
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(_focus, 'source-private-use');
     await _key(tester, LogicalKeyboardKey.select);
-    await tester.tap(find.text('家庭影院 B'));
-    await _frames(tester);
+    expect(f.accounts.activeId, 'B');
+    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(_focus, 'source-private-use');
+    expect(f.path, '/settings');
+    expectDormant();
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(_focus, 'settings-nav-source');
+    await f.go(tester, '/');
     f.expectPrivate('B', '/');
     expectDormant();
     await f.pick(tester, null);
@@ -651,9 +698,14 @@ void main() {
       expect(f.path, '/', reason: path);
       f.expectPrivate('A', '/');
     }
-    await f.go(tester, '/source');
-    expect(f.path, '/private-media');
-    expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
+    // /source 和旧的私人服务器页地址都转到设置 › 配置源
+    for (final path in ['/source', '/private-media']) {
+      await f.go(tester, path);
+      expect(f.path, '/settings', reason: path);
+      expect(opensPrivateSources(f.router.state.uri), isTrue, reason: path);
+      expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
+      expect(find.text('正在使用这个配置源'), findsOneWidget, reason: path);
+    }
     for (final path in ['/favorites', '/history']) {
       await f.go(tester, path);
       f.expectPrivate('A', '/mine');

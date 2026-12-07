@@ -226,7 +226,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('添加配置源'));
+    await tester.tap(find.text('添加 CMS / TVBox 配置'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), collection);
     await tester.ensureVisible(find.text('添加'));

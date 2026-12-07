@@ -10,6 +10,7 @@ import 'package:hive/hive.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:streambox/core/platform/platform_service.dart';
 import 'package:streambox/core/router/app_router.dart';
+import 'package:streambox/core/router/locations.dart';
 import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
@@ -20,7 +21,6 @@ import 'package:streambox/data/sources/source_parser.dart';
 import 'package:streambox/features/home/home_screen.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/live/providers/live_provider.dart';
-import 'package:streambox/features/private_media/private_connections_screen.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/features/source/source_manage_page.dart';
@@ -339,14 +339,19 @@ void main() {
         await _key(t, up, focus: 'source-home');
         await _key(t, ok, focus: 'home-source-public');
         await _key(t, down, focus: 'home-source-private-$id');
-        await _key(t, ok, focus: 'private:add');
-        expect(router.state.matchedLocation, '/private-media');
-        expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
+        // The private server is managed in Settings › 配置源, on its tab.
+        await _key(t, ok, focus: 'source-tab-$id');
+        expect(router.state.matchedLocation, '/settings');
+        expect(opensPrivateSources(router.state.uri), isTrue);
+        expect(find.text('正在使用这个配置源'), findsOneWidget);
         expect(
           find.byType(SourceManagePage, skipOffstage: false),
           findsNothing,
         );
-        await _key(t, back, focus: 'private-page-action');
+        // Back: content → settings side panel → top nav → private home.
+        await _key(t, back, focus: 'settings-nav-source');
+        await _key(t, back);
+        await _key(t, back);
         expect(router.state.matchedLocation, '/');
         expect(router.canPop(), isFalse);
         expect(
@@ -358,11 +363,12 @@ void main() {
           () => find.text(_movie).evaluate().isNotEmpty,
           'private home after Back',
         );
-        // Prove the restored focus can activate its action, not just be seen.
+        await _key(t, down, focus: 'private-page-action');
+        // Prove the focus can activate its action, not just be seen.
         await _key(t, ok, focus: 'home-source-private-$id');
         await _key(t, back, focus: 'private-page-action');
         debugPrint(
-          'Active source: /source replaced; Back restored the private home and its picker',
+          'Active source: /source moved to Settings; Back reached the private home and its picker',
         );
         expect(publicRequests, isEmpty);
         expect(dav.rejected, 0);

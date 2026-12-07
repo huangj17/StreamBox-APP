@@ -959,12 +959,20 @@ class SbSegmented<T> extends StatefulWidget {
     this.fontSize = 22,
     this.scrollable = false,
     this.focusNodeOf,
+    this.iconOf,
+    this.markOf,
   });
 
   final List<T> options;
   final T selected;
   final ValueChanged<T> onSelected;
   final String Function(T) labelOf;
+
+  /// 选项文字前的小图标（可选）
+  final IconData? Function(T option)? iconOf;
+
+  /// 选项文字后的小圆点（比如「正在使用」），和选中无关
+  final bool Function(T option)? markOf;
   final double height;
 
   /// 焦点停留多久自动切换；null 为只在 OK 时切换
@@ -1107,6 +1115,37 @@ class _SbSegmentedState<T> extends State<SbSegmented<T>>
     }
   }
 
+  static Color _fg(bool focused, bool sel) => focused
+      ? SbColors.ink
+      : sel
+      ? SbColors.text
+      : SbColors.text2;
+
+  Widget _label(T o, Color fg) {
+    final text = Text(widget.labelOf(o), maxLines: 1);
+    final icon = widget.iconOf?.call(o);
+    final mark = widget.markOf?.call(o) ?? false;
+    if (icon == null && !mark) return text;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (icon != null) ...[
+          Icon(icon, size: widget.fontSize + 2, color: fg),
+          const SizedBox(width: 10),
+        ],
+        text,
+        if (mark) ...[
+          const SizedBox(width: 10),
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: fg, shape: BoxShape.circle),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final focusedInside = _hasFocus;
@@ -1146,13 +1185,9 @@ class _SbSegmentedState<T> extends State<SbSegmented<T>>
                   .merge(SbText.label)
                   .copyWith(
                     fontSize: widget.fontSize,
-                    color: focused
-                        ? SbColors.ink
-                        : sel
-                        ? SbColors.text
-                        : SbColors.text2,
+                    color: _fg(focused, sel),
                   ),
-              child: Text(widget.labelOf(o), maxLines: 1),
+              child: _label(o, _fg(focused, sel)),
             ),
           ),
         ),

@@ -18,7 +18,6 @@ import '../../features/live/live_screen.dart';
 import '../../features/live/live_subscriptions_screen.dart';
 import '../../features/mine/mine_screen.dart';
 import '../../features/player/player_screen.dart';
-import '../../features/private_media/private_connections_screen.dart';
 import '../../features/private_media/private_player_screen.dart';
 import '../../features/private_media/private_section.dart';
 import '../../features/search/search_screen.dart';
@@ -27,6 +26,7 @@ import '../../features/source/source_manage_page.dart';
 import '../../ui/launch.dart';
 import '../../ui/root.dart';
 import '../../ui/shell.dart';
+import 'locations.dart';
 
 /// StreamBox 路由。
 ///
@@ -53,7 +53,7 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
       listen: false,
     ).read(activePrivateConnectionProvider);
     if (active == null) return null;
-    return state.uri.path == '/source' ? '/private-media' : '/';
+    return state.uri.path == '/source' ? privateSourcesLocation : '/';
   },
   observers: [SbLaunchObserver()],
   routes: [
@@ -97,15 +97,12 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
         ),
         GoRoute(
           path: '/settings',
-          pageBuilder: (_, state) =>
-              sbSectionPage(state, const SettingsScreen()),
+          pageBuilder: (_, state) => sbSectionPage(
+            state,
+            SettingsScreen(privateSources: opensPrivateSources(state.uri)),
+          ),
         ),
       ],
-    ),
-    GoRoute(
-      path: '/private-media',
-      pageBuilder: (_, state) =>
-          sbPage(state, const PrivateConnectionsScreen()),
     ),
     GoRoute(
       path: '/private-player',
@@ -224,6 +221,8 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
     // 旧入口：收藏和播放记录合并进「我的」
     GoRoute(path: '/favorites', redirect: (_, _) => '/mine'),
     GoRoute(path: '/history', redirect: (_, _) => '/mine'),
+    // 旧入口：私人服务器改在设置 › 配置源里管理
+    GoRoute(path: '/private-media', redirect: (_, _) => privateSourcesLocation),
   ],
 );
 
@@ -247,12 +246,13 @@ class _StandaloneSourceRoute extends ConsumerWidget {
         final router = GoRouter.of(context);
         if (router.state.matchedLocation == '/source' &&
             ref.read(activePrivateConnectionProvider) != null) {
-          router.pushReplacement('/private-media');
+          router.go(privateSourcesLocation);
         }
       });
     }
     // Drop public controls immediately; ModalRoute notifies us when a covering
-    // page or pageless sheet closes. Only ever replace our own stack entry.
+    // page or pageless sheet closes. Only leave while we are the top entry:
+    // the private server is managed in Settings › 配置源.
     return const SizedBox.shrink();
   }
 }

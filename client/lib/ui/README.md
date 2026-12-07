@@ -92,6 +92,7 @@
 - `SbSegmented<T>(options:, selected:, onSelected:, labelOf:)` 分段控件（液态透镜、
   停留 400ms 切换）。用方向键从别处进来时焦点落在已选项上；选项按值保存焦点，
   列表变化不会丢焦点。放不下时传 `scrollable: true`（父级宽度必须有界）。
+  `iconOf` 在文字前加小图标，`markOf` 在文字后加小圆点（比如「正在使用」，和选中无关）。
   `SbMiniSeg` 只读小分段。
 
 ## 卡片（`cards.dart`）

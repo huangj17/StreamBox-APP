@@ -5,17 +5,14 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:streambox/data/private_media/adapters.dart';
 import 'package:streambox/data/private_media/models.dart';
-import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
-import 'package:streambox/features/private_media/private_connections_screen.dart';
 
-import 'support/sb_harness.dart';
+import 'support/source_tabs_harness.dart';
 
 class _LoopbackHttp extends HttpOverrides {}
 
@@ -201,28 +198,17 @@ void main() {
     await dir.delete(recursive: true);
   });
   testWidgets('TV 编辑：撤销迟到与未提交的登录，成功后才回收旧设备令牌', (t) async {
-    useTvScreen(t);
     final legacyDevice = sha256
         .convert(utf8.encode(old.id))
         .toString()
         .substring(0, 32);
     expect(server.devices, {legacyDevice: 'token-1'});
-    final container = ProviderContainer(
-      overrides: [
-        ...sbTestOverrides(),
-        privateStoreProvider.overrideWithValue(store),
-      ],
+    // 设置 › 配置源：焦点落在正在使用的「片库」分页上
+    await pumpSourceTabs(t, store: store, createAdapter: adapter);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'source-tab-${old.id}',
     );
-    addTearDown(container.dispose);
-    await t.pumpWidget(
-      UncontrolledProviderScope(
-        container: container,
-        child: sbTestApp(
-          home: PrivateConnectionsScreen(createAdapter: adapter),
-        ),
-      ),
-    );
-    await t.pumpAndSettle();
 
     Future<void> key(LogicalKeyboardKey k) async {
       // These button handlers can start socket or disk work. Bind that work
@@ -232,14 +218,14 @@ void main() {
     }
 
     Future<void> openEditor({String? address}) async {
-      if (FocusManager.instance.primaryFocus?.debugLabel == 'private:add') {
+      if (FocusManager.instance.primaryFocus?.debugLabel ==
+          'source-tab-${old.id}') {
         await key(LogicalKeyboardKey.arrowDown);
         await key(LogicalKeyboardKey.arrowDown);
-        await key(LogicalKeyboardKey.arrowRight);
       }
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        'private:edit:${old.id}',
+        'source-private-edit',
       );
       await key(LogicalKeyboardKey.select);
       await _until(

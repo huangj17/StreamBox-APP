@@ -230,7 +230,7 @@ class _CatalogPageState extends ConsumerState<_CatalogPage> {
       } else {
         action = '管理服务器';
         icon = Icons.dns_outlined;
-        activate = () => context.push('/private-media');
+        activate = () => context.go(privateSourcesLocation);
       }
       if (folder == null && path == '/') _addContinue(slivers, preview: true);
       final request = _directory((connection: _account, key: folder?.id));
@@ -247,7 +247,7 @@ class _CatalogPageState extends ConsumerState<_CatalogPage> {
       title = '我的媒体';
       action = '管理服务器';
       icon = Icons.dns_outlined;
-      activate = () => context.push('/private-media');
+      activate = () => context.go(privateSourcesLocation);
       _addContinue(slivers);
       final store = ref.watch(privateStoreProvider);
       slivers.addAll(

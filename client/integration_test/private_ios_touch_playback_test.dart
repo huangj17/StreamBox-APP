@@ -73,6 +73,7 @@ void main() {
         }
       });
       await Future.wait([store.init(), settings.init()]);
+      // The legacy manager address now opens Settings › 配置源.
       final router = buildAppRouter(initialLocation: '/private-media');
       final container = ProviderContainer(
         overrides: [
@@ -84,7 +85,8 @@ void main() {
       addTearDown(container.dispose);
       addTearDown(router.dispose);
       // Text is delivered through the test IME; all buttons are operated by
-      // touch on the actual iPhone viewport, without focus requests or key events.
+      // touch on the actual iPhone viewport, without focus requests or key
+      // events. Only the hop from Settings to Home goes through the router.
       t.testTextInput.register();
       addTearDown(t.testTextInput.unregister);
       await t.pumpWidget(
@@ -93,7 +95,13 @@ void main() {
           child: sbTestApp(router: router, mobile: true, rootRouter: true),
         ),
       );
-      await _tap(t, find.text('新建连接'));
+      await _tap(t, find.text('新增'));
+      await _tap(t, find.text('WebDAV'));
+      await _until(
+        t,
+        () => find.text('新增 WebDAV 配置源').evaluate().isNotEmpty,
+        'WebDAV login sheet',
+      );
       for (final (i, value) in [_account, _fixture, _user, _password].indexed) {
         final field = find.byType(TextField).at(i);
         await _tap(t, field);
@@ -112,13 +120,10 @@ void main() {
         () => find.byType(TextField).evaluate().isEmpty,
         'login sheet dismissed',
       );
-      await _tap(
-        t,
-        find.descendant(
-          of: find.byKey(ValueKey(c.id)),
-          matching: find.text(_account),
-        ),
-      );
+      // The new server gets its own tab in Settings › 配置源.
+      await _tap(t, find.text('使用这个配置源'));
+      await _until(t, () => store.activeId == c.id, 'private source selected');
+      router.go('/');
       await _tap(t, find.text(_title));
       // Resume in the last third of a throttled movie so AVPlayer cannot
       // satisfy the seek using just its initial buffer.

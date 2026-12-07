@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/router/locations.dart';
 import '../../data/models/site.dart';
 import '../../data/models/source_health.dart';
 import '../../data/private_media/models.dart';
@@ -13,22 +14,33 @@ import '../home/providers/categories_provider.dart';
 import 'providers/source_library_provider.dart';
 import 'providers/source_provider.dart';
 
-/// 首页、私人直播和设置共用。关闭浮层后再进入管理页，返回时仍落在原入口。
-Future<void> showHomeSourcePicker(BuildContext context) async {
+/// 首页、私人直播和设置共用。
+///
+/// 「管理私人连接」关闭浮层后跳到设置 › 配置源的私人服务器分页
+/// （[privateSourcesLocation]）；本来就在配置源里时传 `manage: false` 不显示这一行。
+/// 其他选择关闭浮层后焦点回到原入口。
+Future<void> showHomeSourcePicker(
+  BuildContext context, {
+  bool manage = true,
+}) async {
   final router = GoRouter.maybeOf(context);
   final origin = FocusManager.instance.primaryFocus;
   final owner = ModalRoute.of(context);
   ModalRoute<dynamic>? sheet;
-  final manage = await showSbSheet<bool>(
+  final manageChosen = await showSbSheet<bool>(
     context,
     width: 820,
     builder: (context) {
       sheet = ModalRoute.of(context);
-      return const _HomeSourceSheet();
+      return _HomeSourceSheet(manage: manage);
     },
   );
   await sheet?.completed;
-  if (manage == true) await router?.push('/private-media');
+  if (manageChosen == true) {
+    // 换到设置分区，焦点交给配置源分页栏，不再回原入口
+    router?.go(privateSourcesLocation);
+    return;
+  }
   // 站点写入可能先重建底页，Navigator 不一定还记得原来的行。
   // 切换模式时旧入口可能已卸载；这时从新页面登记的入口接着操作。
   sbAfterFrame((_) {
@@ -49,7 +61,10 @@ Future<void> showHomeSourcePicker(BuildContext context) async {
 }
 
 class _HomeSourceSheet extends ConsumerStatefulWidget {
-  const _HomeSourceSheet();
+  const _HomeSourceSheet({required this.manage});
+
+  /// 显示「管理私人连接」
+  final bool manage;
 
   @override
   ConsumerState<_HomeSourceSheet> createState() => _HomeSourceSheetState();
@@ -180,15 +195,16 @@ class _HomeSourceSheetState extends ConsumerState<_HomeSourceSheet> {
                 debugLabel: 'home-source-private-${c.id}',
                 onPressed: () => _select(connectionId: c.id),
               ),
-            SbOptionRow(
-              key: const ValueKey('manage-private'),
-              title: '管理私人连接',
-              icon: Icons.settings_outlined,
-              debugLabel: 'home-source-manage-private',
-              onPressed: () {
-                if (!_saving) Navigator.pop(context, true);
-              },
-            ),
+            if (widget.manage)
+              SbOptionRow(
+                key: const ValueKey('manage-private'),
+                title: '管理私人连接',
+                icon: Icons.settings_outlined,
+                debugLabel: 'home-source-manage-private',
+                onPressed: () {
+                  if (!_saving) Navigator.pop(context, true);
+                },
+              ),
           ],
         ),
       ],

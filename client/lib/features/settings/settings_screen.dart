@@ -5,14 +5,12 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/image/image_cache_manager.dart';
 import '../../core/platform/platform_service.dart';
 import '../../data/cover/providers.dart';
-import '../../data/private_media/runtime.dart';
 import '../../ui/appearance.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -23,7 +21,7 @@ import '../../ui/overlays.dart';
 import '../../ui/shell.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart';
-import '../source/source_manage_page.dart';
+import '../source/source_tabs_panel.dart';
 import '../update/app_update_controller.dart';
 import '../update/app_update_widgets.dart';
 import 'settings_kit.dart';
@@ -40,14 +38,23 @@ part 'settings_panels.dart';
 ///
 /// 手机（`context.design.compact`）：单列，分区列表 → 进入分区内容，返回键回到列表。
 class SettingsScreen extends ConsumerStatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.privateSources = false});
+
+  /// 从「管理私人连接」「管理服务器」跳过来（`privateSourcesLocation`）：
+  /// 直接打开配置源，焦点进到分页栏，落在私人服务器分页上
+  final bool privateSources;
 
   @override
   ConsumerState<SettingsScreen> createState() => _SettingsScreenState();
 }
 
 enum _Section {
-  source('配置源', '首页片源、配置源和站点', Icons.link_rounded, Color(0xFF4B8DFF)),
+  source(
+    '配置源',
+    '公共片源，WebDAV、Emby、Jellyfin 服务器',
+    Icons.link_rounded,
+    Color(0xFF4B8DFF),
+  ),
   player(
     '播放',
     '硬件解码、默认播放速度',
@@ -96,6 +103,9 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   bool _inContent = false;
   SbShellScope? _shell;
 
+  /// 配置源先显示私人服务器分页（只对跳过来后的第一次有效，换了分区就作废）
+  bool _preferPrivate = false;
+
   bool get _compact => context.design.compact;
   _Section get _shown => _compact ? (_open ?? _section) : _section;
 
@@ -104,6 +114,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     super.initState();
     FocusManager.instance.addListener(_onFocusChange);
     HardwareKeyboard.instance.addHandler(_onHardwareKey);
+    if (widget.privateSources) {
+      _section = _Section.source;
+      _open = _Section.source;
+      _preferPrivate = true;
+    }
   }
 
   @override
@@ -112,6 +127,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     if (!_autofocusDecided) {
       _autofocusDecided = true;
       _mayAutofocus = sbPageMayAutofocus(context);
+      // 跳过来的：焦点不落在左栏，直接进配置源的分页栏
+      if (widget.privateSources) {
+        _mayAutofocus = false;
+        if (PlatformService.needsFocusSystem) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _shown == _Section.source) _enterContent();
+          });
+        }
+      }
     }
     final shell = SbShellScope.maybeOf(context);
     // 切到别的分区时外壳会先带着新分区重建一次：只认设置分区的外壳
@@ -189,12 +213,13 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       setState(() {
         _section = s;
         _mem = null;
+        _preferPrivate = false;
       });
     }
     _registerEntry();
   }
 
-  /// 进入内容区：回到上次停留的位置，否则落在第一项（配置源落在当前分组）
+  /// 进入内容区：回到上次停留的位置，否则落在第一项（配置源落在当前分页）
   void _enterContent() {
     final mem = _mem;
     if (mem != null &&
@@ -335,7 +360,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   void _closeSection() {
     final s = _open ?? _section;
-    setState(() => _open = null);
+    setState(() {
+      _open = null;
+      _preferPrivate = false;
+    });
     _registerEntry();
     if (!PlatformService.needsFocusSystem) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -489,38 +517,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Widget _panel(_Section s) => switch (s) {
-    _Section.source when ref.watch(activePrivateConnectionProvider) != null =>
-      _privatePanel(sourceEntry: true),
-    _Section.source => SourceManagePage(
-      embedded: true,
+    _Section.source => SourceTabsPanel(
       entryFocusNode: _sourceEntry,
+      preferPrivate: _preferPrivate,
     ),
     _Section.player => const _PlayerPanel(),
     _Section.look => const _LookPanel(),
     _Section.cover => const _CoverPanel(),
     _Section.about => const _AboutPanel(),
   };
-
-  Widget _privatePanel({bool sourceEntry = false}) {
-    final active = ref.watch(activePrivateConnectionProvider);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SetHeader(
-          title: '私人媒体',
-          lead: active == null
-              ? '添加私人服务器后，可以在首页切换片源。'
-              : '当前使用「${active.name}」。首页、片库、搜索和观看记录仅显示此连接的内容。',
-        ),
-        SbButton(
-          label: '管理私人服务器',
-          icon: Icons.dns_outlined,
-          focusNode: sourceEntry ? _sourceEntry : null,
-          onPressed: () => context.push('/private-media'),
-        ),
-      ],
-    );
-  }
 
   Widget _buildCompact(BuildContext context) {
     final open = _open;

@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import '../../core/network/source_error_message.dart';
 import '../../core/network/url_policy.dart';
 import '../../core/platform/platform_service.dart';
+import '../../core/router/locations.dart';
 import '../../data/lan/phone_input_server.dart';
 import '../../data/local/source_storage.dart';
 import '../../data/models/site.dart';
@@ -39,13 +40,17 @@ const _sourceLead = '配置目录决定首页和搜索里能看到哪些站点�
 
 /// 配置源管理（v3）。
 ///
-/// - 设置 › 配置源里以 [embedded] 方式嵌入（外面的设置窗口负责滚动和返回键）。
+/// - 设置 › 配置源的「公共片源」分页里以 [embedded] + [tabbed] 方式嵌入（外面
+///   的设置窗口负责滚动和返回键，标题和私人服务器由分页栏负责）。
 /// - `/source` 单独推入时自带深色玻璃窗口和返回按钮。
 ///
-/// 从上到下：首页片源 / 添加配置源 → 配置源分组标签 → 当前分组的操作、仓库、
+/// 从上到下：首页片源 / 添加配置 → 配置源分组标签 → 当前分组的操作、仓库、
 /// 站点列表 → 异常片源筛选。每个站点只有一个遥控器停留点，OK 打开管理面板。
 class SourceManagePage extends ConsumerStatefulWidget {
   final bool embedded;
+
+  /// 放在设置 › 配置源的分页里：不画标题，也不再列私人服务器入口
+  final bool tabbed;
 
   /// 进入内容区时请求这个节点：焦点会被转到当前分组标签上
   final FocusNode? entryFocusNode;
@@ -53,6 +58,7 @@ class SourceManagePage extends ConsumerStatefulWidget {
   const SourceManagePage({
     super.key,
     this.embedded = false,
+    this.tabbed = false,
     this.entryFocusNode,
   });
 
@@ -76,6 +82,18 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
 
   void _routeEntryFocus() {
     if (_entryFocus.hasPrimaryFocus) _requestGroupFocus();
+  }
+
+  /// 用方向键从上面（首页片源、分页栏）走进分组标签：落在已选的分组上，
+  /// 不落在离得最近的那一个上
+  void _onGroupFocus(String url, bool focused) {
+    if (!focused || url == _selectedGroup) return;
+    final from = SbFocusMotion.recentFrom;
+    if (from == null || _groupNodes.values.contains(from)) return;
+    final target = _groupNodes[_selectedGroup];
+    if (target != null && sbNodeAlive(target) && target.canRequestFocus) {
+      target.requestFocus();
+    }
   }
 
   @override
@@ -234,7 +252,12 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (widget.embedded)
+        if (widget.tabbed)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 24),
+            child: Text(_sourceLead, style: SbText.sub.copyWith(height: 1.5)),
+          )
+        else if (widget.embedded)
           const SetHeader(title: '配置源', lead: _sourceLead)
         else
           Padding(
@@ -256,12 +279,14 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
               title: '首页片源',
               subtitle: '${library.activeSites.length} 个片源已启用 · 搜索汇总所有已启用片源',
               trailing: SbValueTrailing(home?.name ?? '暂无可用片源'),
-              onPressed: () => showHomeSourcePicker(context),
+              // 设置里的配置源本身就能管理私人服务器
+              onPressed: () =>
+                  showHomeSourcePicker(context, manage: !widget.embedded),
             ),
             SbSettingRow(
               focusNode: _addFocus,
               leading: const SetIcon(icon: Icons.add_rounded),
-              title: _loading ? '正在添加…' : '添加配置源',
+              title: _loading ? '正在添加…' : '添加 CMS / TVBox 配置',
               subtitle: '支持 CMS 接口、TVBox 配置和 OuonnkiTV 片源列表',
               disabled: _loading,
               trailing: const Icon(Icons.chevron_right_rounded, size: 30),
@@ -314,6 +339,8 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
                           : null,
                       over: GlassOver.content,
                       focusNode: _groupNodes[groups[index].url],
+                      onFocusChange: (focused) =>
+                          _onGroupFocus(groups[index].url, focused),
                       onPressed: () => setState(() {
                         _selectedGroup = groups[index].url;
                       }),
@@ -338,14 +365,16 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
             });
           },
         ),
-        const SetGroupTitle('私人媒体'),
-        SbSettingRow(
-          title: '管理私人服务器',
-          subtitle: '添加 WebDAV、Emby 或 Jellyfin；选中后各页面切换到该账号',
-          leading: const SetIcon(icon: Icons.dns_outlined),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onPressed: () => context.push('/private-media'),
-        ),
+        if (!widget.tabbed) ...[
+          const SetGroupTitle('私人媒体'),
+          SbSettingRow(
+            title: '管理私人服务器',
+            subtitle: '添加 WebDAV、Emby 或 Jellyfin；选中后各页面切换到该账号',
+            leading: const SetIcon(icon: Icons.dns_outlined),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onPressed: () => context.go(privateSourcesLocation),
+          ),
+        ],
       ],
     );
 

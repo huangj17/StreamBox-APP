@@ -4,15 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:go_router/go_router.dart';
 import 'package:streambox/data/private_media/media_server.dart'
     show RevocableMediaSession;
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
-import 'package:streambox/features/private_media/private_connections_screen.dart';
+import 'package:streambox/ui/overlays.dart';
 
-import 'support/sb_harness.dart';
+import 'support/source_tabs_harness.dart';
 
 class _MemoryStore extends PrivateStore {
   final accounts = <String, PrivateConnection>{};
@@ -98,62 +97,52 @@ Future<void> _key(WidgetTester t, LogicalKeyboardKey key) async {
   await t.pumpAndSettle();
 }
 
-Future<(ProviderContainer, GoRouter)> _pump(
+/// 分页上停留超过 400ms 自动切换
+Future<void> _dwell(WidgetTester t) async {
+  await t.pump(const Duration(milliseconds: 450));
+  await t.pumpAndSettle();
+}
+
+/// 设置 › 配置源分页；[attempts] 收集新的登录尝试（不含编辑时回收旧令牌）
+Future<ProviderContainer> _pump(
   WidgetTester t,
   _MemoryStore store,
   List<_Login> attempts,
-) async {
-  useTvScreen(t);
-  final container = ProviderContainer(
-    overrides: [
-      ...sbTestOverrides(),
-      privateStoreProvider.overrideWithValue(store),
-    ],
-  );
-  final router = GoRouter(
-    initialLocation: '/private/connections',
-    routes: [
-      GoRoute(path: '/', builder: (_, _) => const Text('测试首页')),
-      GoRoute(
-        path: '/private/connections',
-        builder: (_, _) => PrivateConnectionsScreen(
-          createAdapter: (c, initial) {
-            final login = _Login(c);
-            if (initial.isEmpty) attempts.add(login);
-            return login;
-          },
-        ),
-      ),
-    ],
-  );
-  addTearDown(container.dispose);
-  addTearDown(router.dispose);
-  await t.pumpWidget(
-    UncontrolledProviderScope(
-      container: container,
-      child: sbTestApp(router: router),
-    ),
-  );
-  await t.pumpAndSettle();
-  return (container, router);
-}
+) => pumpSourceTabs(
+  t,
+  store: store,
+  createAdapter: (c, initial) {
+    final login = _Login(c);
+    if (initial.isEmpty) attempts.add(login);
+    return login;
+  },
+);
 
 void main() {
   const ok = LogicalKeyboardKey.select,
       down = LogicalKeyboardKey.arrowDown,
+      up = LogicalKeyboardKey.arrowUp,
+      left = LogicalKeyboardKey.arrowLeft,
       right = LogicalKeyboardKey.arrowRight;
+
+  /// 从正在使用的私人分页进入「编辑连接」
+  const edit = [down, down, ok];
 
   testWidgets(
     'remote can add an authenticated account, edit its credentials, select it, and return to public',
     (t) async {
       final store = _MemoryStore(), attempts = <_Login>[];
-      final (container, router) = await _pump(t, store, attempts);
-      expect(_focus, 'private:add');
+      final container = await _pump(t, store, attempts);
+      expect(_focus, 'source-tab-public');
+      await _key(t, right);
+      expect(_focus, 'source-tab-add');
+      await _key(t, ok);
+      expect(_focus, 'source-kind-emby');
+      await _key(t, down);
+      expect(_focus, 'source-kind-jellyfin');
       await _key(t, ok);
       expect(_focus, 'private:form:kind');
-      await _key(t, ok);
-      await _key(t, down);
-      await _key(t, ok);
+      expect(find.text('新增 Jellyfin 配置源'), findsOneWidget);
       expect(find.text('Jellyfin'), findsOneWidget);
       for (final (index, value) in [
         '家庭片库',
@@ -185,13 +174,14 @@ void main() {
       expect(store.keys[c.id], 'server-token');
       expect(attempts.single.closes, 1);
       expect(container.read(privateSourceRevisionProvider), 1);
+      // 新增只多一个分页，不改变正在使用的配置源
+      expect(_focus, 'source-tab-${c.id}');
+      expect(store.active, isNull);
 
       await _key(t, down);
-      expect(_focus, 'private:public');
+      expect(_focus, 'source-private-use');
       await _key(t, down);
-      expect(_focus, 'private:use:${c.id}');
-      await _key(t, right);
-      expect(_focus, 'private:edit:${c.id}');
+      expect(_focus, 'source-private-edit');
       await _key(t, ok);
       expect(
         t.widget<TextField>(find.byType(TextField).last).controller!.text,
@@ -204,19 +194,26 @@ void main() {
       await t.pumpAndSettle();
       expect(store.accounts.length, 1);
       expect(store.keys[c.id], 'rotated-token');
-      await _key(t, LogicalKeyboardKey.arrowLeft);
-      expect(_focus, 'private:use:${c.id}');
+      expect(_focus, 'source-private-edit');
+      await _key(t, up);
+      expect(_focus, 'source-private-use');
       await _key(t, ok);
       expect(store.active, c.id);
-      expect(find.text('测试首页'), findsOneWidget);
-      router.go('/private/connections');
-      await t.pumpAndSettle();
+      expect(find.text('正在使用这个配置源'), findsOneWidget);
+
+      await _key(t, up);
+      expect(_focus, 'source-tab-${c.id}');
+      await _key(t, left);
+      expect(_focus, 'source-tab-public');
+      await _dwell(t);
       await _key(t, down);
+      expect(_focus, 'source-public-use');
       await _key(t, ok);
       expect(store.active, isNull);
       expect(store.accounts.length, 1);
-      expect(find.text('测试首页'), findsOneWidget);
+      expect(SbToast.current.value?.message, '已切回公共片源');
       expect(container.read(privateSourceRevisionProvider), 4);
+      expect(t.takeException(), isNull);
     },
   );
 
@@ -224,7 +221,13 @@ void main() {
     'cancel and rejected address cannot publish credentials or a late login',
     (t) async {
       final store = _MemoryStore(), attempts = <_Login>[];
-      final (container, _) = await _pump(t, store, attempts);
+      final container = await _pump(t, store, attempts);
+      await _key(t, right);
+      await _key(t, ok);
+      for (final key in [down, down]) {
+        await _key(t, key);
+      }
+      expect(_focus, 'source-kind-webdav');
       await _key(t, ok);
       final url = find.byType(TextField).at(1);
       await t.enterText(url, 'https://nas.example/dav?secret=bad');
@@ -241,7 +244,7 @@ void main() {
       await t.pumpAndSettle();
       expect(store.accounts, isEmpty);
       expect(container.read(privateSourceRevisionProvider), 0);
-      expect(_focus, 'private:add');
+      expect(_focus, 'source-tab-add');
     },
   );
 
@@ -259,8 +262,9 @@ void main() {
       );
       await store.add(old, 'original-token');
       await store.select(old.id);
-      final (container, _) = await _pump(t, store, attempts);
-      for (final key in [down, down, right, ok]) {
+      final container = await _pump(t, store, attempts);
+      expect(_focus, 'source-tab-old');
+      for (final key in edit) {
         await _key(t, key);
       }
       await t.enterText(find.byType(TextField).last, 'password');
@@ -280,6 +284,9 @@ void main() {
       expect(saved.authDeviceId, attempts.single.connection.authDeviceId);
       expect(store.keys, {freshId: 'token-for-new-device'});
       expect(container.read(privateSourceRevisionProvider), 1);
+      // 原分页换成新编号的分页，焦点跟过去
+      expect(_focus, 'source-tab-$freshId');
+      expect(find.text('正在使用这个配置源'), findsOneWidget);
     },
   );
 
@@ -306,7 +313,7 @@ void main() {
       await store.add(old, 'old-key');
       await store.select(old.id);
       await _pump(t, store, attempts);
-      for (final key in [down, down, right, ok]) {
+      for (final key in edit) {
         await _key(t, key);
       }
       await t.enterText(find.byType(TextField).at(1), 'https://nas.example$to');
@@ -321,6 +328,7 @@ void main() {
       expect(saved.base.path, to);
       expect(store.active, saved.id);
       expect(store.keys, {saved.id: 'new-key'});
+      expect(_focus, keep ? 'source-private-edit' : 'source-tab-${saved.id}');
     });
   }
 
@@ -338,9 +346,10 @@ void main() {
         userId: 'original',
       );
       await store.add(old, 'old-token');
+      await store.select(old.id);
       await _pump(t, store, attempts);
-      for (final k in [down, down, right, ok]) {
-        await _key(t, k);
+      for (final key in edit) {
+        await _key(t, key);
       }
       await t.enterText(find.byType(TextField).last, 'pass');
       await _key(t, down);
@@ -352,7 +361,7 @@ void main() {
       expect(attempts.single.logouts, 0);
       expect(attempts.single.closes, 1);
       await _key(t, LogicalKeyboardKey.escape);
-      expect(_focus, 'private:edit:existing');
+      expect(_focus, 'source-private-edit');
     },
   );
 
@@ -370,17 +379,21 @@ void main() {
         'secret',
       );
       await store.select('a');
-      final (container, _) = await _pump(t, store, []);
-      for (final key in [down, down, right, right, ok]) {
+      final container = await _pump(t, store, []);
+      for (final key in [down, down, down]) {
         await _key(t, key);
       }
+      expect(_focus, 'source-private-remove');
+      await _key(t, ok);
       expect(_focus, 'confirm-cancel');
       await _key(t, right);
       await _key(t, ok);
       expect(store.accounts, isEmpty);
       expect(store.active, isNull);
-      expect(_focus, 'private:add');
+      // 删掉正在使用的配置源后回到公共片源分页
+      expect(_focus, 'source-tab-public');
       expect(container.read(privateSourceRevisionProvider), 1);
+      expect(t.takeException(), isNull);
     },
   );
 }

@@ -275,7 +275,7 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
                 ),
                 if (!loading && group == null)
                   Text(
-                    '使用上方「添加配置源」开始',
+                    '使用上方「添加 CMS / TVBox 配置」开始',
                     textAlign: TextAlign.center,
                     style: SbText.sub,
                   ),

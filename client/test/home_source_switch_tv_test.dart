@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:streambox/core/router/locations.dart';
 import 'package:streambox/data/local/source_storage.dart';
 import 'package:streambox/data/models/category.dart';
 import 'package:streambox/data/models/site.dart';
@@ -93,11 +94,18 @@ Future<ProviderContainer> _pump(
               ),
             ),
           ),
+          GoRoute(
+            path: '/settings',
+            pageBuilder: (_, s) => sbSectionPage(
+              s,
+              Center(
+                child: Text(
+                  opensPrivateSources(s.uri) ? '设置 › 配置源 › 私人服务器' : '设置',
+                ),
+              ),
+            ),
+          ),
         ],
-      ),
-      GoRoute(
-        path: '/private-media',
-        builder: (_, _) => const Center(child: Text('连接管理页')),
       ),
     ],
   );
@@ -177,7 +185,7 @@ void main() {
     expect(home.focusLabel, 'home-add-source');
   });
 
-  testWidgets('私人切私人不读取公共源；保存失败保留选中项和焦点，成功后可返回管理入口', (tester) async {
+  testWidgets('私人切私人不读取公共源；保存失败保留选中项和焦点；管理入口跳到设置 › 配置源', (tester) async {
     final store = _Accounts()..activeId = 'alice';
     final container = await _pump(tester, store: store);
     await _press(tester, _ok);
@@ -196,10 +204,8 @@ void main() {
     await _press(tester, _down);
     expect(home.focusLabel, 'home-source-manage-private');
     await _press(tester, _ok);
-    expect(find.text('连接管理页'), findsOneWidget);
-    await _press(tester, _back);
     expect(find.byKey(_sheet), findsNothing);
-    expect(home.focusLabel, 'private-page-action');
+    expect(find.text('设置 › 配置源 › 私人服务器'), findsOneWidget);
     expect(container.exists(sitesProvider), isFalse);
     expect(container.exists(sourceHealthProvider), isFalse);
   });

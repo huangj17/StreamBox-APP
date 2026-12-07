@@ -12,7 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:streambox/core/platform/platform_service.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
-import 'package:streambox/features/private_media/private_connections_screen.dart';
+import 'package:streambox/features/settings/settings_screen.dart';
 
 import '../test/support/sb_harness.dart';
 
@@ -189,7 +189,8 @@ void main() {
           ...sbTestOverrides(),
           privateStoreProvider.overrideWithValue(store),
         ],
-        child: sbTestApp(home: const PrivateConnectionsScreen()),
+        // 「管理私人连接」打开的设置 › 配置源
+        child: sbTestApp(home: const SettingsScreen(privateSources: true)),
       ),
     );
     await t.pumpAndSettle();
@@ -220,10 +221,9 @@ void main() {
     }
 
     const down = LogicalKeyboardKey.arrowDown, ok = LogicalKeyboardKey.select;
-    await focus('private:add');
-    await key(down, 'private:public');
-    await key(down, 'private:use:$id');
-    await key(LogicalKeyboardKey.arrowRight, 'private:edit:$id');
+    await focus('source-tab-$id');
+    await key(down, 'source-private-use');
+    await key(down, 'source-private-edit');
     await key(ok, 'private:form:kind');
     await key(down, 'private:form:name');
     await key(down, 'private:form:url');
@@ -237,7 +237,7 @@ void main() {
     await key(down, 'private:form:password');
     t.testTextInput.enterText(_new);
     await key(down, 'private:form:save');
-    await key(ok, 'private:edit:$id');
+    await key(ok, 'source-private-edit');
     expect(accepted, 1);
     expect(rejected, 0);
     await t.pumpWidget(const SizedBox());
