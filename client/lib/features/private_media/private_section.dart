@@ -1,25 +1,44 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../core/platform/voice_input.dart';
+import '../../core/platform/platform_service.dart';
 import '../../core/router/locations.dart';
+import '../../data/models/video_item.dart';
 import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
 import '../../data/private_media/runtime.dart';
+import '../../ui/appearance.dart';
 import '../../ui/backdrop.dart';
+import '../../ui/cards.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
 import '../../ui/focus.dart';
+import '../../ui/glass.dart';
+import '../../ui/layout.dart';
 import '../../ui/overlays.dart';
 import '../../ui/shell.dart';
 import '../../ui/tokens.dart';
-import '../settings/settings_kit.dart';
+import '../../widgets/tv_focus.dart';
+import '../detail/widgets/detail_widgets.dart';
+import '../home/home_screen.dart';
+import '../library/library_data.dart';
+import '../library/library_grid.dart';
+import '../search/search_screen.dart';
 import '../source/home_source_picker.dart';
+import 'private_library_screen.dart';
+import 'private_player_screen.dart';
+import 'private_titles.dart';
 
+part 'private_actions.dart';
+part 'private_detail_pages.dart';
 part 'private_section_page.dart';
 part 'private_section_widgets.dart';
+part 'private_title_page.dart';
 
 /// 私人服务器是六栏导航的当前片源；目录栈只属于当前账号、当前分区。
 class PrivateSection extends StatelessWidget {
@@ -29,12 +48,16 @@ class PrivateSection extends StatelessWidget {
     required this.path,
     this.initialKeyword,
     this.voiceRequest,
+    this.initialView,
   });
 
   final PrivateConnection connection;
   final String path;
   final String? initialKeyword;
   final int? voiceRequest;
+
+  /// 片库先选中的媒体库（首页某一行的「查看全部」）
+  final String? initialView;
 
   @override
   Widget build(BuildContext context) =>
@@ -74,9 +97,15 @@ class _BrowserState extends State<_Browser> {
     final from = _stack.last.from;
     setState(_stack.removeLast);
     sbAfterFrame((_) {
-      if (mounted && sbNodeAlive(from) && from!.canRequestFocus) {
+      if (!mounted) return;
+      if (sbNodeAlive(from) && from!.canRequestFocus) {
         from.requestFocus();
+        return;
       }
+      // 原来那张卡片已经不在了（比如在详情页里取消了收藏）：落在这一页的入口
+      final focus = FocusManager.instance.primaryFocus;
+      if (sbNodeAlive(focus) && focus is! FocusScopeNode) return;
+      SbShellScope.maybeOf(context)?.focusEntry();
     });
   }
 
@@ -86,6 +115,45 @@ class _BrowserState extends State<_Browser> {
     _up();
     return true;
   }
+
+  /// 第一层：首页、片库、搜索和公共片源同一套页面；我的、直播是私人服务器
+  /// 自己的列表页
+  Widget _root(PrivateSection section, bool active) => switch (section.path) {
+    '/' => HomeScreen(private: section.connection),
+    '/library' => PrivateLibraryScreen(
+      connection: section.connection,
+      initialView: section.initialView,
+    ),
+    '/search' => SearchScreen(
+      private: section.connection,
+      initialKeyword: section.initialKeyword,
+      voiceRequest: section.voiceRequest,
+    ),
+    _ => _CatalogPage(
+      section: section,
+      active: active,
+      openFolder: _openFolder,
+    ),
+  };
+
+  /// 往下打开的一层：电影、剧集和季是详情页，其他目录是海报网格
+  Widget _level(PrivateSection section, PrivateItem item, bool active) =>
+      switch (item.kind) {
+        MediaKind.folder => _FolderPage(
+          key: ValueKey(('folder', item.id)),
+          section: section,
+          item: item,
+          active: active,
+          up: _up,
+        ),
+        _ => _TitlePage(
+          key: ValueKey(('series', item.id)),
+          section: section,
+          item: item,
+          active: active,
+          up: _up,
+        ),
+      };
 
   @override
   Widget build(BuildContext context) {
@@ -99,27 +167,24 @@ class _BrowserState extends State<_Browser> {
             excluding: i != _stack.length,
             child: TickerMode(
               enabled: i == _stack.length,
-              child: _CatalogPage(
-                section: section,
-                folder: i == 0 ? null : _stack[i - 1].item,
-                active: i == _stack.length,
-                openFolder: _openFolder,
-                up: _up,
-              ),
+              child: i == 0
+                  ? _root(section, i == _stack.length)
+                  : _level(section, _stack[i - 1].item, i == _stack.length),
             ),
           ),
       ],
     );
+    final scoped = PrivateBrowserScope(openFolder: _openFolder, child: pages);
     if (Router.maybeOf(context)?.backButtonDispatcher == null) {
       return PopScope(
         canPop: _stack.isEmpty,
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) _back();
         },
-        child: pages,
+        child: scoped,
       );
     }
-    return BackButtonListener(onBackButtonPressed: _back, child: pages);
+    return BackButtonListener(onBackButtonPressed: _back, child: scoped);
   }
 }
 
@@ -135,24 +200,3 @@ final _directory = FutureProvider.autoDispose
     .family<List<PrivateItem>, _Request>(
       (ref, r) => ref.watch(privateAdapterProvider(r.connection)).browse(r.key),
     );
-final _search = FutureProvider.autoDispose.family<List<PrivateItem>, _Request>(
-  (ref, r) => ref.watch(privateAdapterProvider(r.connection)).search(r.key!),
-);
-final _favoriteRevision = StateProvider.family<int, String>((_, _) => 0);
-final _resume = FutureProvider.autoDispose
-    .family<List<PrivateItem>, PrivateConnection>((ref, c) async {
-      ref.watch(privateCatalogRevisionProvider(c.id));
-      final adapter = ref.watch(privateAdapterProvider(c));
-      var cancelled = false;
-      ref.onDispose(() => cancelled = true);
-      await ref.watch(privatePlaybackSyncProvider).settled(c.id);
-      return cancelled ? const <PrivateItem>[] : adapter.resume();
-    });
-
-bool _finished(PrivateItem item) => item.isFinished();
-
-List<PrivateItem> _localContinue(List<PrivateItem> history) => [
-  for (final item in history)
-    if (item.playable && item.position > Duration.zero && !_finished(item))
-      item,
-];

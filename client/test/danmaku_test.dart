@@ -7,8 +7,10 @@ import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/danmaku/danmaku_api.dart';
 import 'package:streambox/data/local/danmaku_settings.dart';
+import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/features/player/danmaku/danmaku_controller.dart';
 import 'package:streambox/features/player/danmaku/danmaku_layer.dart';
+import 'package:streambox/features/private_media/private_player_screen.dart';
 
 /// 假的弹幕服务器：按路径回 JSON，记下每个请求
 class _Server implements HttpClientAdapter {
@@ -594,6 +596,40 @@ void main() {
       expect(c.available, isFalse);
       expect(c.status, DanmakuStatus.off);
       c.dispose();
+    });
+  });
+
+  group('privateDanmakuQuery', () {
+    test('剧集带上剧名和季集，电影按片名，WebDAV 按文件名', () {
+      final ep = privateDanmakuQuery(
+        const PrivateItem(
+          id: 'e',
+          title: '第五集',
+          kind: MediaKind.episode,
+          seriesName: '漫长的季节',
+          season: 2,
+          episode: 5,
+        ),
+      );
+      expect(ep.title, '漫长的季节');
+      expect(ep.episode, 5);
+      expect(ep.fileName, '漫长的季节 S02E05');
+
+      final movie = privateDanmakuQuery(
+        const PrivateItem(id: 'm', title: '流浪地球（2019）', kind: MediaKind.movie),
+      );
+      expect(movie.title, '流浪地球');
+      expect(movie.fileName, isNull);
+
+      final file = privateDanmakuQuery(
+        const PrivateItem(
+          id: 'f',
+          title: 'Show.S01E03.1080p.mkv',
+          kind: MediaKind.file,
+        ),
+      );
+      expect(file.title, isEmpty);
+      expect(file.fileName, 'Show.S01E03.1080p.mkv');
     });
   });
 }

@@ -31,9 +31,16 @@ class BackdropSpec {
     this.headers,
     this.seed,
     this.lookup = true,
+    this.image,
+    this.imageKey,
   });
 
   final String? url;
+
+  /// 自带的图片（私人服务器用连接自己的凭据取图，不落盘）。优先于 [url]，
+  /// 不会按片名查封面。[imageKey] 用来判断是不是同一张。
+  final ImageProvider? image;
+  final String? imageKey;
   final String title;
   final String? year;
 
@@ -50,7 +57,8 @@ class BackdropSpec {
   final Map<String, String>? headers;
 
   String get key =>
-      '${url ?? ''}|$title|${seed ?? ''}|${alignment.x},${alignment.y}';
+      '${url ?? ''}|$title|${seed ?? ''}|${alignment.x},${alignment.y}'
+      '|${image == null ? '' : imageKey ?? identityHashCode(image)}';
 
   @override
   bool operator ==(Object other) => other is BackdropSpec && other.key == key;
@@ -174,7 +182,15 @@ class StageBlurScope extends InheritedNotifier<StageBlur> {
 
 /// 整屏背景图层：背景图 + 三条遮罩渐变。放在 Navigator 下面，页面背景透明。
 class StageBackdrop extends ConsumerStatefulWidget {
-  const StageBackdrop({super.key, required this.blur});
+  const StageBackdrop({
+    super.key,
+    required this.blur,
+    this.privateOnly = false,
+  });
+
+  /// 正在使用私人服务器：只显示自带图片（[BackdropSpec.image]，用连接自己的
+  /// 凭据取的图），图片地址和按片名查封面都不用，没有图时只画颜色渐变。
+  final bool privateOnly;
 
   /// 输出：流畅档的预模糊位图
   final StageBlur blur;
@@ -250,9 +266,15 @@ class _StageBackdropState extends ConsumerState<StageBackdrop>
   Future<void> _load(BackdropSpec spec, {required bool instant}) async {
     if (_top?.spec == spec) return;
     final gen = ++_resolveGen;
-    var url = spec.url?.trim() ?? '';
+    final own = spec.image;
+    final privateOnly = widget.privateOnly;
+    var url = privateOnly ? '' : spec.url?.trim() ?? '';
     var headers = spec.headers;
-    if (url.isEmpty && spec.lookup && spec.title.trim().isNotEmpty) {
+    if (!privateOnly &&
+        own == null &&
+        url.isEmpty &&
+        spec.lookup &&
+        spec.title.trim().isNotEmpty) {
       try {
         final r = await ref
             .read(coverResolverProvider)
@@ -273,7 +295,7 @@ class _StageBackdropState extends ConsumerState<StageBackdrop>
         duration: instant ? Duration.zero : const Duration(milliseconds: 600),
       ),
     );
-    if (url.isEmpty) {
+    if (own == null && url.isEmpty) {
       layer.failed = true;
       _push(layer);
       return;
@@ -281,11 +303,12 @@ class _StageBackdropState extends ConsumerState<StageBackdrop>
     final provider = ResizeImage.resizeIfNeeded(
       1920,
       null,
-      CachedNetworkImageProvider(
-        url,
-        headers: headers,
-        cacheManager: AppImageCacheManager(),
-      ),
+      own ??
+          CachedNetworkImageProvider(
+            url,
+            headers: headers,
+            cacheManager: AppImageCacheManager(),
+          ),
     );
     final stream = provider.resolve(ImageConfiguration.empty);
     late final ImageStreamListener listener;

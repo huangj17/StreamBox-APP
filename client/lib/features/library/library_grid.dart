@@ -15,7 +15,7 @@ import '../../ui/focus.dart';
 import '../../ui/layout.dart';
 import '../../ui/shell.dart';
 import '../../ui/tokens.dart';
-import '../home/providers/categories_provider.dart';
+import '../private_media/private_titles.dart';
 import '../shared/title_actions.dart';
 import 'library_data.dart';
 
@@ -104,7 +104,7 @@ class LibraryGrid extends ConsumerStatefulWidget {
   });
 
   /// null：还不知道加载哪个分类（分类列表加载中），显示骨架
-  final LibraryFeed? feed;
+  final TitleFeed? feed;
   final LibrarySort sort;
   final String categoryName;
   final ScrollController? controller;
@@ -144,7 +144,7 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
     value: 1,
   );
   ScrollController? _own;
-  LibraryFeed? _feed;
+  TitleFeed? _feed;
   bool _hadItems = false;
 
   /// 每部片子一个焦点节点（按片子而不是位置），上下键直接在同一列里走：
@@ -196,7 +196,7 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
     super.dispose();
   }
 
-  void _attach(LibraryFeed? feed) {
+  void _attach(TitleFeed? feed) {
     _feed?.removeListener(_onFeed);
     if (_nodes.isNotEmpty && !identical(_feed, feed)) {
       // 旧网格这一帧结束才卸载，节点等它卸载后再释放
@@ -251,7 +251,7 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
   void _load() {
     final feed = _feed;
     if (feed == null) return;
-    feed.load(ref.read(cmsApiProvider));
+    feed.loadMore(ref);
   }
 
   /// 第一页撑不满一屏时（没有滚动就不会触发「滚到底」）继续加载
@@ -331,11 +331,12 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
     ref
         .read(stageBackdropProvider.notifier)
         .show(
-          BackdropSpec(
-            url: v.cover.trim().isEmpty ? null : v.cover,
-            title: v.title,
-            year: v.year,
-          ),
+          privateBackdropOf(ref, v) ??
+              BackdropSpec(
+                url: v.cover.trim().isEmpty ? null : v.cover,
+                title: v.title,
+                year: v.year,
+              ),
         );
     final feed = _feed;
     if (feed != null &&
@@ -424,7 +425,7 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
     );
   }
 
-  Widget _grid(LibraryGridMetrics m, LibraryFeed feed) {
+  Widget _grid(LibraryGridMetrics m, TitleFeed feed) {
     final items = widget.sort.apply(List.of(feed.items));
     _order = [for (final v in items) _keyOf(v)];
     final index = <String, int>{
@@ -473,6 +474,7 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
             builder: (cardCtx) => SbPosterCard.poster(
               title: v.title,
               imageUrl: v.cover,
+              image: privateArtworkOf(v),
               year: v.year,
               subtitle: _subtitle(v),
               width: m.cardW,
@@ -495,7 +497,7 @@ class _LibraryGridState extends ConsumerState<LibraryGrid>
     );
   }
 
-  Widget _footer(LibraryFeed feed) {
+  Widget _footer(TitleFeed feed) {
     if (feed.loading) {
       return SizedBox(
         height: 160,

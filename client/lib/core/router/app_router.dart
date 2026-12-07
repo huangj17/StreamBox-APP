@@ -6,7 +6,6 @@ import '../../data/models/category.dart';
 import '../../data/models/episode.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
-import '../../data/private_media/models.dart';
 import '../../data/private_media/runtime.dart';
 import '../../features/detail/aggregate_detail_screen.dart';
 import '../../features/detail/detail_screen.dart';
@@ -111,8 +110,8 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
           context,
           listen: false,
         ).read(activePrivateConnectionProvider);
-        final target = state.extra;
-        if (target is! ({PrivateConnection connection, PrivateItem item}) ||
+        final target = privatePlaybackOf(state.extra);
+        if (target == null ||
             !identical(active, target.connection) ||
             !target.item.playable) {
           return '/';
@@ -120,8 +119,7 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
         return null;
       },
       pageBuilder: (_, state) {
-        final target =
-            state.extra as ({PrivateConnection connection, PrivateItem item});
+        final target = privatePlaybackOf(state.extra)!;
         return sbPage(
           state,
           Consumer(
@@ -133,6 +131,7 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
                 return PrivatePlayerScreen(
                   connection: target.connection,
                   item: target.item,
+                  episodes: target.episodes,
                 );
               }
               // A deleted/reauthenticated account must also revoke an already
@@ -273,6 +272,7 @@ Page<void> _sourceSection(GoRouterState state, Widget publicPage) =>
             path: state.uri.path,
             initialKeyword: extra is Map ? extra['keyword'] as String? : null,
             voiceRequest: extra is Map ? extra['voice'] as int? : null,
+            initialView: extra is Map ? extra['privateView'] as String? : null,
           );
         },
       ),

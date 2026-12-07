@@ -193,6 +193,15 @@ class SbShellScope extends InheritedWidget {
     }
   }
 
+  /// 焦点放到本页登记的入口上（原来的落点已经不在了，比如返回时那张卡片
+  /// 已经从列表里移走）。没有能用的入口时返回 false。
+  bool focusEntry() {
+    final node = _entry[section];
+    if (!sbNodeAlive(node) || !node!.canRequestFocus) return false;
+    node.requestFocus();
+    return true;
+  }
+
   static SbShellScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<SbShellScope>();
 

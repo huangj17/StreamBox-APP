@@ -29,6 +29,7 @@ import 'package:streambox/features/library/library_screen.dart';
 import 'package:streambox/features/live/live_screen.dart';
 import 'package:streambox/features/live/providers/live_provider.dart';
 import 'package:streambox/features/mine/mine_screen.dart';
+import 'package:streambox/features/private_media/private_library_screen.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/features/search/providers/search_provider.dart';
@@ -78,8 +79,10 @@ class _Accounts extends PrivateStore {
     activeId = id;
   }
 
+  /// 本机播放记录（不设时每个账号一条没有进度的记录）
+  List<PrivateItem>? localHistory;
   @override
-  List<PrivateItem> history(String id) => [_item('$id 的播放记录')];
+  List<PrivateItem> history(String id) => localHistory ?? [_item('$id 的播放记录')];
   @override
   List<PrivateItem> favorites(String id) => [_item('$id 的收藏')];
   final vaultReads = <String>[];
@@ -107,8 +110,12 @@ class _Media extends Fake implements PrivateAdapter {
   final played = <String>[];
   bool offline = false;
   Completer<List<PrivateItem>>? pendingSearch;
+  Completer<List<PrivateItem>>? pendingResume;
+  final browsed = <String?>[];
+  int resumes = 0;
   @override
   Future<List<PrivateItem>> browse(String? parent) async {
+    browsed.add(parent);
     if (offline) throw const HttpException('offline');
     return [
       if (parent == null)
@@ -120,8 +127,9 @@ class _Media extends Fake implements PrivateAdapter {
 
   @override
   Future<List<PrivateItem>> resume() async {
+    resumes++;
     if (offline) throw const HttpException('offline');
-    return [_item('$id 的服务器续看')];
+    return pendingResume?.future ?? [_item('$id 的服务器续看')];
   }
 
   @override
@@ -217,10 +225,20 @@ class _Cms extends public.FakeCms {
 
 class _Keywords extends Fake implements SearchHistoryStorage {
   final words = <String>['公共旧搜索词'];
+  final accounts = <String, List<String>>{};
   @override
   Future<void> add(String keyword) async => words.insert(0, keyword);
   @override
   List<String> getAll() => [...words];
+  @override
+  List<String> getAccount(String account) => [...?accounts[account]];
+  @override
+  Future<void> addAccount(String account, String keyword) async =>
+      (accounts[account] ??= [])
+        ..remove(keyword)
+        ..insert(0, keyword);
+  @override
+  Future<void> clearAccount(String account) async => accounts.remove(account);
 }
 
 class _Fixture {
@@ -297,16 +315,9 @@ class _Fixture {
   // Select through the production sheet. A programmatic provider change alone
   // wouldn't catch a missing revision write or a broken dismiss/return path.
   Future<void> pick(WidgetTester tester, String? id) async {
-    if (accounts.activeId == null) {
-      for (var n = 0; _focus != 'home-source-picker' && n < 10; n++) {
-        await _key(tester, LogicalKeyboardKey.arrowDown);
-      }
-      expect(_focus, 'home-source-picker');
-      await _key(tester, LogicalKeyboardKey.select);
-    } else {
-      await tester.tap(find.text('切换片源'));
-      await _frames(tester);
-    }
+    // 公共和私人首页同一套：片源行在内容行下面
+    await _toPicker(tester);
+    await _key(tester, LogicalKeyboardKey.select);
     await tester.tap(
       find.byKey(
         id == null ? const ValueKey('public') : ValueKey(('private', id)),
@@ -322,23 +333,42 @@ class _Fixture {
     expect(section, findsOneWidget);
     final widget = section.evaluate().single.widget as PrivateSection;
     expect(widget.path, path);
-    expect(
-      widget.connection,
-      same(accounts.connections.singleWhere((c) => c.id == id)),
-    );
-    for (final type in [
-      HomeScreen,
-      LibraryScreen,
-      SearchScreen,
-      LiveScreen,
-      MineScreen,
-      StageBackdrop,
-    ]) {
+    final connection = accounts.connections.singleWhere((c) => c.id == id);
+    expect(widget.connection, same(connection));
+    for (final type in [LibraryScreen, LiveScreen, MineScreen]) {
       expect(
         find.byType(type, skipOffstage: false),
         findsNothing,
         reason: '$type mounted on $path',
       );
+    }
+    // 搜索也借用公共的搜索页，但只搜这个账号
+    final search = find.byType(SearchScreen, skipOffstage: false);
+    if (path == '/search') {
+      expect(search, findsOneWidget);
+      expect(
+        (search.evaluate().single.widget as SearchScreen).private,
+        connection,
+      );
+    } else {
+      expect(search, findsNothing, reason: 'SearchScreen mounted on $path');
+    }
+    // 首页、片库借用公共页面的样式，但只显示这个账号的内容
+    final home = find.byType(HomeScreen, skipOffstage: false);
+    if (path == '/') {
+      expect(home, findsOneWidget);
+      expect((home.evaluate().single.widget as HomeScreen).private, connection);
+    } else {
+      expect(home, findsNothing, reason: 'HomeScreen mounted on $path');
+    }
+    expect(
+      find.byType(PrivateLibraryScreen, skipOffstage: false),
+      path == '/library' ? findsOneWidget : findsNothing,
+    );
+    // 舞台背景只用连接自己的图片，不拿片名查第三方封面
+    for (final e
+        in find.byType(StageBackdrop, skipOffstage: false).evaluate()) {
+      expect((e.widget as StageBackdrop).privateOnly, isTrue);
     }
     expect(find.textContaining('${id == 'A' ? 'B' : 'A'} 的'), findsNothing);
     expect(find.textContaining('公共观看记录'), findsNothing);
@@ -360,6 +390,14 @@ Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
 }
 
 String? get _focus => FocusManager.instance.primaryFocus?.debugLabel;
+
+/// 首页往下走到片源行
+Future<void> _toPicker(WidgetTester tester) async {
+  for (var n = 0; _focus != 'home-source-picker' && n < 12; n++) {
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+  }
+  expect(_focus, 'home-source-picker');
+}
 
 Future<void> _openStandalonePicker(WidgetTester tester) async {
   for (var n = 0; _focus != 'source-home' && n < 3; n++) {
@@ -391,7 +429,7 @@ void main() {
     expect(opensPrivateSources(f.router.state.uri), isTrue);
     expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
     expect(_focus, 'source-tab-A');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     // 返回：内容 → 左栏 → 导航 → 首页
     await _key(tester, LogicalKeyboardKey.gameButtonB);
     expect(_focus, 'settings-nav-source');
@@ -400,12 +438,11 @@ void main() {
     expect(f.path, '/');
     expect(f.router.canPop(), isFalse);
     f.expectPrivate('A', '/');
-    await _key(tester, LogicalKeyboardKey.arrowDown);
-    expect(_focus, 'private-page-action');
+    await _toPicker(tester);
     await _key(tester, LogicalKeyboardKey.select);
     expect(_focus, 'home-source-private-A');
     await _key(tester, LogicalKeyboardKey.gameButtonB);
-    expect(_focus, 'private-page-action');
+    expect(_focus, 'home-source-picker');
     // 首页片源选择里的「管理私人连接」同样跳到设置 › 配置源
     await _key(tester, LogicalKeyboardKey.select);
     await _key(tester, LogicalKeyboardKey.arrowDown);
@@ -416,7 +453,7 @@ void main() {
     expect(f.path, '/settings');
     expect(opensPrivateSources(f.router.state.uri), isTrue);
     expect(_focus, 'source-tab-A');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -492,14 +529,23 @@ void main() {
     for (final id in ['A', 'B']) {
       await f.pick(tester, id);
       f.expectPrivate(id, '/');
-      expect(find.text('$id 的服务器续看'), findsOneWidget);
-      expect(find.text('$id 的目录'), findsOneWidget);
+      // 主推区和继续观看行都是服务器续看；每个媒体库一行
+      expect(find.text('$id 的服务器续看'), findsWidgets);
+      expect(find.text('$id 的目录'), findsWidgets);
       await f.go(tester, '/library');
       f.expectPrivate(id, '/library');
-      await _key(tester, LogicalKeyboardKey.arrowDown);
-      final origin = FocusManager.instance.primaryFocus;
-      await _key(tester, LogicalKeyboardKey.select);
+      // 媒体库是分段控件，下面是这个媒体库的海报网格
+      expect(find.text('$id 的目录'), findsOneWidget);
       expect(find.text('$id 的影片'), findsOneWidget);
+      for (var n = 0; !(_focus ?? '').startsWith('lib-card-') && n < 3; n++) {
+        await _key(tester, LogicalKeyboardKey.arrowDown);
+      }
+      final origin = FocusManager.instance.primaryFocus;
+      expect(origin?.debugLabel, startsWith('lib-card-'));
+      await _key(tester, LogicalKeyboardKey.select);
+      // 电影的详情页；收藏按账号分开
+      expect(_focus, 'private-detail-play');
+      expect(find.text('已收藏'), findsOneWidget);
       await tester.binding.handlePopRoute();
       await _frames(tester);
       expect(f.path, '/library');
@@ -519,7 +565,9 @@ void main() {
       expect(find.text('$id 的搜索结果'), findsOneWidget);
       expect(f.media[id]!.searches, ['私有查询 $id']);
       expect(f.cms.searches, ['公共查询']);
+      // 私人关键词只记在这个账号下，不进公共搜索记录
       expect(f.keywords.getAll(), ['公共查询', '公共旧搜索词']);
+      expect(f.keywords.getAccount(id), ['私有查询 $id']);
       await f.go(tester, '/mine');
       f.expectPrivate(id, '/mine');
       for (final title in ['服务器续看', '收藏', '播放记录']) {
@@ -570,7 +618,13 @@ void main() {
       f.expectPrivate('A', section == 'home' ? '/' : '/$section');
       expect(_focus, 'nav-$section');
       await _key(tester, LogicalKeyboardKey.arrowDown);
-      expect(_focus, 'private-page-action');
+      expect(_focus, switch (section) {
+        'home' => 'home-play',
+        'library' => 'lib-cat:shared-id',
+        // 和公共搜索页一样落在键盘上
+        'search' => 'search-key-A',
+        _ => 'private-page-action',
+      });
       await _key(tester, LogicalKeyboardKey.gameButtonB);
       expect(_focus, 'nav-$section');
       expectDormant();
@@ -583,7 +637,7 @@ void main() {
     // 配置源分页：落在正在使用的 A 分页上
     await _key(tester, LogicalKeyboardKey.arrowRight);
     expect(_focus, 'source-tab-A');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     // 公共片源分页休眠：只提供切回，不加载公共目录
     await _key(tester, LogicalKeyboardKey.arrowLeft);
     expect(_focus, 'source-tab-public');
@@ -594,12 +648,12 @@ void main() {
     await _key(tester, LogicalKeyboardKey.arrowRight);
     await _key(tester, LogicalKeyboardKey.arrowRight);
     expect(_focus, 'source-tab-B');
-    expect(find.text('使用这个配置源'), findsOneWidget);
+    expect(find.text('使用这个服务器'), findsOneWidget);
     await _key(tester, LogicalKeyboardKey.arrowDown);
     expect(_focus, 'source-private-use');
     await _key(tester, LogicalKeyboardKey.select);
     expect(f.accounts.activeId, 'B');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     expect(_focus, 'source-private-use');
     expect(f.path, '/settings');
     expectDormant();
@@ -634,6 +688,7 @@ void main() {
     // The source write finishes after the user dismissed the picker and went
     // to Search. A and B therefore use the *same mounted route* and keyword.
     final writing = f.accounts.pendingSelection = Completer<void>();
+    await _toPicker(tester);
     await _key(tester, LogicalKeyboardKey.select);
     await _key(tester, LogicalKeyboardKey.arrowDown);
     expect(_focus, 'home-source-private-B');
@@ -652,15 +707,71 @@ void main() {
     f.media['B']!.offline = true;
     await f.go(tester, '/');
     f.expectPrivate('B', '/');
+    expect(find.text('私人服务器没有连上'), findsOneWidget);
     expect(find.textContaining('无法加载'), findsOneWidget);
-    expect(find.text('重试同步'), findsOneWidget);
     expect(f.cms.calls, isEmpty);
     expect(f.cms.searches, isEmpty);
     expect(f.storage.restores, 0);
     f.media['B']!.offline = false;
-    await tester.tap(find.text('重试'));
+    await tester.tap(find.text('重新检测'));
     await _frames(tester);
-    expect(find.text('B 的目录'), findsOneWidget);
+    expect(find.text('B 的目录'), findsWidgets);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('服务器续看清单晚到时主推背景换上图；切走再回来不重新加载', (tester) async {
+    final f = _Fixture(active: 'A');
+    const progress = Duration(minutes: 4), length = Duration(minutes: 24);
+    // 本机记录只有片名和进度，服务器的清单才有剧名和背景图
+    f.accounts.localHistory = [
+      PrivateItem(
+        id: 'ep16',
+        title: '第 16 集',
+        kind: MediaKind.episode,
+        position: progress,
+        duration: length,
+      ),
+    ];
+    final backdrop = Uri.parse('https://nas.example/media/Items/s1/Backdrop');
+    final server = f.media['A']!.pendingResume = Completer();
+    await f.mount(tester);
+    f.expectPrivate('A', '/');
+    final stage = f.container.read(stageBackdropProvider).spec!;
+    expect(stage.image, isNull);
+    server.complete([
+      PrivateItem(
+        id: 'ep16',
+        title: '第 16 集',
+        kind: MediaKind.episode,
+        seriesName: '老友记',
+        backdrop: backdrop,
+        position: progress,
+        duration: length,
+      ),
+    ]);
+    await _frames(tester);
+    expect(find.text('老友记'), findsWidgets);
+    // 同一集，背景从颜色渐变换成服务器的背景图
+    expect(
+      f.container.read(stageBackdropProvider).spec?.imageKey,
+      contains('$backdrop'),
+    );
+
+    final browsed = f.media['A']!.browsed.length;
+    await f.go(tester, '/library');
+    f.expectPrivate('A', '/library');
+    await f.go(tester, '/');
+    f.expectPrivate('A', '/');
+    // 媒体库、最近添加和续看清单都是刚才的，不再请求，也不先退回本机记录
+    expect(f.media['A']!.resumes, 1);
+    expect(f.media['A']!.browsed.where((p) => p == null), hasLength(1));
+    expect(f.media['A']!.browsed.length, greaterThanOrEqualTo(browsed));
+    expect(find.text('老友记'), findsWidgets);
+    expect(
+      f.container.read(stageBackdropProvider).spec?.imageKey,
+      contains('$backdrop'),
+    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -675,7 +786,7 @@ void main() {
     gate.complete();
     await _frames(tester);
     f.expectPrivate('A', '/');
-    expect(find.text('A 的目录'), findsOneWidget);
+    expect(find.text('A 的目录'), findsWidgets);
     expect(find.text('动作片 1-0'), findsNothing);
     expect(f.cms.calls.length, count);
     expect(f.container.read(stageBackdropProvider).spec?.lookup, isFalse);
@@ -704,7 +815,7 @@ void main() {
       expect(f.path, '/settings', reason: path);
       expect(opensPrivateSources(f.router.state.uri), isTrue, reason: path);
       expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
-      expect(find.text('正在使用这个配置源'), findsOneWidget, reason: path);
+      expect(find.text('正在使用'), findsOneWidget, reason: path);
     }
     for (final path in ['/favorites', '/history']) {
       await f.go(tester, path);

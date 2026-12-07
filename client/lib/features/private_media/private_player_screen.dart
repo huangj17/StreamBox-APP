@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/platform/platform_service.dart';
+import '../../data/danmaku/danmaku_api.dart';
+import '../../data/local/danmaku_settings.dart';
 import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
 import '../../data/private_media/relay.dart';
@@ -16,12 +18,56 @@ import '../../ui/design_canvas.dart';
 import '../../ui/focus.dart';
 import '../../ui/glass.dart';
 import '../../ui/layout.dart';
+import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart'
     show playerSettingsStorageProvider;
+import '../player/danmaku/danmaku_controller.dart';
+import '../player/danmaku/danmaku_layer.dart';
+import '../player/danmaku/danmaku_panel.dart';
 import '../player/engine/video_engine.dart';
 import '../player/engine/video_engine_factory.dart';
 import '../player/player_buffering.dart';
+
+part 'private_player_panels.dart';
+
+/// 私人服务器上一集的弹幕查询。剧集带上「剧名 S01E05」先按文件名认（能认出
+/// 季），认不出再按剧名 + 集数搜；电影按片名搜；WebDAV 文件只有文件名。
+@visibleForTesting
+DanmakuQuery privateDanmakuQuery(PrivateItem item) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  final series = item.seriesName?.trim() ?? '';
+  return switch (item.kind) {
+    MediaKind.episode when series.isNotEmpty => DanmakuQuery(
+      title: DanmakuQuery.cleanTitle(series),
+      episode: item.episode,
+      fileName: item.episode == null
+          ? null
+          : '$series S${two(item.season ?? 1)}E${two(item.episode!)}',
+    ),
+    MediaKind.movie => DanmakuQuery(title: DanmakuQuery.cleanTitle(item.title)),
+    _ => DanmakuQuery(title: '', fileName: item.title),
+  };
+}
+
+/// `/private-player` 的参数。剧集页把这一季的分集一起传进来（选集、上下集、
+/// 自动播放下一集）；其他入口只传一个片子。
+typedef PrivatePlayback = ({
+  PrivateConnection connection,
+  PrivateItem item,
+  List<PrivateItem> episodes,
+});
+
+/// 路由 extra → 播放参数；只有一个片子的旧写法 `(connection:, item:)` 也认。
+PrivatePlayback? privatePlaybackOf(Object? extra) => switch (extra) {
+  (
+    connection: final PrivateConnection connection,
+    item: final PrivateItem item,
+  ) =>
+    (connection: connection, item: item, episodes: const <PrivateItem>[]),
+  final PrivatePlayback playback => playback,
+  _ => null,
+};
 
 final privatePlayerEngineFactoryProvider = Provider(
   (_) => createPrivateVideoEngine,
@@ -70,6 +116,12 @@ class _Session {
   Duration? seekAnchor;
   bool seekingBack = false, started = false, paused = false, seeking = false;
   int _pendingReports = 0;
+
+  // 这个文件自带的字幕、音轨（换一集就是新的会话，列表跟着清空）
+  List<SubtitleChoice> subtitles = const [];
+  SubtitleChoice? subtitle = const SubtitleChoice.auto();
+  List<AudioChoice> audios = const [];
+  AudioChoice? audio;
 
   void publish(ReportEvent event, {bool periodic = false}) {
     if (!started) return;
@@ -133,9 +185,17 @@ class PrivatePlayerScreen extends ConsumerStatefulWidget {
     super.key,
     required this.connection,
     required this.item,
+    this.episodes = const [],
   });
   final PrivateConnection connection;
   final PrivateItem item;
+
+  /// 同一季的分集（按集数排好）。不止一集且包含 [item] 时显示选集、上下集。
+  final List<PrivateItem> episodes;
+
+  /// 有播放器在前台（包括正在进场）。快速双击片子时第二下不能再叠一个播放器：
+  /// 两个会同时出声、各自向服务器上报进度。
+  static bool get showing => _PrivatePlayerScreenState._showing.isNotEmpty;
 
   @override
   ConsumerState<PrivatePlayerScreen> createState() =>
@@ -160,12 +220,53 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   bool _ended = false, _replayFromStart = false;
   String? _error;
 
+  /// 正在播放的这一集（播放器里换集时和 widget.item 不同）
+  late PrivateItem _item = widget.item;
+
+  // 倍速、音量跟着播放器走，换集后保留
+  double _speed = 1, _volume = 1;
+
+  // 弹幕（设置里填了弹幕服务器才有入口），换集后跟着换
+  late final DanmakuController _danmaku;
+  final _danmakuClock = DanmakuClock();
+
+  // 打开着的抽屉层数；有抽屉时控件不自动隐藏
+  int _layers = 0;
+  bool _drawerClosing = false;
+  final _layerRevision = ValueNotifier(0);
+
+  static final _showing = <_PrivatePlayerScreenState>{};
+
+  /// 给 `private_player_panels.dart` 里的扩展用（扩展不能直接调 setState）
+  void _redraw([VoidCallback? change]) => setState(change ?? () {});
+
   @override
   void initState() {
     super.initState();
+    _showing.add(this);
     WidgetsBinding.instance.addObserver(this);
     _awake(true);
+    _danmaku = DanmakuController(
+      settings: ref.read(danmakuSettingsProvider),
+      api: ref.read(danmakuApiProvider),
+    )..addListener(_onDanmaku);
+    ref.listenManual(danmakuApiProvider, (_, api) => _danmaku.api = api);
     unawaited(_open());
+  }
+
+  void _onDanmaku() {
+    if (!mounted) return;
+    setState(() {});
+    _layerRevision.value++;
+  }
+
+  /// 弹幕跟着片子走：暂停、缓冲时停住，倍速时一起快
+  void _syncDanmakuClock() {
+    final s = _session;
+    _danmakuClock.update(
+      playing: s != null && s.started && !s.paused && !_buffering,
+      rate: _speed,
+    );
   }
 
   void _awake(bool on) {
@@ -177,6 +278,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   void didUpdateWidget(PrivatePlayerScreen old) {
     super.didUpdateWidget(old);
     if (widget.connection != old.connection || widget.item.id != old.item.id) {
+      _item = widget.item;
       _replayFromStart = false;
       unawaited(_open());
     }
@@ -202,6 +304,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     _seekHint = false;
     final s = _session;
     _session = null;
+    _danmakuClock.update(playing: false);
     if (s != null) _finished = s.finish();
     return _finished;
   }
@@ -215,6 +318,16 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       _error = null;
       _ended = _buffering = _controls = false;
     });
+    _danmakuClock.update(position: Duration.zero, playing: false);
+    // 先看服务器自己有没有（弹幕插件、同名 .xml），没有再问弹幕服务器
+    final item = _item;
+    final adapter = ref.read(privateAdapterProvider(widget.connection));
+    unawaited(
+      _danmaku.load(
+        privateDanmakuQuery(item),
+        local: () => privateDanmaku(adapter, item),
+      ),
+    );
     _focusAfter(_back, generation);
     await previous;
     if (!current()) return;
@@ -223,7 +336,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       if (current()) _fail('读取超时，请检查私人服务器连接后重试。');
     });
     try {
-      final connection = widget.connection, item = widget.item;
+      final connection = widget.connection, item = _item;
       final store = ref.read(privateStoreProvider);
       final adapter = ref.read(privateAdapterProvider(connection));
       final sync = ref.read(privatePlaybackSyncProvider);
@@ -307,6 +420,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
               }
             });
             setState(() {});
+            _syncDanmakuClock();
             _focusAfter(_root, generation);
           }
           if (p == Duration.zero && s.position > Duration.zero) return;
@@ -324,45 +438,77 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
           }
           final redraw = s.position.inSeconds != p.inSeconds;
           s.position = p;
+          _danmakuClock.update(position: p);
           if (_controls && redraw) setState(() {});
         }),
         engine.bufferingStream.listen((b) {
-          if (current() && _buffering != b) setState(() => _buffering = b);
+          if (current() && _buffering != b) {
+            setState(() => _buffering = b);
+            _syncDanmakuClock();
+          }
         }),
         engine.completedStream.listen((completed) {
           if (completed && _session == s) _complete(s);
         }),
+        engine.subtitlesStream.listen((list) {
+          if (current()) setState(() => s.subtitles = list);
+        }),
+        engine.currentSubtitleStream.listen((choice) {
+          if (current()) setState(() => s.subtitle = choice);
+        }),
+        if (engine case final AudioTrackControl audio) ...[
+          audio.audioTracksStream.listen((list) {
+            if (current()) setState(() => s.audios = list);
+          }),
+          audio.currentAudioStream.listen((choice) {
+            if (current()) setState(() => s.audio = choice);
+          }),
+        ],
       ]);
       setState(() {});
-      // Only the ephemeral loopback URI crosses the decoder boundary.
-      await engine.open(relay.uri.toString());
-      if (!current()) return;
-      // libmpv's open() selects the playlist entry before it loads the file.
-      // Stored metadata is not evidence that the actual decoder can seek yet.
-      await s.mediaReady.future;
-      if (!current()) return;
-      final target = _replayFromStart
+      Duration resumeAt() => _replayFromStart
           ? Duration.zero
           : _bounded(
               s,
               local?.resumePosition(fallbackDuration: s.duration) ??
                   stream.position,
             );
-      if (target > Duration.zero) {
+      // The decoder starts at the resume point while it loads the file: a
+      // seek afterwards costs one more read, a whole redirect chain for some
+      // servers.
+      final start = resumeAt();
+      // Only the ephemeral loopback URI crosses the decoder boundary.
+      await engine.open(relay.uri.toString(), start: start);
+      if (!current()) return;
+      // 换集是新的解码器：沿用这次播放里选过的倍速和音量
+      if (_speed != 1) await _bestEffort(() => engine.setRate(_speed));
+      if (_volume != 1) await _bestEffort(() => engine.setVolume(_volume));
+      if (!current()) return;
+      // libmpv's open() selects the playlist entry before it loads the file.
+      // Stored metadata is not evidence that the actual decoder can seek yet.
+      await s.mediaReady.future;
+      if (!current()) return;
+      // The decoder's own duration can bound the resume point differently.
+      final target = resumeAt();
+      if (target != start) {
         await engine.seek(target);
         if (!current()) return;
       }
       s.position = target;
       startup.arm(target);
+    } on UnsupportedError catch (_) {
+      // The adapter found no direct-play source; its own text is not shown.
+      if (current()) _fail(decoding ? _decodeError : _noDirectSource);
     } catch (_) {
-      if (current()) {
-        _fail(decoding ? _decodeError : '请检查连接和文件权限。这里只支持原文件直放，不能播放仅提供转码的片源。');
-      }
+      if (current()) _fail(decoding ? _decodeError : _resolveError);
     }
   }
 
+  static const _noDirectSource =
+      '服务器没有为这个片子提供可直接播放的原文件。此播放器不会请求服务器转码，请在服务器上准备可直放的版本。';
+  static const _resolveError = '读取播放信息失败，请检查服务器连接和账号权限后重试。';
   static const _decodeError =
-      '无法直放此文件。请检查设备是否支持文件的封装和编码，或更换兼容版本；此播放器不会请求服务器转码。';
+      '无法读取或解码此文件。可能是服务器把视频跳转到了其他地址（例如网盘直链），或设备不支持它的封装和编码；此播放器不会请求服务器转码。';
 
   void _complete(_Session s) {
     // EOF can arrive before the last position tick or after a background pause.
@@ -373,9 +519,86 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     } else {
       s.duration = s.position;
     }
+    _closeLayers();
+    final next = _neighbour(1);
+    // 设置 › 播放 › 自动播放下一集
+    if (next != null && ref.read(playerSettingsStorageProvider).autoNext) {
+      SbToast.show(
+        '继续播放 ${_privateEpisodeName(next)}',
+        icon: Icons.skip_next_rounded,
+        tone: SbTone.neutral,
+      );
+      _switchEpisode(next);
+      return;
+    }
     unawaited(_retire());
     setState(() => _ended = true);
     _focusAfter(_play, _generation);
+  }
+
+  /// 换一集：结束这一集的会话（上报停止、写进度），再打开那一集。
+  void _switchEpisode(PrivateItem episode) {
+    if (_exiting || !_foreground) return;
+    if (episode.id == _item.id && !_ended && _error == null) return;
+    _item = episode;
+    _replayFromStart = false;
+    unawaited(_open());
+  }
+
+  void _setSpeed(double speed) {
+    if (speed == _speed) return;
+    setState(() => _speed = speed);
+    _syncDanmakuClock();
+    final e = _session?.engine;
+    if (e != null) unawaited(_bestEffort(() => e.setRate(speed)));
+  }
+
+  void _setVolume(double volume) {
+    if (volume == _volume) return;
+    setState(() => _volume = volume);
+    final e = _session?.engine;
+    if (e != null) unawaited(_bestEffort(() => e.setVolume(volume)));
+  }
+
+  Future<void> _selectSubtitle(SubtitleChoice? choice) async {
+    final s = _session;
+    final e = s?.engine;
+    if (s == null || e == null) return;
+    setState(() => s.subtitle = choice);
+    try {
+      await e.setSubtitle(choice);
+    } catch (_) {
+      if (s == _session) {
+        SbToast.show(
+          '字幕切换失败',
+          icon: Icons.info_outline_rounded,
+          tone: SbTone.warn,
+        );
+      }
+    }
+  }
+
+  Future<void> _selectAudio(AudioChoice choice) async {
+    final s = _session;
+    final e = s?.engine;
+    if (s == null || e is! AudioTrackControl) return;
+    setState(() => s.audio = choice);
+    try {
+      await (e as AudioTrackControl).setAudioTrack(choice);
+    } catch (_) {
+      if (s == _session) {
+        SbToast.show(
+          '音轨切换失败',
+          icon: Icons.info_outline_rounded,
+          tone: SbTone.warn,
+        );
+      }
+    }
+  }
+
+  /// 播完、出错时关掉还开着的抽屉（里面的选项已经不对了）
+  void _closeLayers() {
+    if (_layers > 0 && mounted) closeSbLayers(context);
   }
 
   void _replay() {
@@ -387,6 +610,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   }
 
   void _fail(String message) {
+    _closeLayers();
     unawaited(_retire());
     setState(() => _error = message);
     _focusAfter(_retry, _generation);
@@ -412,6 +636,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
         s.position = target;
         _seekHint = !_controls;
       });
+      _danmakuClock.update(position: target);
       _seekHintTimer?.cancel();
       if (_seekHint) {
         _seekHintTimer = Timer(const Duration(milliseconds: 1400), () {
@@ -439,6 +664,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     final paused = s.userPaused || !_foreground;
     if (s.paused == paused) return;
     setState(() => s.paused = paused);
+    _syncDanmakuClock();
     s.publish(ReportEvent.progress);
     if (paused) {
       _showControls();
@@ -495,7 +721,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
 
   void _scheduleHide() {
     _hide?.cancel();
-    if (_controls && _session?.paused == false) {
+    if (_controls && _layers == 0 && _session?.paused == false) {
       _hide = Timer(const Duration(seconds: 5), _hideControls);
     }
   }
@@ -517,6 +743,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   Future<void> _exit() async {
     if (_exiting) return;
     _exiting = true;
+    _showing.remove(this);
     final done = _retire();
     setState(() {});
     await done;
@@ -542,11 +769,22 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     }
     final playKey = SbKeys.isPlayPause(key) || key == LogicalKeyboardKey.space;
     if (_ended && playKey) {
-      if (down && key != LogicalKeyboardKey.mediaPause) _replay();
+      if (down && key != LogicalKeyboardKey.mediaPause) {
+        final next = _neighbour(1);
+        next == null ? _replay() : _switchEpisode(next);
+      }
       return KeyEventResult.handled;
     }
     final s = _session;
     if (s == null || !s.started || _exiting) return KeyEventResult.ignored;
+    if (SbKeys.isMenu(key)) {
+      if (down) _openSettings();
+      return KeyEventResult.handled;
+    }
+    if (_hasEpisodes && (SbKeys.isNextTrack(key) || SbKeys.isPrevTrack(key))) {
+      if (down) _stepEpisode(SbKeys.isNextTrack(key) ? 1 : -1);
+      return KeyEventResult.handled;
+    }
     if (playKey) {
       if (down) {
         _setUserPaused(
@@ -578,12 +816,18 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
 
   @override
   void dispose() {
+    _showing.remove(this);
     WidgetsBinding.instance.removeObserver(this);
     _awake(false);
     unawaited(_retire());
+    _danmaku
+      ..removeListener(_onDanmaku)
+      ..dispose();
+    _danmakuClock.dispose();
     for (final n in [_root, _back, _retry, _play]) {
       n.dispose();
     }
+    _layerRevision.dispose();
     super.dispose();
   }
 
@@ -613,6 +857,13 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
               fit: StackFit.expand,
               children: [
                 ?s?.surface,
+                if (_danmaku.available && s != null && s.started)
+                  Positioned.fill(
+                    child: DanmakuLayer(
+                      controller: _danmaku,
+                      clock: _danmakuClock,
+                    ),
+                  ),
                 if (s == null || !s.started)
                   SafeArea(
                     child: SingleChildScrollView(
@@ -636,13 +887,20 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                               : _error != null
                               ? '无法播放此文件'
                               : '正在打开私人影片',
-                          text: _error ?? widget.item.title,
+                          text: _error ?? _item.title,
                           actions: [
+                            if (_ended && !_exiting && _neighbour(1) != null)
+                              SbStateAction(
+                                label: '播放下一集',
+                                icon: Icons.skip_next_rounded,
+                                focusNode: _play,
+                                onPressed: () => _stepEpisode(1),
+                              ),
                             if (_ended && !_exiting)
                               SbStateAction(
                                 label: '从头重看',
                                 icon: Icons.replay_rounded,
-                                focusNode: _play,
+                                focusNode: _neighbour(1) == null ? _play : null,
                                 onPressed: _replay,
                               ),
                             if (_error != null && !_exiting)
@@ -688,6 +946,29 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                         ),
                       ),
                     ),
+                  // 左上：返回按钮，和公共播放器一致
+                  if (_controls)
+                    SafeArea(
+                      child: Align(
+                        alignment: Alignment.topLeft,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            side,
+                            context.design.compact ? 32 : 60,
+                            0,
+                            0,
+                          ),
+                          child: SbRoundButton(
+                            icon: Icons.chevron_left_rounded,
+                            size: 56,
+                            over: GlassOver.video,
+                            tooltip: '退出播放',
+                            ensureVisible: false,
+                            onPressed: _exit,
+                          ),
+                        ),
+                      ),
+                    ),
                   if (_controls)
                     SafeArea(
                       child: Align(
@@ -707,7 +988,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 Text(
-                                  widget.item.title,
+                                  _item.title,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: SbText.h3,
@@ -722,53 +1003,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                                   height: 8,
                                 ),
                                 const SizedBox(height: 16),
-                                Wrap(
-                                  spacing: 16,
-                                  runSpacing: 12,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    SbRoundButton(
-                                      focusNode: _play,
-                                      icon: s.paused
-                                          ? Icons.play_arrow_rounded
-                                          : Icons.pause_rounded,
-                                      tooltip: s.paused ? '继续播放' : '暂停',
-                                      over: GlassOver.glass,
-                                      onPressed: () =>
-                                          _setUserPaused(!s.userPaused),
-                                    ),
-                                    for (final forward in [false, true])
-                                      SbRoundButton(
-                                        icon: forward
-                                            ? Icons.forward_10_rounded
-                                            : Icons.replay_10_rounded,
-                                        tooltip: forward
-                                            ? '前进 10 秒'
-                                            : '后退 10 秒',
-                                        over: GlassOver.glass,
-                                        onPressed: () {
-                                          _scheduleHide();
-                                          unawaited(
-                                            _seek(
-                                              Duration(
-                                                seconds: forward ? 10 : -10,
-                                              ),
-                                            ),
-                                          );
-                                        },
-                                      ),
-                                    SbButton(
-                                      label: '退出播放',
-                                      icon: Icons.arrow_back_rounded,
-                                      over: GlassOver.glass,
-                                      onPressed: _exit,
-                                    ),
-                                    Text(
-                                      '${_clock(s.position)}  /  ${s.duration > Duration.zero ? _clock(s.duration) : '时长未知'}',
-                                      style: SbText.sub,
-                                    ),
-                                  ],
-                                ),
+                                _actionRow(s),
                               ],
                             ),
                           ),

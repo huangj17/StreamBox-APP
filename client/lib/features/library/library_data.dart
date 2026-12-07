@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../data/models/category.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
+import '../../data/models/video_list_result.dart';
 import '../../data/sources/cms_api.dart';
 import '../home/providers/categories_provider.dart';
 
@@ -57,15 +58,9 @@ List<String> libraryYears({int? now}) {
   return [for (var i = y; i >= 2010; i--) '$i'];
 }
 
-/// 一个分类（站点 + 分类 + 年份）的分页列表。离开片库再回来、从详情页返回
-/// 时复用，焦点能直接回到原来的卡片。
-class LibraryFeed extends ChangeNotifier {
-  LibraryFeed({required this.site, required this.categoryId, this.year});
-
-  final Site site;
-  final String categoryId;
-  final String? year;
-
+/// 片库网格的分页数据：CMS 分类（[LibraryFeed]）或私人服务器的媒体库。
+/// 离开片库再回来、从详情页返回时复用，焦点能直接回到原来的卡片。
+abstract class TitleFeed extends ChangeNotifier {
   final List<VideoItem> items = [];
   final _seen = <String>{};
   int _page = 1;
@@ -88,8 +83,14 @@ class LibraryFeed extends ChangeNotifier {
   /// 加载成功但一部都没有
   bool get empty => items.isEmpty && _started && !loading && error == null;
 
-  /// 加载下一页（正在加载或已经到底时忽略）
-  Future<void> load(CmsApi api) async {
+  /// 网格要下一页时调用（正在加载或已经到底时忽略）
+  Future<void> loadMore(WidgetRef ref);
+
+  /// 用 [fetch] 取下一页（页码从 1 开始）
+  @protected
+  Future<void> loadNext(
+    Future<VideoListResult> Function(int page) fetch,
+  ) async {
     if (loading || !hasMore) return;
     _started = true;
     final page = _page;
@@ -97,12 +98,7 @@ class LibraryFeed extends ChangeNotifier {
     error = null;
     notifyListeners();
     try {
-      final result = await api.fetchVideoList(
-        site: site,
-        categoryId: categoryId,
-        page: page,
-        year: year,
-      );
+      final result = await fetch(page);
       var added = 0;
       for (final v in result.items) {
         if (_seen.add(v.id)) {
@@ -125,6 +121,28 @@ class LibraryFeed extends ChangeNotifier {
     }
     notifyListeners();
   }
+}
+
+/// 一个分类（站点 + 分类 + 年份）的分页列表
+class LibraryFeed extends TitleFeed {
+  LibraryFeed({required this.site, required this.categoryId, this.year});
+
+  final Site site;
+  final String categoryId;
+  final String? year;
+
+  /// 加载下一页（正在加载或已经到底时忽略）
+  Future<void> load(CmsApi api) => loadNext(
+    (page) => api.fetchVideoList(
+      site: site,
+      categoryId: categoryId,
+      page: page,
+      year: year,
+    ),
+  );
+
+  @override
+  Future<void> loadMore(WidgetRef ref) => load(ref.read(cmsApiProvider));
 }
 
 /// 分类列表缓存（最近 12 个）。站点列表变化或超过 10 分钟后重新加载。

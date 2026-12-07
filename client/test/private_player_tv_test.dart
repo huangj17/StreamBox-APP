@@ -4,11 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/danmaku/danmaku_api.dart';
+import 'package:streambox/data/local/danmaku_settings.dart';
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/player/danmaku/danmaku_layer.dart';
+import 'package:streambox/features/player/engine/video_engine.dart';
+import 'package:go_router/go_router.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
+import 'package:streambox/features/private_media/private_section.dart';
+import 'package:streambox/ui/controls.dart';
 
 import 'support/fake_live.dart';
 import 'support/sb_harness.dart';
@@ -29,6 +36,7 @@ class _Adapter extends Fake implements PrivateAdapter {
   Uri get requestRoot => _media.resolve('.');
   final events = <(ReportEvent, Duration, bool)>[];
   int resolves = 0;
+  final resolved = <String>[];
   final Map<String, String> auth = const {'X-Private': 'server-only'};
   @override
   Map<String, String> get headers => auth;
@@ -38,6 +46,7 @@ class _Adapter extends Fake implements PrivateAdapter {
   @override
   Future<PrivateStream> resolve(PrivateItem item) async {
     resolves++;
+    resolved.add(item.id);
     return await resolveOverride?.call() ??
         PrivateStream(_media, position: resumePoint);
   }
@@ -69,13 +78,52 @@ class _Store extends PrivateStore {
   }
 }
 
-class _Engine extends FakeLiveEngine {
+class _Settings extends FakeLiveSettings {
+  @override
+  bool autoNext = true;
+}
+
+PrivateItem _ep(int n) => PrivateItem(
+  id: 'ep$n',
+  title: '第 $n 话',
+  kind: MediaKind.episode,
+  season: 1,
+  episode: n,
+  duration: const Duration(minutes: 8),
+);
+
+class _Engine extends FakeLiveEngine implements AudioTrackControl {
+  final subtitleList = StreamController<List<SubtitleChoice>>.broadcast();
+  final audioList = StreamController<List<AudioChoice>>.broadcast();
+  final currentAudio = StreamController<AudioChoice?>.broadcast();
+  final rates = <double>[];
+  final volumes = <double>[];
+  final subtitlePicks = <SubtitleChoice?>[];
+  final audioPicks = <AudioChoice>[];
+  @override
+  Stream<List<SubtitleChoice>> get subtitlesStream => subtitleList.stream;
+  @override
+  Stream<List<AudioChoice>> get audioTracksStream => audioList.stream;
+  @override
+  Stream<AudioChoice?> get currentAudioStream => currentAudio.stream;
+  @override
+  Future<void> setRate(double rate) async => rates.add(rate);
+  @override
+  Future<void> setVolume(double v01) async => volumes.add(v01);
+  @override
+  Future<void> setSubtitle(SubtitleChoice? s) async => subtitlePicks.add(s);
+  @override
+  Future<void> setAudioTrack(AudioChoice a) async => audioPicks.add(a);
+
   final seeks = <Duration>[];
+  final starts = <Duration>[];
   final durations = StreamController<Duration>.broadcast();
   final playing = StreamController<bool>.broadcast();
   final completed = StreamController<bool>.broadcast();
   bool sendMetadata = true;
-  Completer<void>? restore;
+
+  /// 解码器读到的时长（默认和服务器元数据一致）
+  Duration? decodedDuration;
   int plays = 0;
   @override
   Stream<Duration> get durationStream => durations.stream;
@@ -89,13 +137,19 @@ class _Engine extends FakeLiveEngine {
     Map<String, String>? headers,
     Duration start = Duration.zero,
   }) async {
+    starts.add(start);
     await super.open(url, headers: headers, start: start);
-    if (sendMetadata) durations.add(_movie.duration);
+    if (sendMetadata && !durations.isClosed) {
+      durations.add(decodedDuration ?? _movie.duration);
+    }
   }
 
   @override
   Future<void> dispose() async {
     await super.dispose();
+    await subtitleList.close();
+    await audioList.close();
+    await currentAudio.close();
     await durations.close();
     await playing.close();
     await completed.close();
@@ -104,7 +158,6 @@ class _Engine extends FakeLiveEngine {
   @override
   Future<void> seek(Duration p) async {
     seeks.add(p);
-    await restore?.future;
   }
 
   @override
@@ -123,50 +176,56 @@ class _Harness {
         base: Uri.parse('https://nas.test'),
       );
   final PrivateConnection connection;
-  final adapter = _Adapter();
+  _Adapter adapter = _Adapter();
   final store = _Store();
+  final settings = _Settings();
   final engines = <_Engine>[];
   final relayArgs = <(Uri, Uri, Map<String, String>)>[];
   final engineTargets = <Uri>[];
   var closedRelays = 0;
   Completer<void>? preparingRelay;
   void Function(_Engine engine)? setupEngine;
+  List<Override> extra = const [];
   late ProviderContainer container;
 
-  Future<void> open(WidgetTester t, {bool advanceClock = true}) async {
+  List<Override> get overrides => [
+    ...sbTestOverrides(),
+    privateStoreProvider.overrideWithValue(store),
+    privateAdapterProvider(connection).overrideWithValue(adapter),
+    playerSettingsStorageProvider.overrideWithValue(settings),
+    privatePlayerRelayProvider.overrideWithValue((base, url, headers) async {
+      relayArgs.add((base, url, headers));
+      await preparingRelay?.future;
+      return (
+        uri: _loopback,
+        close: () async {
+          closedRelays++;
+        },
+      );
+    }),
+    privatePlayerEngineFactoryProvider.overrideWithValue(({
+      required hardwareDecode,
+      required sessionUri,
+    }) {
+      engineTargets.add(sessionUri);
+      final engine = _Engine();
+      setupEngine?.call(engine);
+      engines.add(engine);
+      return engine;
+    }),
+    ...extra,
+  ];
+
+  Future<void> open(
+    WidgetTester t, {
+    bool advanceClock = true,
+    PrivateItem item = _movie,
+    List<PrivateItem> episodes = const [],
+  }) async {
     useTvScreen(t);
     await t.pumpWidget(
       ProviderScope(
-        overrides: [
-          ...sbTestOverrides(),
-          privateStoreProvider.overrideWithValue(store),
-          privateAdapterProvider(connection).overrideWithValue(adapter),
-          playerSettingsStorageProvider.overrideWithValue(FakeLiveSettings()),
-          privatePlayerRelayProvider.overrideWithValue((
-            base,
-            url,
-            headers,
-          ) async {
-            relayArgs.add((base, url, headers));
-            await preparingRelay?.future;
-            return (
-              uri: _loopback,
-              close: () async {
-                closedRelays++;
-              },
-            );
-          }),
-          privatePlayerEngineFactoryProvider.overrideWithValue(({
-            required hardwareDecode,
-            required sessionUri,
-          }) {
-            engineTargets.add(sessionUri);
-            final engine = _Engine();
-            setupEngine?.call(engine);
-            engines.add(engine);
-            return engine;
-          }),
-        ],
+        overrides: overrides,
         child: sbTestApp(
           home: Builder(
             builder: (context) => Center(
@@ -176,7 +235,8 @@ class _Harness {
                     MaterialPageRoute<void>(
                       builder: (_) => PrivatePlayerScreen(
                         connection: connection,
-                        item: _movie,
+                        item: item,
+                        episodes: episodes,
                       ),
                     ),
                   );
@@ -196,7 +256,7 @@ class _Harness {
 
   Future<void> advance(WidgetTester t) async {
     final e = engines.last;
-    final from = e.seeks.lastOrNull ?? Duration.zero;
+    final from = e.seeks.lastOrNull ?? e.starts.lastOrNull ?? Duration.zero;
     for (final second in [0, 1, 2]) {
       e.positions.add(from + _s(second));
     }
@@ -209,14 +269,294 @@ Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.pumpAndSettle();
 }
 
+/// 点抽屉里的一项：选中后 0.16 秒才关上整组抽屉
+Future<void> _pick(WidgetTester t, String key) async {
+  await t.tap(find.byKey(ValueKey(key)));
+  await t.pump(const Duration(milliseconds: 200));
+  await t.pumpAndSettle();
+}
+
 void main() {
+  test('路由参数：只有片子的旧写法和带分集的写法都认', () {
+    final c = PrivateConnection(
+      id: 'a',
+      name: 'NAS',
+      kind: PrivateKind.webdav,
+      base: Uri.parse('https://nas.test'),
+    );
+    expect(privatePlaybackOf((connection: c, item: _movie))?.episodes, []);
+    final eps = [_ep(1), _ep(2)];
+    final PrivatePlayback full = (connection: c, item: eps[1], episodes: eps);
+    expect(privatePlaybackOf(full)?.item.id, 'ep2');
+    expect(privatePlaybackOf(full)?.episodes, eps);
+    expect(privatePlaybackOf(_movie), isNull);
+    expect(privatePlaybackOf(null), isNull);
+  });
+
+  testWidgets('菜单键打开播放设置：倍速、字幕、音轨、音量生效，开着抽屉控件不隐藏', (t) async {
+    final h = _Harness();
+    await h.open(t);
+    final e = h.engines.single;
+    e.subtitleList.add(const [
+      SubtitleChoice(id: '1', label: '简体中文'),
+      SubtitleChoice(id: '2', label: '英文'),
+    ]);
+    e.audioList.add(const [
+      AudioChoice(id: 'a1', label: '国语', detail: 'AAC · 立体声'),
+      AudioChoice(id: 'a2', label: '粤语'),
+    ]);
+    e.currentAudio.add(const AudioChoice(id: 'a1', label: '国语'));
+    await t.pump();
+
+    await _key(t, LogicalKeyboardKey.contextMenu);
+    expect(find.text('播放设置'), findsOneWidget);
+    // 没有分集时不出选集
+    expect(
+      find.byKey(const ValueKey('private-setting-episodes')),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('private-setting-audio')), findsOneWidget);
+    // 抽屉开着时控件不自动隐藏
+    await t.pump(_s(8));
+    await t.pumpAndSettle();
+    expect(find.text('播放设置'), findsOneWidget);
+    expect(
+      find.byWidgetPredicate((w) => w is SbRoundButton && w.tooltip == '退出播放'),
+      findsOneWidget,
+    );
+
+    await _pick(t, 'private-setting-speed');
+    await _pick(t, 'private-speed-1.5');
+    expect(e.rates, [1.5]);
+    expect(find.text('播放设置'), findsNothing);
+
+    await _key(t, LogicalKeyboardKey.contextMenu);
+    await _pick(t, 'private-setting-audio');
+    expect(find.text('AAC · 立体声'), findsOneWidget);
+    await _pick(t, 'private-audio-a2');
+    expect(e.audioPicks.single.id, 'a2');
+
+    // 控件行上的字幕按钮直接进字幕抽屉
+    await _pick(t, 'private-player-subtitles');
+    await _pick(t, 'private-subtitle-2');
+    expect(e.subtitlePicks.single?.id, '2');
+    expect(find.text('英文'), findsOneWidget); // 控件行按钮显示当前字幕
+
+    await _key(t, LogicalKeyboardKey.contextMenu);
+    await _pick(t, 'private-setting-volume');
+    await _pick(t, 'private-volume-0');
+    expect(e.volumes, [0.0]);
+
+    await _key(t, LogicalKeyboardKey.escape);
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(find.text('打开影片'), findsOneWidget);
+  });
+
+  testWidgets('填了弹幕服务器：按剧名季集找弹幕，没找到时可以重新查找、关掉', (t) async {
+    final h = _Harness();
+    final danmaku = DanmakuSettings.memory()..serverUrl = 'http://nas:9321';
+    final api = _DanmakuApi();
+    h.extra = [
+      danmakuSettingsProvider.overrideWith((_) => danmaku),
+      danmakuApiProvider.overrideWithValue(api),
+    ];
+    const item = PrivateItem(
+      id: 'e5',
+      title: '第 5 集',
+      kind: MediaKind.episode,
+      seriesName: '漫长的季节',
+      season: 1,
+      episode: 5,
+      duration: Duration(minutes: 8),
+    );
+    await h.open(t, item: item);
+    expect(api.calls.single.$1.fileName, '漫长的季节 S01E05');
+    expect(api.calls.single.$1.episode, 5);
+
+    await _key(t, LogicalKeyboardKey.select);
+    expect(
+      find.byKey(const ValueKey('private-player-danmaku')),
+      findsOneWidget,
+    );
+    await _key(t, LogicalKeyboardKey.contextMenu);
+    expect(find.text('没有弹幕'), findsOneWidget);
+    await _pick(t, 'private-setting-danmaku');
+    expect(find.text('没有找到「漫长的季节」的弹幕'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('danmaku-source')));
+    await t.pumpAndSettle();
+    expect(api.calls.last.$2, isTrue, reason: '重新查找不走缓存');
+
+    await t.tap(find.byKey(const ValueKey('danmaku-toggle')));
+    await t.pumpAndSettle();
+    expect(danmaku.enabled, isFalse);
+    expect(find.byKey(const ValueKey('danmaku-area')), findsNothing);
+    for (var i = 0; i < 4 && find.text('打开影片').evaluate().isEmpty; i++) {
+      await _key(t, LogicalKeyboardKey.escape);
+    }
+    expect(find.text('打开影片'), findsOneWidget);
+  });
+
+  testWidgets('服务器自带弹幕（弹幕插件）：没填弹幕服务器也出弹幕入口', (t) async {
+    final h = _Harness();
+    // 关着弹幕：照样看服务器有没有，但不跑弹幕动画（pumpAndSettle 才停得下）
+    final danmaku = DanmakuSettings.memory()..enabled = false;
+    final server = _DanmakuAdapter();
+    h.adapter = server;
+    h.extra = [danmakuSettingsProvider.overrideWith((_) => danmaku)];
+    await h.open(t);
+    expect(server.asked, ['item']);
+    expect(find.byType(DanmakuLayer), findsOneWidget);
+
+    await _key(t, LogicalKeyboardKey.select);
+    await _pick(t, 'private-player-danmaku');
+    expect(find.text('打开后查找这一集的弹幕'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('danmaku-toggle')));
+    await t.pump();
+    expect(danmaku.enabled, isTrue);
+    expect(find.text('服务器上的弹幕 · 2 条'), findsOneWidget);
+    // 关回去再退出，免得弹幕动画让 pumpAndSettle 停不下
+    await t.tap(find.byKey(const ValueKey('danmaku-toggle')));
+    await t.pumpAndSettle();
+    for (var i = 0; i < 4 && find.text('打开影片').evaluate().isEmpty; i++) {
+      await _key(t, LogicalKeyboardKey.escape);
+    }
+    expect(find.text('打开影片'), findsOneWidget);
+  });
+
+  testWidgets('剧集：上下集键和选集抽屉换集，倍速跟着走，播完自动播下一集', (t) async {
+    final h = _Harness();
+    final eps = [_ep(1), _ep(2), _ep(3)];
+    await h.open(t, item: eps[0], episodes: eps);
+    expect(h.adapter.resolved, ['ep1']);
+    await _key(t, LogicalKeyboardKey.contextMenu);
+    await _pick(t, 'private-setting-speed');
+    await _pick(t, 'private-speed-1.25');
+
+    await _key(t, LogicalKeyboardKey.mediaTrackNext);
+    await h.advance(t);
+    expect(h.adapter.resolved, ['ep1', 'ep2']);
+    expect(h.engines.first.disposed, isTrue);
+    expect(
+      h.adapter.events.where((e) => e.$1 == ReportEvent.stop),
+      hasLength(1),
+    );
+    // 新一集的解码器沿用这次选的倍速
+    expect(h.engines.last.rates, [1.25]);
+
+    await _key(t, LogicalKeyboardKey.mediaTrackPrevious);
+    await h.advance(t);
+    expect(h.adapter.resolved.last, 'ep1');
+    // 第一集再往前：提示，不换
+    await _key(t, LogicalKeyboardKey.mediaTrackPrevious);
+    expect(h.adapter.resolved, hasLength(3));
+
+    await _key(t, LogicalKeyboardKey.select);
+    await _pick(t, 'private-player-episodes');
+    expect(find.textContaining('共 3 集'), findsOneWidget);
+    await _pick(t, 'private-episode-ep3');
+    await h.advance(t);
+    expect(h.adapter.resolved.last, 'ep3');
+    expect(find.text('第 3 话'), findsNothing); // 控件已收起
+
+    // 最后一集播完：没有下一集，显示播完面板
+    h.engines.last.completed.add(true);
+    await t.pumpAndSettle();
+    expect(find.text('播放完毕'), findsOneWidget);
+    expect(find.text('播放下一集'), findsNothing);
+
+    // 从第二集播完：自动接着放第三集
+    await _key(t, LogicalKeyboardKey.escape);
+    await h.open(t, item: eps[1], episodes: eps);
+    h.engines.last.completed.add(true);
+    await t.pumpAndSettle();
+    expect(find.text('播放完毕'), findsNothing);
+    expect(h.adapter.resolved.last, 'ep3');
+    await t.pump(_s(5));
+    await t.pumpAndSettle();
+  });
+
+  testWidgets('关掉自动播放下一集：播完停在播完面板，OK 播下一集', (t) async {
+    final h = _Harness()..settings.autoNext = false;
+    final eps = [_ep(1), _ep(2)];
+    await h.open(t, item: eps[0], episodes: eps);
+    h.engines.last.completed.add(true);
+    await t.pumpAndSettle();
+    expect(find.text('播放完毕'), findsOneWidget);
+    expect(find.text('播放下一集'), findsOneWidget);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'privatePlayer:play',
+    );
+    await _key(t, LogicalKeyboardKey.select);
+    await h.advance(t);
+    expect(h.adapter.resolved, ['ep1', 'ep2']);
+    expect(find.text('播放完毕'), findsNothing);
+  });
+
+  testWidgets('快速双击片子只打开一个播放器；退出后可以再打开', (t) async {
+    final h = _Harness();
+    useTvScreen(t);
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => Consumer(
+            builder: (context, ref, _) => Center(
+              child: TextButton(
+                onPressed: () => playPrivateTitle(context, ref, (
+                  connection: h.connection,
+                  item: _movie,
+                )),
+                child: const Text('播放影片'),
+              ),
+            ),
+          ),
+        ),
+        GoRoute(
+          path: '/private-player',
+          builder: (_, state) {
+            final args = privatePlaybackOf(state.extra)!;
+            return PrivatePlayerScreen(
+              connection: args.connection,
+              item: args.item,
+              episodes: args.episodes,
+            );
+          },
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await t.pumpWidget(
+      ProviderScope(
+        overrides: h.overrides,
+        child: sbTestApp(router: router),
+      ),
+    );
+    h.container = ProviderScope.containerOf(t.element(find.text('播放影片')));
+    // 第一下推入播放器后它就挂上了（进场动画期间）；第二下仍落在同一张卡片上
+    final press = t.widget<TextButton>(find.byType(TextButton)).onPressed!;
+    press();
+    await t.pump();
+    expect(PrivatePlayerScreen.showing, isTrue);
+    press();
+    await t.pumpAndSettle();
+    expect(find.byType(PrivatePlayerScreen), findsOneWidget);
+    expect(h.engines, hasLength(1));
+    expect(h.adapter.resolves, 1);
+    await h.advance(t);
+    await _key(t, LogicalKeyboardKey.escape);
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(find.byType(PrivatePlayerScreen), findsNothing);
+    expect(PrivatePlayerScreen.showing, isFalse);
+    await t.tap(find.text('播放影片'));
+    await t.pumpAndSettle();
+    expect(h.engines, hasLength(2));
+    await _key(t, LogicalKeyboardKey.escape);
+  });
+
   testWidgets('WebDAV 按本机记录续播；恢复前不写零，遥控器快进、暂停、退出', (t) async {
-    final restoring = Completer<void>();
     final h = _Harness(PrivateKind.webdav)
-      ..setupEngine = (e) {
-        e.sendMetadata = false;
-        e.restore = restoring;
-      };
+      ..setupEngine = (e) => e.sendMetadata = false;
     await h.open(t, advanceClock: false);
     final engine = h.engines.single;
     expect(h.relayArgs.single, (h.adapter.requestRoot, _media, h.adapter.auth));
@@ -224,10 +564,12 @@ void main() {
     expect(h.engineTargets.single, _loopback);
     expect(engine.opens, [_loopback.toString()]);
     expect(engine.headers, [null]); // NAS 凭证不能进入引擎。
-    expect(engine.seeks, isEmpty); // libmpv 选中条目时，实际文件可能尚未打开。
+    // 打开时就从续播点开始，不在文件打开后再 seek（多一次读取）。
+    expect(engine.starts, [_s(48)]);
+    expect(engine.seeks, isEmpty);
     engine.durations.add(_movie.duration);
     await t.pump();
-    expect(engine.seeks, [_s(48)]);
+    expect(engine.seeks, isEmpty);
     engine.positions.add(Duration.zero);
     await t.pump(_s(11));
     expect(h.adapter.events, isEmpty);
@@ -236,7 +578,6 @@ void main() {
       FocusManager.instance.primaryFocus?.debugLabel,
       'privatePlayer:back',
     );
-    restoring.complete();
     await t.pumpAndSettle();
     expect(h.adapter.events, isEmpty);
     await h.advance(t);
@@ -283,11 +624,22 @@ void main() {
       final h = _Harness(kind);
       h.adapter.resumePoint = _s(position);
       await h.open(t);
-      expect(h.engines.single.seeks, position == 0 ? isEmpty : [_s(position)]);
+      expect(h.engines.single.starts, [_s(position)]);
+      expect(h.engines.single.seeks, isEmpty);
       expect(h.adapter.events.single, (ReportEvent.start, _s(position), false));
       await _key(t, LogicalKeyboardKey.escape);
     });
   }
+
+  testWidgets('解码器读到的时长更短：打开时按服务器位置，读到时长后收回到片尾', (t) async {
+    final h = _Harness()..setupEngine = ((e) => e.decodedDuration = _s(400));
+    h.adapter.resumePoint = _s(450);
+    await h.open(t);
+    expect(h.engines.single.starts, [_s(450)]);
+    expect(h.engines.single.seeks, [_s(400)]);
+    expect(h.adapter.events.single, (ReportEvent.start, _s(400), false));
+    await _key(t, LogicalKeyboardKey.escape);
+  });
 
   for (final position in [0, 72]) {
     testWidgets('仅有元数据或停滞在 $position 秒：不宣告开播，超时可用遥控器重试', (t) async {
@@ -323,17 +675,17 @@ void main() {
     });
   }
 
-  testWidgets('超时的 seek 在重试后才返回，不能启动或取消新会话的计时', (t) async {
-    final oldSeek = Completer<void>();
-    final h = _Harness()..setupEngine = (e) => e.restore = oldSeek;
+  testWidgets('超时的打开在重试后才返回，不能启动或取消新会话的计时', (t) async {
+    final oldOpen = Completer<void>();
+    final h = _Harness()..setupEngine = (e) => e.pendingOpen = oldOpen;
     await h.open(t, advanceClock: false);
-    expect(h.engines.single.seeks, [_s(72)]);
+    expect(h.engines.single.starts, [_s(72)]);
     await t.pump(_s(31));
     await t.pumpAndSettle();
     h.setupEngine = null;
     await _key(t, LogicalKeyboardKey.select);
     expect(h.engines.length, 2);
-    oldSeek.complete();
+    oldOpen.complete();
     await t.pump();
     await t.pump(_s(31));
     await t.pumpAndSettle();
@@ -359,10 +711,8 @@ void main() {
       final h = _Harness(PrivateKind.webdav);
       h.store.local = _movie.at(position, _movie.duration);
       await h.open(t);
-      expect(
-        h.engines.single.seeks,
-        target == Duration.zero ? isEmpty : [target],
-      );
+      expect(h.engines.single.starts, [target]);
+      expect(h.engines.single.seeks, isEmpty);
       expect(h.adapter.events.single, (ReportEvent.start, target, false));
       await _key(t, LogicalKeyboardKey.escape);
     });
@@ -514,13 +864,14 @@ void main() {
     final h = _Harness()..adapter.resumePoint = _movie.duration;
     await h.open(t, advanceClock: false);
     final first = h.engines.single;
-    expect(first.seeks, [_movie.duration]);
+    expect(first.starts, [_movie.duration]);
     first.completed.add(true);
     await t.pumpAndSettle();
     expect(find.text('从头重看'), findsOneWidget);
     expect(h.adapter.events, isEmpty);
     expect(h.store.checkpoints, isEmpty);
     await _key(t, LogicalKeyboardKey.mediaPlayPause);
+    expect(h.engines.last.starts, [Duration.zero]);
     expect(h.engines.last.seeks, isEmpty);
     await h.advance(t);
     expect(h.adapter.events.single, (ReportEvent.start, Duration.zero, false));
@@ -631,7 +982,7 @@ void main() {
     await t.pumpAndSettle();
     expect(reads, [_s(72), _s(94)]);
     expect(h.engines, hasLength(2));
-    expect(h.engines.last.seeks, [_s(94)]);
+    expect(h.engines.last.starts, [_s(94)]);
     await h.advance(t);
     expect(h.adapter.events.map((e) => e.$1), [
       ReportEvent.start,
@@ -728,12 +1079,12 @@ void main() {
     expect(h.closedRelays, 2);
   });
 
-  testWidgets('恢复 seek 返回前退场，只回收资源，不上报 start 或覆盖旧进度', (t) async {
+  testWidgets('从续播点打开返回前退场，只回收资源，不上报 start 或覆盖旧进度', (t) async {
     final restoring = Completer<void>();
-    final h = _Harness()..setupEngine = (e) => e.restore = restoring;
+    final h = _Harness()..setupEngine = (e) => e.pendingOpen = restoring;
     await h.open(t, advanceClock: false);
     final engine = h.engines.single;
-    expect(engine.seeks, [_s(72)]);
+    expect(engine.starts, [_s(72)]);
     await _key(t, LogicalKeyboardKey.escape);
     expect(find.text('打开影片'), findsOneWidget);
     expect(engine.disposed, isTrue);
@@ -779,4 +1130,29 @@ void main() {
     expect(h.adapter.events.single, (ReportEvent.start, _s(72), false));
     await _key(t, LogicalKeyboardKey.escape);
   });
+}
+
+/// 假的弹幕服务器：什么都找不到
+class _DanmakuApi extends DanmakuApi {
+  _DanmakuApi() : super(DanmakuServer.parse('http://nas:9321')!);
+
+  final calls = <(DanmakuQuery, bool)>[];
+
+  @override
+  Future<DanmakuResult?> find(DanmakuQuery q, {bool refresh = false}) async {
+    calls.add((q, refresh));
+    return null;
+  }
+}
+
+/// 装了弹幕插件的服务器：每个片子两条弹幕
+class _DanmakuAdapter extends _Adapter implements PrivateDanmakuSource {
+  final asked = <String>[];
+
+  @override
+  Future<String?> danmakuXml(PrivateItem item) async {
+    asked.add(item.id);
+    return '<i><d p="1,1,25,16777215,0,0,u,1">一</d>'
+        '<d p="2,1,25,16777215,0,0,u,2">二</d></i>';
+  }
 }

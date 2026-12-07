@@ -65,11 +65,43 @@ class PrivateItem {
     this.image,
     this.position = Duration.zero,
     this.duration = Duration.zero,
+    this.backdrop,
+    this.overview,
+    this.year,
+    this.rating,
+    this.genres = const [],
+    this.seriesName,
+    this.season,
+    this.episode,
+    this.played = false,
   });
   final String id, title;
   final MediaKind kind;
   final Uri? image;
   final Duration position, duration;
+
+  // 以下是首页、片库展示用的元数据，只在内存里，不写进收藏和播放记录。
+
+  /// 横版背景图（舞台背景、继续观看卡片）；没有时用 [image]
+  final Uri? backdrop;
+
+  /// 简介
+  final String? overview;
+  final int? year;
+
+  /// 社区评分（0–10）
+  final double? rating;
+  final List<String> genres;
+
+  /// 单集所属的剧集、季号和集号
+  final String? seriesName;
+  final int? season, episode;
+
+  /// 服务器记的「已看过」（看完后进度会清零，只看进度认不出来）
+  final bool played;
+
+  /// 看过：服务器标记过，或者进度到了片尾
+  bool get watched => played || isFinished();
   bool get playable =>
       kind == MediaKind.movie ||
       kind == MediaKind.episode ||
@@ -90,6 +122,15 @@ class PrivateItem {
     image: image,
     position: p,
     duration: d,
+    backdrop: backdrop,
+    overview: overview,
+    year: year,
+    rating: rating,
+    genres: genres,
+    seriesName: seriesName,
+    season: season,
+    episode: episode,
+    played: played,
   );
   Map<String, dynamic> toMap() => {
     'id': id,
@@ -120,6 +161,210 @@ class PrivateStream {
 }
 
 enum ReportEvent { start, progress, stop }
+
+/// 私人片库的排序（服务器端排序；WebDAV 只按名称）
+enum PrivateSort {
+  added('最近添加'),
+  name('名称'),
+  rating('评分最高'),
+  year('年份最新');
+
+  const PrivateSort(this.label);
+  final String label;
+}
+
+/// 能分页、能取「最近添加」的服务器（Emby、Jellyfin）。WebDAV 没有这些接口，
+/// 由 `privateLatest` / `privatePage` 退回到整目录读取。
+abstract interface class PrivateCatalog {
+  /// 一个条目的完整信息（简介、类型、评分、背景图）；收藏和播放记录里只存了
+  /// 片名和进度。取不到返回 null。
+  Future<PrivateItem?> details(String id);
+
+  /// [parent] 里最近添加的条目（单集按剧集归并）
+  Future<List<PrivateItem>> latest(String parent, {int limit = 24});
+
+  /// [parent] 的一页直接子项；[total] 为服务器报告的总数
+  Future<({List<PrivateItem> items, int? total})> page(
+    String parent, {
+    required int start,
+    required int limit,
+    PrivateSort sort = PrivateSort.added,
+  });
+}
+
+/// 演职人员
+class PrivatePerson {
+  const PrivatePerson({
+    required this.name,
+    this.role,
+    this.type = PrivatePersonType.other,
+    this.image,
+  });
+  final String name;
+
+  /// 演员饰演的角色（其他人为空）
+  final String? role;
+  final PrivatePersonType type;
+
+  /// 头像（服务器上的人物图片）
+  final Uri? image;
+}
+
+enum PrivatePersonType { actor, guest, director, writer, producer, other }
+
+enum PrivateStreamKind { video, audio, subtitle }
+
+/// 文件里的一条视频 / 音频 / 字幕流
+class PrivateMediaStream {
+  const PrivateMediaStream({
+    required this.kind,
+    this.title,
+    this.codec,
+    this.profile,
+    this.language,
+    this.range,
+    this.width,
+    this.height,
+    this.bitrate,
+    this.bitDepth,
+    this.channels,
+    this.frameRate,
+    this.isDefault = false,
+    this.external = false,
+  });
+  final PrivateStreamKind kind;
+
+  /// 服务器拼好的说明（「Chinese - AAC - Stereo - Default」）
+  final String? title;
+  final String? codec, profile, language;
+
+  /// 动态范围：SDR、HDR10、HDR10+、HLG、杜比视界
+  final String? range;
+  final int? width, height, bitrate, bitDepth, channels;
+  final double? frameRate;
+  final bool isDefault, external;
+}
+
+/// 一部片子的一个文件（同一部片子可能有 4K、1080p 两个版本）
+class PrivateMediaSource {
+  const PrivateMediaSource({
+    required this.id,
+    this.name,
+    this.fileName,
+    this.container,
+    this.size,
+    this.bitrate,
+    this.streams = const [],
+  });
+  final String id;
+
+  /// 版本名（服务器给的，常常就是文件名）
+  final String? name;
+
+  /// 文件名（不含服务器上的目录）
+  final String? fileName;
+  final String? container;
+
+  /// 字节数、比特每秒
+  final int? size, bitrate;
+  final List<PrivateMediaStream> streams;
+
+  PrivateMediaStream? get video =>
+      streams.where((s) => s.kind == PrivateStreamKind.video).firstOrNull;
+  List<PrivateMediaStream> get audio => [
+    for (final s in streams)
+      if (s.kind == PrivateStreamKind.audio) s,
+  ];
+  List<PrivateMediaStream> get subtitles => [
+    for (final s in streams)
+      if (s.kind == PrivateStreamKind.subtitle) s,
+  ];
+}
+
+/// 详情页要的完整信息（Emby、Jellyfin）。列表里的 [PrivateItem] 只有片名、
+/// 封面、简介这些。
+class PrivateDetail {
+  const PrivateDetail({
+    required this.item,
+    this.seriesId,
+    this.seasonId,
+    this.logo,
+    this.backdrop,
+    this.poster,
+    this.stills = const [],
+    this.premiere,
+    this.ended,
+    this.officialRating,
+    this.criticRating,
+    this.tagline,
+    this.studios = const [],
+    this.people = const [],
+    this.sources = const [],
+  });
+  final PrivateItem item;
+
+  /// 单集所属的剧集、季（打开整部剧、把这一季的分集交给播放器）
+  final String? seriesId, seasonId;
+
+  /// 片名图（透明底的艺术字）
+  final Uri? logo;
+
+  /// 高清背景图（主推区铺满整屏）。列表里的 [PrivateItem.backdrop] 是缩小过的。
+  final Uri? backdrop;
+
+  /// 大尺寸海报
+  final Uri? poster;
+
+  /// 剧照（这部片子的全部背景图）
+  final List<Uri> stills;
+
+  /// 首播 / 上映日期（只取年月日）；剧集的完结日期
+  final DateTime? premiere, ended;
+
+  /// 分级（PG-13、TV-MA）
+  final String? officialRating;
+
+  /// 影评人好评率（0–100）
+  final int? criticRating;
+  final String? tagline;
+  final List<String> studios;
+  final List<PrivatePerson> people;
+
+  /// 可播放的文件（电影、单集才有）
+  final List<PrivateMediaSource> sources;
+}
+
+/// 能给详情页完整信息的服务器（Emby、Jellyfin）
+abstract interface class PrivateDetailSource {
+  /// 取不到返回 null
+  Future<PrivateDetail?> fullDetails(String id);
+
+  /// 服务器按类型、演员等推荐的相似条目
+  Future<List<PrivateItem>> similar(String id, {int limit = 20});
+}
+
+/// 封面要先查目录才知道是哪个文件的服务器（WebDAV）。界面拿到的是占位地址，
+/// 取图前由 [artwork] 换成真正的图片地址（仍在连接范围内）；没有封面时为
+/// null。不是占位地址时原样返回。
+abstract interface class PrivateArtworkLookup {
+  Future<Uri?> artwork(Uri image);
+}
+
+/// 能取到这一集自带弹幕的服务器：Emby / Jellyfin 装了 Danmu 弹幕插件，或者
+/// WebDAV 上视频旁边放着同名 `.xml`。都是弹幕插件存的 B 站格式 XML。
+abstract interface class PrivateDanmakuSource {
+  /// 弹幕 XML 原文；服务器上没有这一集的弹幕（或没装插件）时为 null
+  Future<String?> danmakuXml(PrivateItem item);
+}
+
+/// 弹幕文件最大多少字节（几万条的 XML 也就几 MB）
+const privateDanmakuMaxBytes = 16 << 20;
+
+/// 登录后能报出服务器自己名称的适配器（Emby、Jellyfin），用作新连接的默认名称
+abstract interface class NamedPrivateServer {
+  /// 服务器后台里设置的名称；没取到为 null
+  String? get serverName;
+}
 
 abstract interface class PrivateAdapter {
   /// Credential scope of the actual authenticated client. The connection

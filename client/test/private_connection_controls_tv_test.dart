@@ -68,9 +68,12 @@ class _MemoryStore extends PrivateStore {
   Future<void> select(String? id) async => active = id;
 }
 
-class _Login extends Fake implements PrivateAdapter, RevocableMediaSession {
+class _Login extends Fake
+    implements PrivateAdapter, RevocableMediaSession, NamedPrivateServer {
   _Login(this.connection);
   final PrivateConnection connection;
+  @override
+  String? serverName;
   final result = Completer<(String, String)>();
   String? password;
   int closes = 0;
@@ -199,7 +202,7 @@ void main() {
       expect(_focus, 'source-private-use');
       await _key(t, ok);
       expect(store.active, c.id);
-      expect(find.text('正在使用这个配置源'), findsOneWidget);
+      expect(find.text('正在使用'), findsOneWidget);
 
       await _key(t, up);
       expect(_focus, 'source-tab-${c.id}');
@@ -216,6 +219,146 @@ void main() {
       expect(t.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'password eye: remote reaches it from the end of the field, taps keep focus',
+    (t) async {
+      final store = _MemoryStore(), attempts = <_Login>[];
+      await _pump(t, store, attempts);
+      await _key(t, right);
+      await _key(t, ok);
+      expect(_focus, 'source-kind-emby');
+      await _key(t, ok);
+      for (final _ in List.filled(4, 0)) {
+        await _key(t, down);
+      }
+      expect(_focus, 'private:form:password');
+      final password = find.byType(TextField).at(3);
+      bool obscured() => t.widget<TextField>(password).obscureText;
+      await t.enterText(password, 'secret-pass');
+      await t.pumpAndSettle();
+      expect(obscured(), isTrue);
+      expect(find.byIcon(Icons.visibility_outlined), findsOneWidget);
+
+      // 光标在末尾：右键到眼睛上，确认键显示密码，左键回到密码框
+      await _key(t, right);
+      expect(_focus, 'private:form:reveal');
+      await _key(t, ok);
+      expect(obscured(), isFalse);
+      expect(find.byIcon(Icons.visibility_off_outlined), findsOneWidget);
+      await _key(t, left);
+      expect(_focus, 'private:form:password');
+      expect(obscured(), isFalse);
+
+      // 光标不在末尾时右键只移动光标
+      final controller = t.widget<TextField>(password).controller!;
+      controller.selection = const TextSelection.collapsed(offset: 0);
+      await _key(t, right);
+      expect(_focus, 'private:form:password');
+      expect(controller.selection.baseOffset, 1);
+
+      // 眼睛上按上下键和密码框一样
+      controller.selection = TextSelection.collapsed(
+        offset: controller.text.length,
+      );
+      await _key(t, right);
+      await _key(t, down);
+      expect(_focus, 'private:form:save');
+      await _key(t, up);
+      await _key(t, right);
+      await _key(t, up);
+      expect(_focus, 'private:form:username');
+
+      // 点眼睛只切换显示，焦点留在密码框里
+      await t.tap(password);
+      await t.pumpAndSettle();
+      expect(_focus, 'private:form:password');
+      await t.tap(find.byIcon(Icons.visibility_off_outlined));
+      await t.pumpAndSettle();
+      expect(obscured(), isTrue);
+      expect(_focus, 'private:form:password');
+      expect(controller.text, 'secret-pass');
+
+      await t.enterText(find.byType(TextField).at(1), 'https://emby.example');
+      await t.enterText(find.byType(TextField).at(2), 'golden');
+      await t.tap(find.text('认证并保存'));
+      await t.pumpAndSettle();
+      expect(attempts.single.password, 'secret-pass');
+      expect(t.takeException(), isNull);
+    },
+  );
+
+  testWidgets('a blank name becomes the server name, or the host without one', (
+    t,
+  ) async {
+    final store = _MemoryStore(), attempts = <_Login>[];
+    await _pump(t, store, attempts);
+    Future<PrivateConnection> add(
+      String kind,
+      String url,
+      String? serverName, {
+      String name = '',
+    }) async {
+      await t.tap(find.text('新增配置源'));
+      await t.pumpAndSettle();
+      await t.tap(find.text(kind));
+      await t.pumpAndSettle();
+      final fields = find.byType(TextField);
+      await t.enterText(fields.at(0), name);
+      await t.enterText(fields.at(1), url);
+      await t.enterText(fields.at(2), 'golden');
+      await t.enterText(fields.at(3), 'pw');
+      await t.tap(find.text('认证并保存'));
+      await t.pump();
+      attempts.last
+        ..serverName = serverName
+        ..result.complete(('u${attempts.length}', 't${attempts.length}'));
+      await t.pumpAndSettle();
+      return store.connections.last;
+    }
+
+    expect(
+      (await add('Emby', 'https://emby1.example.xyz', '客厅 Emby')).name,
+      '客厅 Emby',
+    );
+    expect(find.text('客厅 Emby'), findsOneWidget, reason: 'tab label');
+    final jf = await add('Jellyfin', 'https://jf.example/', null);
+    expect(jf.name, 'jf.example');
+    expect(
+      (await add('Emby', 'https://e.example', '服务器', name: '我的')).name,
+      '我的',
+    );
+
+    // 自己填的名称编辑时照原样显示
+    await t.tap(find.text('客厅 Emby'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('编辑'));
+    await t.pumpAndSettle();
+    expect(
+      t.widget<TextField>(find.byType(TextField).first).controller!.text,
+      '客厅 Emby',
+    );
+    await t.tap(find.text('取消'));
+    await t.pumpAndSettle();
+
+    // 自动起的主机名编辑时显示为空，重新认证后换成服务器名称
+    await t.tap(find.text('jf.example'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('编辑'));
+    await t.pumpAndSettle();
+    final fields = find.byType(TextField);
+    expect(t.widget<TextField>(fields.first).controller!.text, isEmpty);
+    await t.enterText(fields.at(3), 'pw');
+    await t.tap(find.text('认证并保存'));
+    await t.pump();
+    attempts.last
+      ..serverName = '书房 Jellyfin'
+      ..result.complete(('u2', 't-new'));
+    await t.pumpAndSettle();
+    expect(store.accounts[jf.id]?.name, '书房 Jellyfin');
+    expect(store.keys[jf.id], 't-new');
+    expect(t.takeException(), isNull);
+  });
 
   testWidgets(
     'cancel and rejected address cannot publish credentials or a late login',
@@ -286,7 +429,7 @@ void main() {
       expect(container.read(privateSourceRevisionProvider), 1);
       // 原分页换成新编号的分页，焦点跟过去
       expect(_focus, 'source-tab-$freshId');
-      expect(find.text('正在使用这个配置源'), findsOneWidget);
+      expect(find.text('正在使用'), findsOneWidget);
     },
   );
 

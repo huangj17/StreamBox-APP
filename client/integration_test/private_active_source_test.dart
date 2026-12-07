@@ -13,6 +13,7 @@ import 'package:streambox/core/router/app_router.dart';
 import 'package:streambox/core/router/locations.dart';
 import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
+import 'package:streambox/data/local/search_history_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
@@ -128,6 +129,7 @@ void main() {
       final store = PrivateStore();
       final publicFavorites = FavoriteStorage();
       final publicHistory = HistoryStorage();
+      final searchHistory = SearchHistoryStorage();
       final dav = await _Dav.start();
       final id = PrivateStore.newId();
       final dio = Dio();
@@ -152,6 +154,7 @@ void main() {
           privateStoreProvider.overrideWithValue(store),
           favoriteStorageProvider.overrideWithValue(publicFavorites),
           historyStorageProvider.overrideWithValue(publicHistory),
+          searchHistoryStorageProvider.overrideWithValue(searchHistory),
           dioProvider.overrideWithValue(dio),
           sourceLibraryProvider.overrideWith((_) => _EmptyPublicCatalog(dio)),
         ],
@@ -201,6 +204,7 @@ void main() {
           store.init(),
           publicFavorites.init(),
           publicHistory.init(),
+          searchHistory.init(),
         ]);
         // Register an IME only to supply text; all navigation and actions use keys.
         t.testTextInput.register();
@@ -238,6 +242,14 @@ void main() {
           expect(find.byType(PrivateSection), findsOneWidget);
         }
 
+        // 私人首页和公共首页同一套：片源行在内容行下面
+        Future<void> toPicker() async {
+          for (var n = 0; _focus != 'home-source-picker' && n < 8; n++) {
+            await _key(t, down);
+          }
+          expect(_focus, 'home-source-picker');
+        }
+
         await _until(
           t,
           () => _focus == 'home-add-source',
@@ -248,27 +260,32 @@ void main() {
         await _key(t, down, focus: 'home-source-picker');
         await _key(t, ok, focus: 'home-source-public');
         await _key(t, down, focus: 'home-source-private-$id');
-        await _key(t, ok, focus: 'private-page-action');
+        await _key(t, ok);
         await _until(
           t,
           () => find.text(_movie).evaluate().isNotEmpty,
           'WebDAV listing on home',
         );
+        // 和公共首页同一套页面：主推区是本机续看，根目录的视频是一行
+        expect(find.text(_watched), findsWidgets);
+        expect(find.text('根目录'), findsOneWidget);
         expect(find.text(_other), findsOneWidget);
         expect(store.activeId, id);
         expect(container.read(activePrivateConnectionProvider)?.id, id);
         expect(dav.accepted, greaterThan(0));
-        expect(find.byType(HomeScreen), findsNothing);
+        expect(t.widget<HomeScreen>(find.byType(HomeScreen)).private?.id, id);
         debugPrint('Active source: authenticated WebDAV home');
 
-        await _key(t, up, focus: 'nav-home');
+        await _key(t, back, focus: 'nav-home');
         await nav(right, 'library', '/library');
         await _until(
           t,
           () => find.text(_movie).evaluate().isNotEmpty,
           'WebDAV listing in library',
         );
-        expect(find.text('私人片库'), findsOneWidget);
+        // 片库同样是分段 + 海报网格；WebDAV 根目录里的视频在「根目录」
+        expect(find.text('根目录'), findsOneWidget);
+        expect(find.text(_other), findsOneWidget);
         await nav(right, 'live', '/live');
         expect(find.text('当前私人服务器暂不支持直播。'), findsOneWidget);
         expect(container.exists(liveProvider), isFalse);
@@ -280,10 +297,15 @@ void main() {
         expect(find.textContaining('仅搜索根目录'), findsOneWidget);
 
         final beforeSearch = dav.accepted;
-        await _key(t, down, focus: 'private-page-action');
-        await _key(t, ok, focus: 'private-keyword-input');
+        // 和公共搜索页同一套键盘：从 A 往下走到「中文输入」
+        await _key(t, down, focus: 'search-key-A');
+        for (var i = 0; i < 6; i++) {
+          await _key(t, down);
+        }
+        await _key(t, down, focus: 'search-key-ime');
+        await _key(t, ok, focus: 'search-input');
         await t.enterText(find.byType(TextField), 'lighthouse');
-        await _key(t, down, focus: 'private-keyword-submit');
+        await _key(t, down, focus: 'search-submit');
         await _key(t, ok);
         await _until(
           t,
@@ -295,16 +317,19 @@ void main() {
         debugPrint(
           'Active source: filtered WebDAV search, ${dav.accepted} listings',
         );
-        await _key(t, down, focus: 'private-item-$_movie');
-        await _key(t, ok);
-        expect(find.text('加入收藏'), findsOneWidget);
-        await _key(t, down);
+        expect(searchHistory.getAccount(id), ['lighthouse']);
+        expect(searchHistory.getAll(), isEmpty);
+        await _key(t, down, focus: 'search-video-private:$id-$_movie');
+        // 打开详情页，播放右边是收藏
+        await _key(t, ok, focus: 'private-detail-play');
+        await _key(t, right, focus: 'private-detail-favorite');
         await _key(t, ok);
         await _until(
           t,
           () => store.favorites(id).any((it) => it.id == _movie),
           'saved search result',
         );
+        await _key(t, back, focus: 'search-video-private:$id-$_movie');
         await _key(t, back, focus: 'nav-search');
         await nav(left, 'mine', '/mine');
         expect(find.text(_movie), findsOneWidget);
@@ -319,7 +344,7 @@ void main() {
           () => router.routerDelegate.currentConfiguration.uri.path == '/',
           'return home',
         );
-        await _key(t, down, focus: 'private-page-action');
+        await toPicker();
         await _key(t, ok, focus: 'home-source-private-$id');
         await _key(t, up, focus: 'home-source-browse-public');
         await _key(t, up, focus: 'home-source-public');
@@ -343,7 +368,7 @@ void main() {
         await _key(t, ok, focus: 'source-tab-$id');
         expect(router.state.matchedLocation, '/settings');
         expect(opensPrivateSources(router.state.uri), isTrue);
-        expect(find.text('正在使用这个配置源'), findsOneWidget);
+        expect(find.text('正在使用'), findsOneWidget);
         expect(
           find.byType(SourceManagePage, skipOffstage: false),
           findsNothing,
@@ -363,10 +388,11 @@ void main() {
           () => find.text(_movie).evaluate().isNotEmpty,
           'private home after Back',
         );
-        await _key(t, down, focus: 'private-page-action');
+        await _key(t, down, focus: 'home-play');
+        await toPicker();
         // Prove the focus can activate its action, not just be seen.
         await _key(t, ok, focus: 'home-source-private-$id');
-        await _key(t, back, focus: 'private-page-action');
+        await _key(t, back, focus: 'home-source-picker');
         debugPrint(
           'Active source: /source moved to Settings; Back reached the private home and its picker',
         );

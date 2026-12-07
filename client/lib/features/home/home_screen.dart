@@ -11,6 +11,7 @@ import '../../data/models/category.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
 import '../../data/models/watch_history.dart';
+import '../../data/private_media/models.dart';
 import '../../ui/backdrop.dart';
 import '../../ui/design_canvas.dart';
 import '../../ui/appearance.dart';
@@ -21,6 +22,7 @@ import '../../ui/nav.dart';
 import '../../ui/page_keys.dart';
 import '../../ui/shell.dart';
 import '../../ui/tokens.dart';
+import '../private_media/private_titles.dart';
 import '../shared/title_actions.dart';
 import '../source/home_source_picker.dart';
 import '../source/providers/source_library_provider.dart';
@@ -39,8 +41,13 @@ import 'widgets/home_wheel.dart';
 ///   按钮弹回。
 ///
 /// 手机和平板用同一套组件的紧凑布局：整页竖向滚动、行内手指横滑。
+///
+/// 正在使用私人服务器时传 [private]：同一套页面，内容换成这个账号的继续观看
+/// 和各媒体库的最近添加，公共片源、站点和观看记录都不读。
 class HomeScreen extends ConsumerStatefulWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.private});
+
+  final PrivateConnection? private;
 
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
@@ -57,6 +64,7 @@ class _Shelf {
     required this.card,
     this.items,
     this.category,
+    this.view,
   });
 
   final String key;
@@ -69,6 +77,9 @@ class _Shelf {
   final Size card;
   final AsyncValue<List<HomeEntry>>? items;
   final Category? category;
+
+  /// 私人服务器的媒体库（这一行是它的最近添加）
+  final PrivateItem? view;
 
   /// 这一行有可以落焦点的东西（卡片、重试按钮、片源按钮）
   bool get live {
@@ -122,6 +133,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// 本次构建实际展示的主推
   HomeEntry? _shown;
+
+  /// 默认主推现在铺着的背景（[BackdropSpec.key]）
   String? _backdropKey;
   Timer? _featTimer;
 
@@ -175,8 +188,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     super.initState();
     SbFocusRegistry.attach(_heroGroup, _heroTarget);
     FocusManager.instance.addListener(_onFocusChanged);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _restore());
+    if (widget.private != null) {
+      // 私人服务器不恢复、不启动公共片源
+      _restoring = false;
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _restore());
+    }
   }
+
+  /// 私人首页放在目录栈底下：打开了剧集或文件夹时它不在前台，不能登记导航
+  /// 入口、不能换舞台背景
+  bool get _active =>
+      widget.private == null || TickerMode.valuesOf(context).enabled;
 
   @override
   void didChangeDependencies() {
@@ -191,7 +214,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // 也会收到带着新分区的外壳：只认首页的，不然会占掉新分区的入口
     if (shell == null || shell.section == SbSection.home) {
       _shell = shell;
-      shell?.setEntry(_shown == null ? _pickerNode : _playNode);
+      if (_active) shell?.setEntry(_shown == null ? _pickerNode : _playNode);
     }
   }
 
@@ -305,15 +328,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }
 
   void _showBackdrop(VideoItem v, {bool instant = false}) {
+    if (!_active) return;
+    ref
+        .read(stageBackdropProvider.notifier)
+        .show(_backdropOf(v), instant: instant);
+  }
+
+  BackdropSpec _backdropOf(VideoItem v) {
+    final private = privateBackdropOf(ref, v);
+    if (private != null) return private;
     final bd = v.backdrop?.trim() ?? '';
     final cover = v.cover.trim();
     final url = bd.isNotEmpty ? bd : (cover.isNotEmpty ? cover : null);
-    ref
-        .read(stageBackdropProvider.notifier)
-        .show(
-          BackdropSpec(url: url, title: v.title, year: v.year),
-          instant: instant,
-        );
+    return BackdropSpec(url: url, title: v.title, year: v.year);
   }
 
   /// 页面在屏幕上的范围（全局坐标）
@@ -422,7 +449,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// 返回键「回到顶部」：行回到第一行、行内回到开头，按钮弹回
   void _onToTop() {
-    if (!mounted) return;
+    if (!mounted || !_active) return;
     _featTimer?.cancel();
     setState(() {
       _curKey = null;
@@ -585,6 +612,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     context.go('/library', extra: {'category': category, 'site': ?site});
   }
 
+  /// 私人首页某一行的「查看全部」：片库选中这个媒体库
+  void _openPrivateLibrary(PrivateItem view) =>
+      context.go('/library', extra: {'privateView': view.id});
+
   void _menu(HomeEntry e, BuildContext from) {
     // 记下按菜单键时的卡片：移除后焦点要从它挪到旁边那张
     final card = FocusManager.instance.primaryFocus;
@@ -664,7 +695,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     ref.invalidate(categoryItemsProvider(key));
   }
 
+  void _retryView(PrivateItem view) {
+    final c = widget.private;
+    if (c == null) return;
+    _retrying.add(_viewKey(view));
+    ref.invalidate(privateLatestProvider((connection: c, parent: view.id)));
+  }
+
   static String _catKey(Category c) => 'cat:${c.siteKey}:${c.id}';
+  static String _viewKey(PrivateItem v) => 'view:${v.id}';
 
   // ═══════════════ 数据 ═══════════════
 
@@ -688,6 +727,130 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     return list;
   }
 
+  // ═══════════════ 私人服务器 ═══════════════
+
+  HomeEntry _privateEntry(PrivateConnection c, PrivateItem item) =>
+      HomeEntry(privateVideo(c, item));
+
+  /// 私人首页：主推区 + 继续观看 + 每个媒体库一行最近添加 + 片源行，和公共
+  /// 首页同一套布局与按键。
+  Widget _privateBody(PrivateConnection c, bool compact, bool active) {
+    final views = ref.watch(privateViewsProvider(c));
+    if (!views.hasValue) {
+      if (views.hasError && !views.isLoading) {
+        return _state(
+          icon: Icons.cloud_off_rounded,
+          title: '私人服务器没有连上',
+          text: '无法加载媒体库，请检查服务器连接和账号权限',
+          retry: true,
+          onRetry: () => ref.invalidate(privateViewsProvider(c)),
+        );
+      }
+      return _loading(compact);
+    }
+    final list = views.requireValue;
+    final libraries = list.where((i) => !i.playable).toList();
+    // WebDAV 根目录里直接放的视频
+    final loose = list.where((i) => i.playable).toList();
+    if (libraries.isEmpty && loose.isEmpty) {
+      return _state(
+        icon: Icons.video_library_outlined,
+        title: '这个服务器没有可浏览的媒体库',
+        text: '确认账号能看到媒体库，或者换一个片源',
+        retry: true,
+        onRetry: () => ref.invalidate(privateViewsProvider(c)),
+      );
+    }
+
+    final cont = [
+      for (final i in privateContinue(ref, c).items)
+        HomeEntry(privateVideo(c, i), privateHistory(c, i)),
+    ];
+    final rows = <_Shelf>[
+      if (cont.isNotEmpty)
+        _Shelf(
+          key: _contKey,
+          title: FixedCategories.watchHistory.name,
+          note: '${cont.length} 部',
+          wide: true,
+          card: HomeShelfMetrics.wide,
+          items: AsyncValue.data(cont),
+        ),
+    ];
+    if (loose.isNotEmpty) {
+      rows.add(
+        _Shelf(
+          key: 'private-root',
+          title: '根目录',
+          card: rows.isEmpty
+              ? HomeShelfMetrics.firstPoster
+              : HomeShelfMetrics.poster,
+          items: AsyncValue.data([for (final i in loose) _privateEntry(c, i)]),
+        ),
+      );
+    }
+    for (final view in libraries) {
+      final index = rows.length;
+      final key = _viewKey(view);
+      AsyncValue<List<HomeEntry>>? items;
+      if (!compact && index <= _reach) {
+        final raw = ref.watch(
+          privateLatestProvider((connection: c, parent: view.id)),
+        );
+        // 加载出来是空的媒体库不显示
+        if (raw.hasValue && !raw.isLoading && raw.value!.isEmpty) continue;
+        items = raw.whenData((l) => [for (final i in l) _privateEntry(c, i)]);
+        if (_retrying.contains(key) && !raw.isLoading) {
+          _retrying.remove(key);
+          if (raw.hasValue) _recoverFocus(prefer: key);
+        }
+      }
+      rows.add(
+        _Shelf(
+          key: key,
+          title: view.title,
+          card: index == 0
+              ? HomeShelfMetrics.firstPoster
+              : HomeShelfMetrics.poster,
+          items: items,
+          view: view,
+        ),
+      );
+    }
+    _releaseRows(rows);
+
+    // 主推：用户聚焦过的片子，否则继续观看的第一部，否则第一行的第一部
+    HomeEntry? shown;
+    final f = _featured;
+    if (f != null) {
+      if (f.history == null) {
+        shown = f;
+      } else {
+        // 继续观看的进度会变：用这一次的条目
+        shown = cont.where((e) => e.key == f.key).firstOrNull;
+        if (shown == null) _featured = null;
+      }
+    }
+    if (shown == null) {
+      for (final r in rows) {
+        shown = r.items?.valueOrNull?.firstOrNull;
+        if (shown != null) break;
+      }
+    }
+
+    final shelves = _shelves = [
+      if (shown == null) _pickerShelf,
+      ...rows,
+      if (shown != null) _pickerShelf,
+    ];
+    if (shown != null && active) _shell?.setEntry(_heroMem ?? _playNode);
+    _syncBackdrop(shown);
+    final feature = _feature(shown, compact: compact);
+    return compact
+        ? _compact(shelves, feature, (v) => HomeEntry(v))
+        : _tv(shelves, feature);
+  }
+
   // ═══════════════ 构建 ═══════════════
 
   @override
@@ -696,8 +859,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // 横屏平板的画布也可能放得下 TV 版，但触屏仍需要能拖动的列表和轨道。
     final compact = d.mobile || d.compact || d.size.height < 1000;
     // 骨架和空状态都能从导航按下键进入片源选择；有主推时保留原来的播放入口。
-    _shell?.setEntry(_pickerNode);
+    final active = _active;
+    if (active) _shell?.setEntry(_pickerNode);
     if (_restoring) return _loading(compact);
+    final private = widget.private;
+    if (private != null) return _privateBody(private, compact, active);
     final sites = ref.watch(homeSitesProvider);
     if (_homeIdentity != sites.firstOrNull?.identity) {
       _homeIdentity = sites.firstOrNull?.identity;
@@ -806,6 +972,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     required String title,
     String? text,
     bool retry = false,
+    VoidCallback? onRetry,
   }) => _stateFrame(
     Column(
       mainAxisSize: MainAxisSize.min,
@@ -820,10 +987,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 label: '重新检测',
                 icon: Icons.refresh_rounded,
                 debugLabel: 'home-recheck',
-                onPressed: () {
-                  ref.read(sourceHealthProvider.notifier).refreshAll();
-                  ref.invalidate(categoriesProvider);
-                },
+                onPressed:
+                    onRetry ??
+                    () {
+                      ref.read(sourceHealthProvider.notifier).refreshAll();
+                      ref.invalidate(categoriesProvider);
+                    },
               ),
             SbStateAction(
               label: '管理片源',
@@ -851,18 +1020,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Widget _feature(HomeEntry? shown, {required bool compact}) {
     final v = shown?.video;
-    final favs = ref.watch(favoritesProvider);
-    final fav =
-        v != null &&
-        favs.any((f) => f.videoId == v.id && f.siteKey == v.siteKey);
-    final site = v == null ? null : _siteOf(v.siteKey);
+    final private = widget.private;
+    final bool fav;
+    if (private != null) {
+      fav = v != null && privateIsFavorite(ref, private, v.id);
+    } else {
+      final favs = ref.watch(favoritesProvider);
+      fav =
+          v != null &&
+          favs.any((f) => f.videoId == v.id && f.siteKey == v.siteKey);
+    }
+    final siteName = private != null
+        ? private.name
+        : v == null
+        ? null
+        : _siteOf(v.siteKey)?.name;
     if (v != null) _heroAutofocus ??= sbPageMayAutofocus(context);
     final kicker = <String>[
       if (v != null && shown?.history != null && v.mediaType == null)
         '继续观看'
       else if ((v?.mediaType ?? '').trim().isNotEmpty)
         v!.mediaType!.trim(),
-      if (site != null && site.name.trim().isNotEmpty) site.name.trim(),
+      if (siteName != null && siteName.trim().isNotEmpty) siteName.trim(),
     ];
     return Focus(
       focusNode: _heroGroup,
@@ -934,8 +1113,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   void _syncBackdrop(HomeEntry? shown) {
     _shown = shown;
-    if (shown == null || _featured != null) return;
-    final key = shown.key;
+    if (shown == null || _featured != null || !_active) return;
+    // 按背景本身比较，不只看是哪部片子：私人服务器的继续观看先显示本机记录
+    // （没有图），服务器的清单到了以后同一集才带上背景图
+    final key = _backdropOf(shown.video).key;
     if (key == _backdropKey) return;
     final first = _backdropKey == null;
     _backdropKey = key;
@@ -997,7 +1178,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
       );
     }
-    // 释放已经不存在的行
+    _releaseRows(shelves);
+    return shelves;
+  }
+
+  /// 释放已经不存在的行
+  void _releaseRows(List<_Shelf> shelves) {
     final keys = {_pickerKey, for (final s in shelves) s.key};
     for (final k in _groups.keys.where((k) => !keys.contains(k)).toList()) {
       final g = _groups.remove(k)!;
@@ -1010,7 +1196,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       WidgetsBinding.instance.addPostFrameCallback((_) => c.dispose());
     }
     _rowKeys.removeWhere((k, _) => !keys.contains(k));
-    return shelves;
   }
 
   Widget _shelf(
@@ -1021,6 +1206,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     AsyncValue<List<HomeEntry>>? items,
   }) {
     final c = s.category;
+    final view = s.view;
     if (s.picker) {
       return _PickerShelf(
         group: _groupOf(s.key),
@@ -1056,9 +1242,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           : (e) => openTitle(context, ref, e.video),
       onPlay: (e) => playTitle(context, ref, e.video),
       onMenu: _menu,
-      onRetry: c == null ? null : () => _retry(c),
-      onMore: c == null ? null : () => _openLibrary(c),
-      moreLabel: c?.name,
+      onRetry: c != null
+          ? () => _retry(c)
+          : view != null
+          ? () => _retryView(view)
+          : null,
+      onMore: c != null
+          ? () => _openLibrary(c)
+          : view != null
+          ? () => _openPrivateLibrary(view)
+          : null,
+      moreLabel: c?.name ?? view?.title,
     );
   }
 
@@ -1206,6 +1400,29 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
         final s = shelves[i - 1];
         final c = s.category;
+        final view = s.view;
+        final private = widget.private;
+        if (view != null && private != null) {
+          return Consumer(
+            builder: (context, ref, _) {
+              final raw = ref.watch(
+                privateLatestProvider((connection: private, parent: view.id)),
+              );
+              if (raw.hasValue && !raw.isLoading && raw.value!.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              return reveal(
+                _shelf(
+                  s,
+                  compact: true,
+                  items: raw.whenData(
+                    (l) => [for (final it in l) _privateEntry(private, it)],
+                  ),
+                ),
+              );
+            },
+          );
+        }
         if (c == null) return reveal(_shelf(s, compact: true));
         return Consumer(
           builder: (context, ref, _) {

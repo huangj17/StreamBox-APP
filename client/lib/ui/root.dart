@@ -245,8 +245,20 @@ class _SbRootState extends ConsumerState<SbRoot> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      if (!privateSource)
-                        RepaintBoundary(child: StageBackdrop(blur: _blur)),
+                      // 私人服务器换一个新的背景实例：不带着公共片源的图，
+                      // 只显示用连接自己凭据取到的图
+                      RepaintBoundary(
+                        child: privateSource
+                            ? StageBackdrop(
+                                key: const ValueKey('private-stage'),
+                                blur: _privateBlur,
+                                privateOnly: true,
+                              )
+                            : StageBackdrop(
+                                key: const ValueKey('public-stage'),
+                                blur: _blur,
+                              ),
+                      ),
                       widget.child,
                       const SbLaunchLayer(),
                       const SbToastHost(),

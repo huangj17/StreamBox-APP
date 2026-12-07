@@ -553,6 +553,9 @@ Future<void> showSbQuickMenu(
   String? year,
   required List<SbMenuItem> items,
   BuildContext? from,
+
+  /// 自带的小海报（私人服务器）：传了就不用 [imageUrl]，也不按片名查封面
+  Widget? image,
 }) {
   return showSbSheet<void>(
     context,
@@ -581,13 +584,15 @@ Future<void> showSbQuickMenu(
                   ],
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: ResolvableCover(
-                  directUrl: imageUrl,
-                  title: title,
-                  year: year,
-                  seed: title,
-                  memCacheWidth: 160,
-                ),
+                child:
+                    image ??
+                    ResolvableCover(
+                      directUrl: imageUrl,
+                      title: title,
+                      year: year,
+                      seed: title,
+                      memCacheWidth: 160,
+                    ),
               ),
               const SizedBox(width: 24),
               Expanded(

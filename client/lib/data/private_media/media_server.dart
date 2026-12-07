@@ -26,7 +26,14 @@ abstract interface class RevocableMediaSession {
   Future<void> logout();
 }
 
-class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
+class MediaServerAdapter
+    implements
+        PrivateAdapter,
+        PrivateCatalog,
+        PrivateDetailSource,
+        RevocableMediaSession,
+        NamedPrivateServer,
+        PrivateDanmakuSource {
   MediaServerAdapter(this._connection, this._token)
     : _transport = PrivateTransport(
         privateApiRoot(_connection.kind, _connection.base),
@@ -36,6 +43,7 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
   final PrivateConnection _connection;
   final PrivateTransport _transport;
   String _token, _user;
+  String? _serverName;
   bool get _emby => _connection.kind == PrivateKind.emby;
   late final _device = mediaServerDeviceId(_connection);
   @override
@@ -97,6 +105,27 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
     bool authenticated = true,
     bool emptyResponse = false,
   }) async {
+    final result = await _requestAny(
+      method,
+      path,
+      query: query,
+      body: body,
+      authenticated: authenticated,
+      emptyResponse: emptyResponse,
+    );
+    if (result is _Json) return result;
+    throw const FormatException('媒体服务器未返回有效 JSON 对象');
+  }
+
+  /// 和 [_request] 一样，但响应可以是数组（「最近添加」直接返回条目数组）
+  Future<Object?> _requestAny(
+    String method,
+    List<String> path, {
+    Map<String, String> query = const {},
+    _Json? body,
+    bool authenticated = true,
+    bool emptyResponse = false,
+  }) async {
     final (status, bytes) = await _transport.request(
       method,
       _url(path, query),
@@ -110,14 +139,14 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
     if (status < 200 || status >= 300) {
       throw StateError('媒体服务器请求失败（HTTP $status）');
     }
-    if (emptyResponse) return {};
+    if (emptyResponse) return <String, dynamic>{};
     try {
       final result = jsonDecode(utf8.decode(bytes));
-      if (result is _Json) return result;
+      if (result is _Json || result is List) return result;
     } on FormatException {
       // Do not surface raw server responses (may include credentials).
     }
-    throw const FormatException('媒体服务器未返回有效 JSON 对象');
+    throw const FormatException('媒体服务器未返回有效 JSON');
   }
 
   @override
@@ -136,7 +165,34 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
     _token = token;
     if (id == null) throw const FormatException('登录响应缺少用户');
     _user = id;
+    _serverName = await _fetchServerName();
     return (id, token);
+  }
+
+  @override
+  String? get serverName => _serverName;
+
+  /// 登录响应里没有服务器名称，另外问一次。只用来起默认名：取不到（旧版本、
+  /// 反向代理拦着、超时）就算了，不影响登录。
+  Future<String?> _fetchServerName() async {
+    try {
+      final info = await _request('GET', [
+        'System',
+        'Info',
+        'Public',
+      ]).timeout(const Duration(seconds: 5));
+      final raw = info['ServerName'];
+      if (raw is! String) return null;
+      final name = raw
+          .replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (name.isEmpty) return null;
+      // 按字符截断，不切开 emoji
+      return String.fromCharCodes(name.runes.take(60));
+    } catch (_) {
+      return null;
+    }
   }
 
   @override
@@ -175,17 +231,21 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
       _ => null,
     };
     if (kind == null ||
+        // 播放列表里的条目是 Playlist 类型，这里不支持，整个媒体库只会是空的
         const {
           'music',
           'books',
           'photos',
           'livetv',
+          'playlists',
         }.contains(data['CollectionType'])) {
       return null;
     }
     final tags = data['ImageTags'];
     String? tag = tags is _Json ? _text(tags['Primary']) : null;
     String? owner = id;
+    // 单集自己的图是横版剧照，详情页按横版卡片显示，要大一点
+    final still = tag != null && data['Type'] == 'Episode';
     if (tag == null || tag.isEmpty) {
       tag = _text(data['SeriesPrimaryImageTag']);
       owner = _text(data['SeriesId']);
@@ -195,26 +255,93 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
       }
     }
     final userData = data['UserData'];
+    final rating = data['CommunityRating'];
+    final year = data['ProductionYear'];
+    final genres = data['Genres'];
+    int? index(Object? v) => v is int && v >= 0 ? v : null;
     return PrivateItem(
       id: id,
       title: title,
       kind: kind,
-      image: tag == null || owner == null
-          ? null
-          : _url(
-              ['Items', owner, 'Images', 'Primary'],
-              {'tag': tag, 'maxWidth': '480'},
-            ),
+      // 卡片按 250 像素宽解码：原来的 480 / 默认质量平均 260KB，这样约 30KB
+      image: _image(
+        owner,
+        'Primary',
+        tag,
+        maxWidth: still ? 640 : 320,
+        quality: 80,
+      ),
       position: _duration(
         userData is _Json ? userData['PlaybackPositionTicks'] : null,
       ),
       duration: _duration(data['RunTimeTicks']),
+      backdrop: _landscape(data, id),
+      overview: _text(data['Overview'])?.trim(),
+      year: year is int && year > 0 ? year : null,
+      rating: rating is num && rating > 0 ? rating.toDouble() : null,
+      genres: genres is List
+          ? genres.whereType<String>().where((g) => g.isNotEmpty).toList()
+          : const [],
+      seriesName: _text(data['SeriesName']),
+      season: index(data['ParentIndexNumber']),
+      episode: index(data['IndexNumber']),
+      played: userData is _Json && userData['Played'] == true,
     );
+  }
+
+  /// [owner] 的一张图；没有图（没有 tag）时为 null
+  Uri? _image(
+    String? owner,
+    String type,
+    String? tag, {
+    String index = '',
+    int maxWidth = 1280,
+    int? quality,
+  }) {
+    if (owner == null || tag == null || tag.isEmpty) return null;
+    return _url(
+      ['Items', owner, 'Images', type, if (index.isNotEmpty) index],
+      {
+        'tag': tag,
+        'maxWidth': '$maxWidth',
+        if (quality != null) 'quality': '$quality',
+      },
+    );
+  }
+
+  /// 横版图：自己的背景图 → 上级（剧集）的背景图 → 自己 / 上级的缩略图
+  Uri? _landscape(_Json data, String id) {
+    String? first(Object? tags) =>
+        tags is List ? tags.whereType<String>().firstOrNull : null;
+    final thumbs = data['ImageTags'];
+    return _image(
+          id,
+          'Backdrop',
+          first(data['BackdropImageTags']),
+          index: '0',
+        ) ??
+        _image(
+          _text(data['ParentBackdropItemId']),
+          'Backdrop',
+          first(data['ParentBackdropImageTags']),
+          index: '0',
+        ) ??
+        _image(id, 'Thumb', thumbs is _Json ? _text(thumbs['Thumb']) : null) ??
+        _image(
+          _text(data['ParentThumbItemId']),
+          'Thumb',
+          _text(data['ParentThumbImageTag']),
+        ) ??
+        _image(
+          _text(data['SeriesId']),
+          'Thumb',
+          _text(data['SeriesThumbImageTag']),
+        );
   }
 
   static const _listParams = {
     'EnableUserData': 'true',
-    'Fields': 'PrimaryImageAspectRatio',
+    'Fields': 'PrimaryImageAspectRatio,Overview,Genres',
     'EnableImages': 'true',
     'ImageTypeLimit': '1',
   };
@@ -244,12 +371,7 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
       final rows = page['Items'];
       if (rows is! List) throw const FormatException('媒体服务器缺少片库列表');
       final before = seen.length;
-      for (final row in rows.whereType<_Json>()) {
-        final id = _text(row['Id']);
-        if (id == null || !seen.add(id)) continue;
-        final item = _item(row);
-        if (item != null) result.add(item);
-      }
+      _collect(rows, seen, result);
       offset += rows.length;
       final total = page['TotalRecordCount'];
       if (!paged ||
@@ -264,16 +386,363 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
     return result;
   }
 
+  void _collect(List rows, Set<String> seen, List<PrivateItem> into) {
+    for (final row in rows.whereType<_Json>()) {
+      final id = _text(row['Id']);
+      if (id == null || !seen.add(id)) continue;
+      final item = _item(row);
+      if (item != null) into.add(item);
+    }
+  }
+
   @override
-  Future<List<PrivateItem>> browse(String? parent) => parent == null
+  Future<PrivateItem?> details(String id) async =>
+      _item(await _request('GET', [..._itemsPath, id], query: _listParams));
+
+  /// 单个条目的接口本来就返回全部字段（演职人员、文件和流、全部背景图）
+  /// 服务器装了 Danmu 弹幕插件时这一集的弹幕：插件把弹幕存成视频旁边的
+  /// B 站格式 XML，Emby 版（fengymi/emby-plugin-danmu）和 Jellyfin 版
+  /// （cxfksword/jellyfin-plugin-danmu）都从 `api/danmu/{id}/raw` 给出。
+  /// 没装插件、这一集没有弹幕时为 null（Jellyfin 回 404，Emby 回空内容）。
+  @override
+  Future<String?> danmakuXml(PrivateItem item) async {
+    if (!item.playable) return null;
+    try {
+      final (_, bytes) = await _transport.request(
+        'GET',
+        _url(['api', 'danmu', item.id, 'raw']),
+        headers: {
+          ..._auth(authenticated: true),
+          'Accept': 'text/xml, application/xml',
+        },
+        maxBytes: privateDanmakuMaxBytes,
+      );
+      final text = utf8.decode(bytes, allowMalformed: true);
+      return text.trim().isEmpty ? null : text;
+    } catch (e) {
+      if (PrivateTransport.notFound(e)) return null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<PrivateDetail?> fullDetails(String id) async {
+    final data = await _request('GET', [..._itemsPath, id], query: _listParams);
+    final item = _item(data);
+    if (item == null) return null;
+    final tags = data['ImageTags'];
+    String? own(String type) => tags is _Json ? _text(tags[type]) : null;
+    String? first(Object? tags) =>
+        tags is List ? tags.whereType<String>().firstOrNull : null;
+
+    List<Uri> backdrops(String? owner, Object? list) => [
+      if (owner != null && list is List)
+        for (var i = 0; i < list.length && i < 12; i++)
+          ?_image(owner, 'Backdrop', _text(list[i]), index: '$i'),
+    ];
+    var stills = backdrops(id, data['BackdropImageTags']);
+    if (stills.isEmpty) {
+      stills = backdrops(
+        _text(data['ParentBackdropItemId']),
+        data['ParentBackdropImageTags'],
+      );
+    }
+
+    final people = <PrivatePerson>[];
+    final rawPeople = data['People'];
+    for (final p
+        in rawPeople is List ? rawPeople.whereType<_Json>() : <_Json>[]) {
+      final name = _text(p['Name'])?.trim();
+      if (name == null || name.isEmpty) continue;
+      people.add(
+        PrivatePerson(
+          name: name,
+          role: _text(p['Role'])?.trim(),
+          type: switch (p['Type']) {
+            'Actor' => PrivatePersonType.actor,
+            'GuestStar' => PrivatePersonType.guest,
+            'Director' => PrivatePersonType.director,
+            'Writer' => PrivatePersonType.writer,
+            'Producer' => PrivatePersonType.producer,
+            _ => PrivatePersonType.other,
+          },
+          image: _image(
+            _text(p['Id']),
+            'Primary',
+            _text(p['PrimaryImageTag']),
+            maxWidth: 240,
+            quality: 80,
+          ),
+        ),
+      );
+      if (people.length >= 40) break;
+    }
+
+    final critic = data['CriticRating'];
+    final taglines = data['Taglines'];
+    final studios = data['Studios'];
+    final episode = item.kind == MediaKind.episode;
+    return PrivateDetail(
+      item: item,
+      seriesId: episode ? _text(data['SeriesId']) : null,
+      seasonId: episode ? _text(data['SeasonId']) : null,
+      logo:
+          _image(id, 'Logo', own('Logo'), maxWidth: 800) ??
+          _image(
+            _text(data['ParentLogoItemId']),
+            'Logo',
+            _text(data['ParentLogoImageTag']),
+            maxWidth: 800,
+          ),
+      backdrop:
+          _image(
+            id,
+            'Backdrop',
+            first(data['BackdropImageTags']),
+            index: '0',
+            maxWidth: 1920,
+          ) ??
+          _image(
+            _text(data['ParentBackdropItemId']),
+            'Backdrop',
+            first(data['ParentBackdropImageTags']),
+            index: '0',
+            maxWidth: 1920,
+          ),
+      poster:
+          _image(id, 'Primary', own('Primary'), maxWidth: 900) ??
+          _image(
+            _text(data['SeriesId']),
+            'Primary',
+            _text(data['SeriesPrimaryImageTag']),
+            maxWidth: 900,
+          ),
+      stills: stills,
+      premiere: _date(data['PremiereDate']),
+      ended: data['Status'] == 'Ended' ? _date(data['EndDate']) : null,
+      officialRating: _text(data['OfficialRating'])?.trim(),
+      criticRating: critic is num && critic > 0 && critic <= 100
+          ? critic.round()
+          : null,
+      tagline: taglines is List
+          ? taglines
+                .whereType<String>()
+                .map((t) => t.trim())
+                .where((t) => t.isNotEmpty)
+                .firstOrNull
+          : null,
+      studios: [
+        if (studios is List)
+          for (final s in studios.whereType<_Json>())
+            if (_text(s['Name'])?.trim() case final name? when name.isNotEmpty)
+              name,
+      ],
+      people: people,
+      sources: _sources(data['MediaSources']),
+    );
+  }
+
+  @override
+  Future<List<PrivateItem>> similar(String id, {int limit = 20}) async {
+    final user = _userPath.last;
+    final data = await _request(
+      'GET',
+      ['Items', id, 'Similar'],
+      query: {..._listParams, 'UserId': user, 'Limit': '$limit'},
+    );
+    final rows = data['Items'];
+    if (rows is! List) throw const FormatException('媒体服务器缺少相似内容');
+    final items = <PrivateItem>[];
+    // 不含它自己
+    _collect(rows, {id}, items);
+    return items;
+  }
+
+  /// 「2025-07-18T00:00:00.0000000Z」只取年月日（按服务器的日期显示，不换算
+  /// 时区）；0001 年之类的占位日期不算
+  static DateTime? _date(Object? value) {
+    final m = value is String
+        ? RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(value)
+        : null;
+    if (m == null) return null;
+    final year = int.parse(m[1]!);
+    if (year < 1850) return null;
+    return DateTime(year, int.parse(m[2]!), int.parse(m[3]!));
+  }
+
+  static int? _positive(Object? v) => v is num && v > 0 ? v.toInt() : null;
+
+  static List<PrivateMediaSource> _sources(Object? raw) => [
+    if (raw is List)
+      for (final s in raw.whereType<_Json>())
+        if (_text(s['Id']) case final id?)
+          PrivateMediaSource(
+            id: id,
+            name: _text(s['Name'])?.trim(),
+            fileName: _fileName(s),
+            container: _text(s['Container'])?.trim(),
+            size: _positive(s['Size']),
+            bitrate: _positive(s['Bitrate']),
+            streams: _streams(s['MediaStreams']),
+          ),
+  ];
+
+  /// 服务器上的路径只取文件名。远程来源（strm、网盘直链）的路径是网址，
+  /// 可能带签名，不显示。
+  static String? _fileName(_Json source) {
+    final path = _text(source['Path']);
+    if (path == null || path.contains('://') || source['Protocol'] == 'Http') {
+      return null;
+    }
+    final name = path.split(RegExp(r'[/\\]')).last.trim();
+    return name.isEmpty ? null : name;
+  }
+
+  static List<PrivateMediaStream> _streams(Object? raw) => [
+    if (raw is List)
+      for (final m in raw.whereType<_Json>())
+        if (switch (m['Type']) {
+              'Video' => PrivateStreamKind.video,
+              'Audio' => PrivateStreamKind.audio,
+              'Subtitle' => PrivateStreamKind.subtitle,
+              _ => null,
+            }
+            case final kind?)
+          PrivateMediaStream(
+            kind: kind,
+            title: _text(m['DisplayTitle'])?.trim(),
+            codec: _text(m['Codec'])?.trim(),
+            profile: _text(m['Profile'])?.trim(),
+            language: _text(m['Language'])?.trim(),
+            range: kind == PrivateStreamKind.video ? _range(m) : null,
+            width: _positive(m['Width']),
+            height: _positive(m['Height']),
+            bitrate: _positive(m['BitRate']),
+            bitDepth: _positive(m['BitDepth']),
+            channels: _positive(m['Channels']),
+            frameRate: switch (m['RealFrameRate'] ?? m['AverageFrameRate']) {
+              final num r when r > 0 => r.toDouble(),
+              _ => null,
+            },
+            isDefault: m['IsDefault'] == true,
+            external: m['IsExternal'] == true,
+          ),
+  ];
+
+  /// Jellyfin 的 VideoRangeType、Emby 的 ExtendedVideoType / VideoRange
+  static String? _range(_Json m) {
+    for (final key in const [
+      'VideoRangeType',
+      'ExtendedVideoSubType',
+      'ExtendedVideoType',
+      'VideoRange',
+    ]) {
+      final r = _text(m[key])?.toLowerCase();
+      if (r == null) continue;
+      if (r.contains('dovi') || r.contains('dolby')) return '杜比视界';
+      if (r.contains('hdr10plus') || r.contains('hdr10+')) return 'HDR10+';
+      if (r.contains('hdr10')) return 'HDR10';
+      if (r.contains('hlg') || r.contains('hyperloggamma')) return 'HLG';
+      if (r.contains('hdr')) return 'HDR';
+      if (r == 'sdr') return 'SDR';
+    }
+    return null;
+  }
+
+  @override
+  Future<List<PrivateItem>> latest(String parent, {int limit = 24}) async {
+    final rows = await _requestAny(
+      'GET',
+      [..._itemsPath, 'Latest'],
+      query: {
+        ..._listParams,
+        'ParentId': parent,
+        'Limit': '$limit',
+        'GroupItems': 'true',
+      },
+    );
+    if (rows is! List) throw const FormatException('媒体服务器缺少最近添加列表');
+    final result = <PrivateItem>[];
+    _collect(rows, {}, result);
+    return result;
+  }
+
+  static Map<String, String> _sortParams(PrivateSort sort) => switch (sort) {
+    PrivateSort.added => {
+      'SortBy': 'DateCreated,SortName',
+      'SortOrder': 'Descending',
+    },
+    PrivateSort.name => {'SortBy': 'SortName', 'SortOrder': 'Ascending'},
+    PrivateSort.rating => {
+      'SortBy': 'CommunityRating,SortName',
+      'SortOrder': 'Descending',
+    },
+    PrivateSort.year => {
+      'SortBy': 'ProductionYear,PremiereDate,SortName',
+      'SortOrder': 'Descending',
+    },
+  };
+
+  @override
+  Future<({List<PrivateItem> items, int? total})> page(
+    String parent, {
+    required int start,
+    required int limit,
+    PrivateSort sort = PrivateSort.added,
+  }) async {
+    final data = await _request(
+      'GET',
+      _itemsPath,
+      query: {
+        ..._listParams,
+        ..._sortParams(sort),
+        'ParentId': parent,
+        'Recursive': 'false',
+        'StartIndex': '$start',
+        'Limit': '$limit',
+        'EnableTotalRecordCount': 'true',
+      },
+    );
+    final rows = data['Items'];
+    if (rows is! List) throw const FormatException('媒体服务器缺少片库列表');
+    final items = <PrivateItem>[];
+    _collect(rows, {}, items);
+    final total = data['TotalRecordCount'];
+    return (items: items, total: total is int && total >= 0 ? total : null);
+  }
+
+  @override
+  Future<List<PrivateItem>> browse(String? parent) async => parent == null
       ? _list([..._userPath, 'Views'], {}, paged: false)
-      : _list(_itemsPath, {
-          ..._listParams,
-          'ParentId': parent,
-          'Recursive': 'false',
-          'SortBy': 'SortName',
-          'SortOrder': 'Ascending',
-        });
+      : _byNumber(
+          await _list(_itemsPath, {
+            ..._listParams,
+            'ParentId': parent,
+            'Recursive': 'false',
+            'SortBy': 'SortName',
+            'SortOrder': 'Ascending',
+          }),
+        );
+
+  /// 剧集下的季、季下的单集按季号 / 集号排（Emby 单集的 SortName 不带集号，
+  /// 按名称排会乱）；没有编号的保持服务器的名称顺序，排在后面。其他目录不动。
+  static List<PrivateItem> _byNumber(List<PrivateItem> items) {
+    const numbered = {MediaKind.season, MediaKind.episode};
+    if (!items.every((x) => numbered.contains(x.kind)) ||
+        !items.any((x) => x.episode != null)) {
+      return items;
+    }
+    const none = 1 << 30;
+    final indexed = [for (var i = 0; i < items.length; i++) (i, items[i])]
+      ..sort((a, b) {
+        int cmp(int? x, int? y) => (x ?? none).compareTo(y ?? none);
+        final c = cmp(a.$2.season, b.$2.season);
+        if (c != 0) return c;
+        final e = cmp(a.$2.episode, b.$2.episode);
+        return e != 0 ? e : a.$1.compareTo(b.$1);
+      });
+    return [for (final e in indexed) e.$2];
+  }
 
   @override
   Future<List<PrivateItem>> search(String query) async {
@@ -324,23 +793,32 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
     );
     final sources = info['MediaSources'];
     if (info['ErrorCode'] == null && sources is List) {
-      for (final src in sources.whereType<_Json>()) {
-        final source = _text(src['Id']);
-        if (source == null ||
-            src['SupportsDirectPlay'] != true ||
-            src['Protocol'] != 'File' ||
-            const {
-              'm3u8',
-              'm3u',
-              'hls',
-              'dash',
-              'mpd',
-              'strm',
-            }.contains(_text(src['Container'])?.toLowerCase()) ||
-            src['RequiresOpening'] == true ||
-            src['IsInfiniteStream'] == true) {
-          continue;
-        }
+      final direct = [
+        for (final src in sources.whereType<_Json>())
+          if (_text(src['Id']) != null &&
+              src['SupportsDirectPlay'] == true &&
+              const {'File', 'Http'}.contains(src['Protocol']) &&
+              !const {
+                'm3u8',
+                'm3u',
+                'hls',
+                'dash',
+                'mpd',
+                'strm',
+              }.contains(_text(src['Container'])?.toLowerCase()) &&
+              src['RequiresOpening'] != true &&
+              src['IsInfiniteStream'] != true)
+            src,
+      ];
+      // Prefer a file on the server's own disk. Remote sources (strm or cloud
+      // links, Protocol=Http) are common on shared servers; the server serves
+      // them through the same static API, proxied or as a redirect that the
+      // media transport follows without credentials (public HTTPS only).
+      final src =
+          direct.where((s) => s['Protocol'] == 'File').firstOrNull ??
+          direct.firstOrNull;
+      if (src != null) {
+        final source = _text(src['Id'])!;
         final session = _text(info['PlaySessionId']) ?? '';
         // A server-side Path can be a NAS mount or another URL. Never follow
         // it, DirectStreamUrl or TranscodingUrl; use the authenticated static API.
@@ -359,7 +837,7 @@ class MediaServerAdapter implements PrivateAdapter, RevocableMediaSession {
         );
       }
     }
-    throw UnsupportedError('服务器未提供可直接播放的静态原文件（不支持转码或封装转换）');
+    throw UnsupportedError('服务器没有提供可直接播放的原文件（不请求转码或封装转换）');
   }
 
   @override

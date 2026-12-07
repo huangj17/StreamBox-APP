@@ -10,6 +10,7 @@ import '../../ui/focus.dart';
 import '../../ui/glass.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
+import '../home/providers/categories_provider.dart';
 import '../private_media/private_connection_editor.dart';
 import '../settings/settings_kit.dart';
 import 'source_manage_page.dart';
@@ -232,6 +233,7 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
     try {
       await store.remove(c.id);
       revision.state++;
+      await _forgetSearches(c.id);
       if (!mounted) return;
       // 回到正在使用的配置源（删的就是它时回到公共片源）
       setState(() => _tab = null);
@@ -242,6 +244,13 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
     } finally {
       _busy = false;
     }
+  }
+
+  /// 连接删掉后它的搜索记录也删掉（连接编号不会复用；删不掉不影响删除连接）
+  Future<void> _forgetSearches(String id) async {
+    try {
+      await ref.read(searchHistoryStorageProvider).clearAccount(id);
+    } catch (_) {}
   }
 
   // ─────────────── 界面 ───────────────
@@ -324,8 +333,7 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
         children: [
           const SetHeader(
             title: '配置源',
-            lead:
-                '公共片源汇总全部 CMS 接口和 TVBox 配置；每个 WebDAV、Emby、Jellyfin 服务器单独一个分页。',
+            lead: 'CMS 和 TVBox 在「公共片源」里，每个私人服务器一个分页。',
           ),
           bar,
           const SizedBox(height: 30),
@@ -349,7 +357,7 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
           ),
         ),
         title: '切回公共片源',
-        subtitle: '正在使用「${active.name}」，公共片源暂停加载。切回后可管理 CMS / TVBox 配置和站点。',
+        subtitle: '正在使用「${active.name}」，切回后才能管理 CMS 和 TVBox',
         trailing: const Icon(Icons.chevron_right_rounded, size: 30),
         onPressed: () => _use(null),
       ),
@@ -357,9 +365,6 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
   );
 
   Widget _privateTab(PrivateConnection c, {required bool active}) {
-    final store = ref.read(privateStoreProvider);
-    final history = store.history(c.id).length;
-    final favorites = store.favorites(c.id).length;
     final kind = privateKindLabel(c.kind);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -367,7 +372,7 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
         Padding(
           padding: const EdgeInsets.only(bottom: 24),
           child: Text(
-            '$kind 服务器 · ${_account(c)} @ ${c.base.host}',
+            '$kind · ${_account(c)} @ ${c.base.host}',
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: SbText.sub.copyWith(height: 1.5),
@@ -381,20 +386,18 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
                 icon: active ? Icons.check_rounded : _kindIcon(c.kind),
                 color: _kindColor(c.kind),
               ),
-              title: active ? '正在使用这个配置源' : '使用这个配置源',
-              subtitle: active
-                  ? '首页、片库、搜索和观看记录只显示这个账号的内容'
-                  : '切换后首页、片库、搜索和观看记录改为这个账号的内容',
+              title: active ? '正在使用' : '使用这个服务器',
+              subtitle: active ? '首页、片库和搜索都来自这个服务器' : '首页、片库和搜索改为这个服务器的内容',
               trailing: active
-                  ? const SbValueTrailing('使用中')
+                  ? null
                   : const Icon(Icons.chevron_right_rounded, size: 30),
               onPressed: active ? null : () => _use(c),
             ),
             SbSettingRow(
               debugLabel: 'source-private-edit',
               leading: const SetIcon(icon: Icons.edit_outlined),
-              title: '编辑连接',
-              subtitle: '重新认证，或修改名称、地址和账号',
+              title: '编辑',
+              subtitle: '修改名称、地址、账号或密码',
               trailing: const Icon(Icons.chevron_right_rounded, size: 30),
               onPressed: () => _edit(c),
             ),
@@ -404,8 +407,8 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
                 icon: Icons.delete_outline_rounded,
                 color: Color(0xFFE5484D),
               ),
-              title: '删除配置源',
-              subtitle: '断开连接，移除本机凭证、$history 条播放记录和 $favorites 个收藏；不影响服务器上的内容',
+              title: '删除',
+              subtitle: '只删除本机的登录信息和记录，不影响服务器',
               trailing: const Icon(Icons.chevron_right_rounded, size: 30),
               onPressed: () => _remove(c),
             ),
@@ -434,7 +437,7 @@ class _KindSheet extends StatelessWidget {
     children: [
       const SbSheetHeader(
         title: '新增配置源',
-        lead: '每个服务器单独一个分页，凭证只保存在本机。CMS 接口和 TVBox 配置请在「公共片源」分页里添加。',
+        lead: '登录信息只保存在本机。CMS 和 TVBox 请在「公共片源」里添加。',
       ),
       SbOptionList(
         scroll: true,
@@ -443,9 +446,8 @@ class _KindSheet extends StatelessWidget {
             SbOptionRow(
               title: privateKindLabel(kind),
               subtitle: switch (kind) {
-                PrivateKind.emby ||
-                PrivateKind.jellyfin => '媒体服务器：海报墙、分季剧集，播放进度同步到服务器',
-                PrivateKind.webdav => 'NAS、网盘等 WebDAV 目录，按文件夹浏览视频',
+                PrivateKind.emby || PrivateKind.jellyfin => '海报墙、分季剧集，进度同步到服务器',
+                PrivateKind.webdav => 'NAS、网盘，按文件夹浏览',
               },
               icon: _kindIcon(kind),
               autofocus: kind == _order.first,

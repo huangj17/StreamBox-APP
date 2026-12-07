@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../widgets/resolvable_cover.dart';
@@ -18,6 +20,7 @@ class SbPosterCard extends StatelessWidget {
     super.key,
     required this.title,
     required this.imageUrl,
+    this.image,
     this.subtitle,
     this.year,
     this.seed,
@@ -49,6 +52,7 @@ class SbPosterCard extends StatelessWidget {
     Key? key,
     required String title,
     required String? imageUrl,
+    Widget? image,
     String? subtitle,
     String? year,
     String? badge,
@@ -69,6 +73,7 @@ class SbPosterCard extends StatelessWidget {
          key: key,
          title: title,
          imageUrl: imageUrl,
+         image: image,
          subtitle: subtitle,
          year: year,
          badge: badge,
@@ -92,6 +97,7 @@ class SbPosterCard extends StatelessWidget {
     Key? key,
     required String title,
     required String? imageUrl,
+    Widget? image,
     double? progress,
     String? progressLabel,
     String? year,
@@ -110,6 +116,7 @@ class SbPosterCard extends StatelessWidget {
          key: key,
          title: title,
          imageUrl: imageUrl,
+         image: image,
          year: year,
          wide: true,
          width: SbSize.wideW,
@@ -132,6 +139,10 @@ class SbPosterCard extends StatelessWidget {
 
   final String title;
   final String? imageUrl;
+
+  /// 自带的图片（私人服务器的封面要用连接自己的凭据取图）。传了就不用
+  /// [imageUrl]，也不会按片名去查第三方封面。
+  final Widget? image;
 
   /// 海报片名下面的小字（「剧集  2026」）
   final String? subtitle;
@@ -335,14 +346,16 @@ class _CardBodyState extends State<_CardBody>
           const ColoredBox(color: Color(0x0FFFFFFF)),
           Opacity(
             opacity: c.dimmed ? .45 : 1,
-            child: ResolvableCover(
-              directUrl: c.imageUrl,
-              title: c.title,
-              year: c.year,
-              seed: c.seed ?? c.title,
-              fit: BoxFit.cover,
-              memCacheWidth: (c.width * 1.25).round(),
-            ),
+            child:
+                c.image ??
+                ResolvableCover(
+                  directUrl: c.imageUrl,
+                  title: c.title,
+                  year: c.year,
+                  seed: c.seed ?? c.title,
+                  fit: BoxFit.cover,
+                  memCacheWidth: (c.width * 1.25).round(),
+                ),
           ),
           if (c.showTitle && !c.wide)
             Positioned(
@@ -416,7 +429,7 @@ class _CardBodyState extends State<_CardBody>
               ),
             ),
           ),
-          if (focused && !look.reduceMotion) _Sheen(lite: lite),
+          _Sheen(active: focused && !look.reduceMotion, lite: lite),
         ],
       ),
     );
@@ -635,46 +648,102 @@ class SbProgressBar extends StatelessWidget {
   );
 }
 
-/// 聚焦时扫过的一道光（1.1 秒，只扫一次）
+/// 聚焦时扫过的一道光（1.1 秒，只扫一次）。光带滑向左边缘时渐隐；扫到一半
+/// 失去焦点，跟高光一起在 [SbMotion.focus] 内淡出，都不会突然消失。
 class _Sheen extends StatefulWidget {
-  const _Sheen({required this.lite});
+  const _Sheen({required this.active, required this.lite});
+  final bool active;
   final bool lite;
 
   @override
   State<_Sheen> createState() => _SheenState();
 }
 
-class _SheenState extends State<_Sheen> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1100),
-  );
+class _SheenState extends State<_Sheen> with TickerProviderStateMixin {
+  // 第一次聚焦才创建：一屏卡片很多，没聚焦过的不占控制器
+  AnimationController? _sweep;
+  AnimationController? _fade;
+  Timer? _delay;
 
   @override
   void initState() {
     super.initState();
-    Future.delayed(const Duration(milliseconds: 80), () {
-      if (mounted) _c.forward();
+    if (widget.active) _start();
+  }
+
+  @override
+  void didUpdateWidget(_Sheen old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active) {
+      _start();
+    } else if (!widget.active && old.active) {
+      _delay?.cancel();
+      final sweep = _sweep;
+      if (sweep == null) return;
+      // 还在扫就边走边淡出；没开始或已扫完时本来就看不见
+      if (sweep.isAnimating) {
+        _fade?.reverse();
+      } else {
+        sweep.value = 0;
+      }
+    }
+  }
+
+  void _start() {
+    final sweep = _sweep ??= AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+    );
+    var fade = _fade;
+    if (fade == null) {
+      fade = _fade = AnimationController(
+        vsync: this,
+        duration: SbMotion.focus,
+        value: 1,
+      );
+      fade.addStatusListener(_onFade);
+    }
+    sweep.value = 0;
+    fade.value = 1;
+    _delay?.cancel();
+    _delay = Timer(const Duration(milliseconds: 80), () {
+      if (mounted && widget.active) sweep.forward(from: 0);
     });
+  }
+
+  void _onFade(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed) _sweep?.value = 0;
   }
 
   @override
   void dispose() {
-    _c.dispose();
+    _delay?.cancel();
+    _sweep?.dispose();
+    _fade?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final sweep = _sweep;
+    final fade = _fade;
+    if (sweep == null || fade == null) return const SizedBox.shrink();
     final peak = widget.lite ? .16 : .32;
     return IgnorePointer(
       child: AnimatedBuilder(
-        animation: _c,
+        animation: Listenable.merge([sweep, fade]),
         builder: (_, _) {
-          if (_c.value == 0 || _c.isCompleted) return const SizedBox.shrink();
-          final t = SbMotion.ease.transform(_c.value);
-          // 光带从右侧扫到左侧
-          final x = 1.3 - 1.7 * t;
+          final v = sweep.value;
+          if (v == 0 || sweep.isCompleted || fade.value == 0) {
+            return const SizedBox.shrink();
+          }
+          final t = SbMotion.ease.transform(v);
+          // 光带从右侧扫到左侧，最后滑到左边缘
+          final x = 1.5 - 2.6 * t;
+          // 开头 4% 渐显免得右边缘突然冒出来；后一半时间光带停在左边缘渐隐
+          final head = (v / .04).clamp(0.0, 1.0);
+          final tail = ((1 - v) / .5).clamp(0.0, 1.0);
+          final alpha = peak * head * tail * fade.value;
           return DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -682,7 +751,7 @@ class _SheenState extends State<_Sheen> with SingleTickerProviderStateMixin {
                 end: Alignment(x + 1.2, .4),
                 colors: [
                   const Color(0x00FFFFFF),
-                  Color.fromRGBO(255, 255, 255, peak),
+                  Color.fromRGBO(255, 255, 255, alpha),
                   const Color(0x00FFFFFF),
                 ],
                 stops: const [.36, .48, .6],

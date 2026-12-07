@@ -69,7 +69,7 @@ void main() {
         }
         await tester.pumpAndSettle();
         expect(store.activeId, id);
-        expect(find.text('正在使用这个配置源'), findsOneWidget);
+        expect(find.text('正在使用'), findsOneWidget);
         expect(
           FocusManager.instance.primaryFocus?.debugLabel,
           'source-private-use',

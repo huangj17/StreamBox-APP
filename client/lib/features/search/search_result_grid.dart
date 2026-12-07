@@ -35,7 +35,7 @@ class _SearchResultGrid extends StatefulWidget {
   final double colGap;
   final double rowGap;
   final EdgeInsets padding;
-  final String Function(VideoItem video) badgeOf;
+  final String? Function(VideoItem video) badgeOf;
   final ValueChanged<VideoItem> onOpen;
   final ValueChanged<VideoItem> onPlay;
 
@@ -231,13 +231,14 @@ class _SearchResultGridState extends State<_SearchResultGrid> {
             play: order != null && !context.sbReduceMotion,
             delay: Duration(milliseconds: math.min(order ?? 0, 6) * 15),
             child: Semantics(
-              label: '${video.title}，$badge',
+              label: badge == null ? video.title : '${video.title}，$badge',
               child: Align(
                 alignment: Alignment.topLeft,
                 child: Builder(
                   builder: (cardCtx) => SbPosterCard.poster(
                     title: video.title,
                     imageUrl: video.cover,
+                    image: privateArtworkOf(video),
                     year: video.year,
                     subtitle: _subtitle(video),
                     badge: badge,

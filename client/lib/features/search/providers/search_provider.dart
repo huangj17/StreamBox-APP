@@ -254,10 +254,23 @@ final searchInputMemoryProvider = Provider<SearchInputMemory>(
   (ref) => SearchInputMemory(),
 );
 
+/// 私人服务器的搜索页各记各的（按连接编号），不和公共片源的混在一起
+final privateSearchInputMemoryProvider =
+    Provider.family<SearchInputMemory, String>((ref, _) => SearchInputMemory());
+
 /// 搜索历史关键词列表
 final searchHistoryProvider = Provider<List<String>>((ref) {
   final storage = ref.watch(searchHistoryStorageProvider);
   return storage.getAll();
+});
+
+/// 私人服务器连接的搜索历史（按连接编号）
+final privateSearchHistoryProvider = Provider.family<List<String>, String>((
+  ref,
+  account,
+) {
+  final storage = ref.watch(searchHistoryStorageProvider);
+  return storage.getAccount(account);
 });
 
 /// 最近更新（取第一个 site 的第一页数据，不指定分类）

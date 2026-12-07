@@ -180,6 +180,7 @@ class _SiteLine extends StatelessWidget {
     required this.completed,
     required this.total,
     required this.pending,
+    this.lead,
   });
 
   final List<SearchSiteStatus> sites;
@@ -187,13 +188,18 @@ class _SiteLine extends StatelessWidget {
   final int total;
   final bool pending;
 
+  /// 换掉按站点数说的开头（私人服务器只有一台，不说「个站点」）
+  final String? lead;
+
   static const _style = TextStyle(fontSize: 22, color: SbColors.text2);
 
-  String get _lead => total == 0
-      ? '正在准备搜索'
-      : pending && completed < total
-      ? '正在搜索 $completed/$total 个站点'
-      : '$total 个站点已搜完';
+  String get _lead =>
+      lead ??
+      (total == 0
+          ? '正在准备搜索'
+          : pending && completed < total
+          ? '正在搜索 $completed/$total 个站点'
+          : '$total 个站点已搜完');
 
   static String? _note(SearchSiteStatus s) => switch (s.state) {
     SearchSiteState.waiting => null,
@@ -342,8 +348,11 @@ class _RiseState extends State<_Rise> with SingleTickerProviderStateMixin {
 /// 中文输入（`imeSheet`）：真正的输入框，电视上弹出系统输入法。确认键搜索
 /// 所有站点；返回键关闭。
 class _ImeSheet extends StatefulWidget {
-  const _ImeSheet({required this.initial});
+  const _ImeSheet({required this.initial, required this.scope});
   final String initial;
+
+  /// 搜索的范围：所有站点 / 这台服务器
+  final String scope;
 
   @override
   State<_ImeSheet> createState() => _ImeSheetState();
@@ -408,7 +417,10 @@ class _ImeSheetState extends State<_ImeSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SbSheetHeader(title: '中文输入', lead: '电视上会弹出系统输入法。输入完整片名，搜索所有站点。'),
+        SbSheetHeader(
+          title: '中文输入',
+          lead: '电视上会弹出系统输入法。输入完整片名，搜索${widget.scope}。',
+        ),
         Focus(
           canRequestFocus: false,
           skipTraversal: true,
@@ -460,7 +472,7 @@ class _ImeSheetState extends State<_ImeSheet> {
               SbOptionRow(
                 focusNode: _submit,
                 icon: Icons.search_rounded,
-                title: '搜索所有站点',
+                title: '搜索${widget.scope}',
                 showCheck: false,
                 onPressed: _go,
               ),
@@ -477,12 +489,14 @@ class _CompactField extends StatelessWidget {
   const _CompactField({
     required this.controller,
     required this.node,
+    required this.hint,
     required this.onSubmit,
     required this.onClear,
   });
 
   final TextEditingController controller;
   final FocusNode node;
+  final String hint;
   final ValueChanged<String> onSubmit;
   final VoidCallback onClear;
 
@@ -525,9 +539,12 @@ class _CompactField extends StatelessWidget {
                       fontWeight: FontWeight.w600,
                       color: SbColors.text,
                     ),
-                    decoration: const InputDecoration.collapsed(
-                      hintText: '输入片名，搜索所有站点',
-                      hintStyle: TextStyle(fontSize: 28, color: SbColors.text3),
+                    decoration: InputDecoration.collapsed(
+                      hintText: hint,
+                      hintStyle: const TextStyle(
+                        fontSize: 28,
+                        color: SbColors.text3,
+                      ),
                     ),
                     onSubmitted: onSubmit,
                   ),
@@ -547,6 +564,30 @@ class _CompactField extends StatelessWidget {
       },
     );
   }
+}
+
+/// 搜索范围的说明（WebDAV 只搜根目录）
+class _ScopeNote extends StatelessWidget {
+  const _ScopeNote(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 8),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Icon(Icons.info_outline_rounded, size: 28, color: SbColors.text2),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(fontSize: 22, color: SbColors.text2),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 /// 空 / 出错状态放在内容区上方（设计稿 `.empty` 距顶 200），不垂直居中

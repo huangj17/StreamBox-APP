@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -116,7 +117,12 @@ class _Editor extends StatefulWidget {
 class _EditorState extends State<_Editor> {
   late PrivateKind _kind =
       widget.old?.kind ?? widget.initialKind ?? PrivateKind.webdav;
-  late final _name = TextEditingController(text: widget.old?.name);
+  // 自动起的名称（留空时填的主机名）编辑时仍显示为空：重新认证后换成服务器名称
+  late final _name = TextEditingController(
+    text: widget.old == null || widget.old!.name == widget.old!.base.host
+        ? ''
+        : widget.old!.name,
+  );
   late final _address = TextEditingController(
     text: widget.initialAddress ?? widget.old?.base.toString(),
   );
@@ -134,6 +140,9 @@ class _EditorState extends State<_Editor> {
     ])
       FocusNode(debugLabel: 'private:form:$field'),
   ];
+  // 密码框里的眼睛，不在上下移动的 [_nodes] 里：密码框按右键过去
+  final _revealNode = FocusNode(debugLabel: 'private:form:reveal');
+  bool _reveal = false;
   String? _error;
   PrivateAdapter? _auth;
   bool _saving = false;
@@ -147,6 +156,7 @@ class _EditorState extends State<_Editor> {
     for (final node in _nodes) {
       node.dispose();
     }
+    _revealNode.dispose();
     super.dispose();
   }
 
@@ -245,9 +255,14 @@ class _EditorState extends State<_Editor> {
       final (userId, secret) = await attempt.login(_password.text);
       if (!_current || !identical(_auth, attempt)) return;
       final reassigned = sameEndpoint && old.userId != userId;
+      final serverName = switch (attempt) {
+        final NamedPrivateServer server => server.serverName,
+        _ => null,
+      };
       final c = PrivateConnection(
         id: reassigned ? PrivateStore.newId() : draft.id,
-        name: draft.name,
+        // 名称留空：用服务器自己的名称，没有就用主机名
+        name: name.isEmpty ? serverName ?? base.host : name,
         kind: draft.kind,
         base: draft.base,
         username: draft.username,
@@ -281,7 +296,11 @@ class _EditorState extends State<_Editor> {
       if (_current) {
         setState(() => _error = '无法确认保存结果。请重新打开应用后查看连接，新旧登录均未注销。');
       }
-    } catch (_) {
+    } catch (error) {
+      // 界面上只给概括的提示，具体原因（如钥匙串的 OSStatus）打到调试控制台
+      if (kDebugMode) {
+        debugPrint('私人连接${_saving ? '保存' : '认证'}失败：$error');
+      }
       if (_current && identical(_auth, attempt)) {
         setState(
           () => _error = _saving
@@ -307,11 +326,30 @@ class _EditorState extends State<_Editor> {
 
   KeyEventResult _move(FocusNode _, KeyEvent event) {
     final key = event.logicalKey;
+    final onReveal = _revealNode.hasPrimaryFocus;
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowLeft) {
+      // 密码框光标在末尾时按右键到眼睛上；眼睛上按左键回密码框
+      final password = _nodes[4];
+      final selection = _password.selection;
+      final toReveal =
+          key == LogicalKeyboardKey.arrowRight &&
+          password.hasPrimaryFocus &&
+          selection.isCollapsed &&
+          selection.baseOffset == _password.text.length;
+      final back = key == LogicalKeyboardKey.arrowLeft && onReveal;
+      if (!toReveal && !onReveal) return KeyEventResult.ignored;
+      if (event is KeyDownEvent) {
+        if (toReveal) _revealNode.requestFocus();
+        if (back) password.requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
     if (key != LogicalKeyboardKey.arrowDown &&
         key != LogicalKeyboardKey.arrowUp) {
       return KeyEventResult.ignored;
     }
-    final i = _nodes.indexWhere((node) => node.hasPrimaryFocus);
+    final i = onReveal ? 4 : _nodes.indexWhere((node) => node.hasPrimaryFocus);
     if (i < 0) return KeyEventResult.ignored;
     if (event is KeyDownEvent) {
       final next = key == LogicalKeyboardKey.arrowDown
@@ -331,6 +369,7 @@ class _EditorState extends State<_Editor> {
     String? hint,
     bool obscure = false,
     TextInputType? keyboard,
+    Widget? trailing,
   }) => Padding(
     padding: const EdgeInsets.only(top: 14),
     child: Column(
@@ -344,6 +383,7 @@ class _EditorState extends State<_Editor> {
           hint: hint,
           obscure: obscure,
           keyboardType: keyboard,
+          trailing: trailing,
           onChanged: (_) => _changed(),
           textInputAction: index == 4
               ? TextInputAction.done
@@ -413,7 +453,17 @@ class _EditorState extends State<_Editor> {
                         keyboard: TextInputType.url,
                       ),
                       _field(3, '用户名', _username),
-                      _field(4, '密码', _password, obscure: true),
+                      _field(
+                        4,
+                        '密码',
+                        _password,
+                        obscure: !_reveal,
+                        trailing: SetRevealToggle(
+                          focusNode: _revealNode,
+                          revealed: _reveal,
+                          onToggle: () => setState(() => _reveal = !_reveal),
+                        ),
+                      ),
                     ],
                   ),
                 ),

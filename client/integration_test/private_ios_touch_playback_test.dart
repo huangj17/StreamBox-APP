@@ -15,6 +15,7 @@ import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
+import 'package:streambox/ui/controls.dart';
 import 'package:video_player/video_player.dart';
 
 import '../test/support/sb_harness.dart';
@@ -121,7 +122,7 @@ void main() {
         'login sheet dismissed',
       );
       // The new server gets its own tab in Settings › 配置源.
-      await _tap(t, find.text('使用这个配置源'));
+      await _tap(t, find.text('使用这个服务器'));
       await _until(t, () => store.activeId == c.id, 'private source selected');
       router.go('/');
       await _tap(t, find.text(_title));
@@ -202,7 +203,12 @@ void main() {
             r['range'] != null &&
             (r['start'] as int) > (r['size'] as int) ~/ 2,
       );
-      await _tap(t, find.text('退出播放'));
+      await _tap(
+        t,
+        find.byWidgetPredicate(
+          (w) => w is SbRoundButton && w.tooltip == '退出播放',
+        ),
+      );
       await _until(
         t,
         () => find.byType(PrivatePlayerScreen).evaluate().isEmpty,

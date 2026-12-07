@@ -52,7 +52,11 @@ class _Accounts extends PrivateStore {
 
 class _Catalog extends Fake implements PrivateAdapter {
   @override
-  Future<List<PrivateItem>> browse(String? parent) async => [];
+  Future<List<PrivateItem>> browse(String? parent) async => switch (parent) {
+    null => [const PrivateItem(id: 'lib', title: '电影', kind: MediaKind.folder)],
+    'lib' => [const PrivateItem(id: 'm', title: '星际旅行', kind: MediaKind.movie)],
+    _ => [],
+  };
   @override
   Future<List<PrivateItem>> resume() async => [];
 }
@@ -109,7 +113,9 @@ Future<ProviderContainer> _pump(
       ),
     ],
   );
-  final container = ProviderContainer(
+  // 容器跟着界面一起释放：私人首页的数据切走后保留几分钟（定时器），测试结束
+  // 拆掉界面时要一起取消
+  final scope = ProviderScope(
     overrides: [
       ...sbTestOverrides(),
       privateStoreProvider.overrideWithValue(store),
@@ -133,13 +139,11 @@ Future<ProviderContainer> _pump(
       historyStorageProvider.overrideWithValue(home.FakeHistory([])),
       favoriteStorageProvider.overrideWithValue(home.FakeFavorites()),
     ],
+    child: sbTestApp(router: router, rootRouter: true),
   );
-  addTearDown(container.dispose);
-  await tester.pumpWidget(
-    UncontrolledProviderScope(
-      container: container,
-      child: sbTestApp(router: router, rootRouter: true),
-    ),
+  await tester.pumpWidget(scope);
+  final container = ProviderScope.containerOf(
+    tester.element(find.byType(MaterialApp)),
   );
   await home.pumpFrames(tester);
   return container;
@@ -155,6 +159,15 @@ Future<void> _press(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyEvent(key);
   // 骨架屏不等网络；用固定帧数也能检查浮层退场后的实际焦点。
   await home.pumpFrames(tester);
+}
+
+/// 私人首页和公共首页同一套：片源行在内容行下面
+Future<void> _openPicker(WidgetTester tester) async {
+  for (var n = 0; home.focusLabel != 'home-source-picker' && n < 8; n++) {
+    await _press(tester, _down);
+  }
+  expect(home.focusLabel, 'home-source-picker');
+  await _press(tester, _ok);
 }
 
 void main() {
@@ -173,8 +186,10 @@ void main() {
     expect(store.activeId, 'alice');
     expect(container.read(privateSourceRevisionProvider), 1);
     expect(find.byKey(_sheet), findsNothing);
-    expect(home.focusLabel, 'private-page-action');
-    await _press(tester, _ok);
+    // 和公共首页一样落在主推区
+    expect(home.focusLabel, 'home-play');
+    expect(find.text('星际旅行'), findsWidgets);
+    await _openPicker(tester);
     expect(home.focusLabel, 'home-source-private-alice');
     await _press(tester, _up);
     await _press(tester, _up);
@@ -188,7 +203,7 @@ void main() {
   testWidgets('私人切私人不读取公共源；保存失败保留选中项和焦点；管理入口跳到设置 › 配置源', (tester) async {
     final store = _Accounts()..activeId = 'alice';
     final container = await _pump(tester, store: store);
-    await _press(tester, _ok);
+    await _openPicker(tester);
     await _press(tester, _down);
     expect(home.focusLabel, 'home-source-private-bob');
     store.fail = true;
@@ -199,8 +214,8 @@ void main() {
     store.fail = false;
     await _press(tester, _ok);
     expect(store.activeId, 'bob');
-    expect(home.focusLabel, 'private-page-action');
-    await _press(tester, _ok);
+    expect(home.focusLabel, 'home-play');
+    await _openPicker(tester);
     await _press(tester, _down);
     expect(home.focusLabel, 'home-source-manage-private');
     await _press(tester, _ok);
@@ -217,7 +232,7 @@ void main() {
       store: store,
       sites: [home.homeSite, home.homeSite2],
     );
-    await _press(tester, _ok);
+    await _openPicker(tester);
     await _press(tester, _up);
     expect(home.focusLabel, 'home-source-browse-public');
     await _press(tester, _ok);
@@ -243,7 +258,7 @@ void main() {
       sites: [home.homeSite],
       categories: () => pending.future,
     );
-    await _press(tester, _ok);
+    await _openPicker(tester);
     await _press(tester, _up);
     await _press(tester, _up);
     await _press(tester, _ok);

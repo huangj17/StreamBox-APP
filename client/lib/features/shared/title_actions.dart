@@ -11,10 +11,13 @@ import '../../data/models/playback_resume.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
 import '../../data/models/watch_history.dart';
+import '../../data/private_media/runtime.dart';
 import '../../ui/overlays.dart';
 import '../detail/providers/cross_site_provider.dart';
 import '../detail/providers/detail_provider.dart';
 import '../home/providers/categories_provider.dart';
+import '../private_media/private_section.dart';
+import '../private_media/private_titles.dart';
 
 /// 片子的公共动作：打开详情、直接播放、快捷菜单（长按 OK / 菜单键）。
 ///
@@ -23,8 +26,14 @@ import '../home/providers/categories_provider.dart';
 /// - 播放键：直接播放（有观看记录就续播）
 /// - 长按 OK / 菜单键：快捷菜单（播放 / 查看详情 / 收藏 / 从继续观看移除）
 
+// 私人服务器的片子（[privateTitleOf]）借用同一套卡片，动作交给私人服务器：
+// 剧集、文件夹在当前分区里打开下一层，单片打开详情浮层、直接播放、收藏到
+// 当前账号。
+
 /// 打开详情页（片源已下架时给出提示和「去搜索」）
 Future<void> openTitle(BuildContext context, WidgetRef ref, VideoItem video) {
+  final private = privateTitleOf(video);
+  if (private != null) return openPrivateTitle(context, ref, private);
   return navigateToVideoDetail(
     context,
     ref,
@@ -59,6 +68,8 @@ Future<void> playTitle(
   WidgetRef ref,
   VideoItem video,
 ) async {
+  final private = privateTitleOf(video);
+  if (private != null) return playPrivateTitle(context, ref, private);
   if (_opening != null) {
     SbToast.show(
       '正在打开，请稍等',
@@ -163,6 +174,19 @@ Future<void> playTitle(
 
 /// 收藏 / 取消收藏，并弹出 Toast。返回新的收藏状态。
 Future<bool> toggleFavorite(WidgetRef ref, VideoItem video) async {
+  final private = privateTitleOf(video);
+  if (private != null) {
+    final on = await togglePrivateFavorite(
+      ref,
+      private.connection,
+      private.item,
+    );
+    return on ??
+        ref
+            .read(privateStoreProvider)
+            .favorites(private.connection.id)
+            .any((x) => x.id == private.item.id);
+  }
   final storage = ref.read(favoriteStorageProvider);
   final on = !storage.isFavorited(video.id, video.siteKey);
   if (on) {
@@ -221,6 +245,10 @@ Future<void> showTitleMenu(
   BuildContext? from,
   VoidCallback? onDropped,
 }) {
+  final private = privateTitleOf(video);
+  if (private != null) {
+    return showPrivateTitleMenu(context, ref, private, from: from);
+  }
   final h = historyOf(ref, video);
   final fav = ref
       .read(favoriteStorageProvider)

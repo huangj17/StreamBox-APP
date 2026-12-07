@@ -137,6 +137,231 @@ void main() {
   );
 
   test(
+    'relay follows an approved foreign redirect with credentials stripped for the rest of the chain',
+    () async {
+      final seen = <String>[];
+      final checked = <Uri>[];
+      String line(HttpRequest req) =>
+          '${req.uri.path} auth=${req.headers.value('authorization')} '
+          'token=${req.headers.value('x-emby-token')} '
+          'cookie=${req.headers.value('cookie')} '
+          'range=${req.headers.value('range')}';
+      late Uri base;
+      final cdn = await _server((req) async {
+        seen.add('cdn ${line(req)}');
+        // Bounce back to the media server: credentials must not return.
+        await req.response.redirect(base.resolve('final'));
+      });
+      base = await _server((req) async {
+        seen.add('nas ${line(req)}');
+        if (req.uri.path == '/nas/stream') {
+          await req.response.redirect(cdn.resolve('signed?sig=1'));
+          return;
+        }
+        final res = req.response
+          ..statusCode = 206
+          ..contentLength = 4;
+        res.headers
+          ..set('content-type', 'video/x-matroska')
+          ..set('content-range', 'bytes 0-3/100');
+        res.add([1, 2, 3, 4]);
+        await res.close();
+      });
+      final relay = await PrivateRelay.start(
+        base,
+        base.resolve('stream'),
+        const {
+          'Authorization': 'secret',
+          'X-Emby-Token': 'secret',
+          'Cookie': 'session=secret',
+        },
+        foreign: (url) async {
+          checked.add(url);
+          return true;
+        },
+      );
+      addTearDown(relay.close);
+      final (res, body) = await _fetch(
+        relay.uri,
+        headers: {'Range': 'bytes=0-3'},
+      );
+      expect(res.statusCode, 206);
+      expect(res.headers.value('content-range'), 'bytes 0-3/100');
+      expect(res.headers.value('location'), isNull);
+      expect(body, [1, 2, 3, 4]);
+      expect(seen, [
+        'nas /nas/stream auth=secret token=secret cookie=session=secret range=bytes=0-3',
+        'cdn /nas/signed auth=null token=null cookie=null range=bytes=0-3',
+        'nas /nas/final auth=null token=null cookie=null range=bytes=0-3',
+      ]);
+      expect(checked, [cdn.resolve('signed?sig=1'), base.resolve('final')]);
+    },
+  );
+
+  test(
+    'later range requests go straight to the last foreign target and start over once it stops answering',
+    () async {
+      final seen = <String>[];
+      final checked = <Uri>[];
+      final expired = <String>{};
+      var allow = true;
+      var signed = 0;
+      final cdn = await _server((req) async {
+        final sig = req.uri.queryParameters['sig']!;
+        seen.add(
+          'cdn sig=$sig auth=${req.headers.value('authorization')} '
+          'range=${req.headers.value('range')}',
+        );
+        final res = req.response;
+        if (expired.contains(sig)) {
+          res.statusCode = 403;
+        } else {
+          res
+            ..statusCode = 206
+            ..contentLength = 2;
+          res.headers.set('content-range', 'bytes 0-1/100');
+          res.add([7, sig.codeUnitAt(0)]);
+        }
+        await res.close();
+      });
+      final base = await _server((req) async {
+        seen.add('nas auth=${req.headers.value('authorization')}');
+        await req.response.redirect(cdn.resolve('signed?sig=${++signed}'));
+      });
+      final relay = await PrivateRelay.start(
+        base,
+        base.resolve('stream'),
+        const {'Authorization': 'secret'},
+        foreign: (url) async {
+          checked.add(url);
+          return allow;
+        },
+      );
+      addTearDown(relay.close);
+      Future<List<int>> read(String range) async {
+        final (res, body) = await _fetch(relay.uri, headers: {'Range': range});
+        expect(res.statusCode, 206);
+        return body;
+      }
+
+      expect(await read('bytes=0-1'), [7, 0x31]);
+      expect(await read('bytes=50-51'), [7, 0x31]);
+      expect(seen, [
+        'nas auth=secret',
+        'cdn sig=1 auth=null range=bytes=0-1',
+        // The server isn't asked again; the target is still checked.
+        'cdn sig=1 auth=null range=bytes=50-51',
+      ]);
+      expect(checked, [
+        cdn.resolve('signed?sig=1'),
+        cdn.resolve('signed?sig=1'),
+      ]);
+
+      // An expired signature: the server issues a new one.
+      expired.add('1');
+      seen.clear();
+      expect(await read('bytes=10-11'), [7, 0x32]);
+      expect(await read('bytes=20-21'), [7, 0x32]);
+      expect(seen, [
+        'cdn sig=1 auth=null range=bytes=10-11',
+        'nas auth=secret',
+        'cdn sig=2 auth=null range=bytes=10-11',
+        'cdn sig=2 auth=null range=bytes=20-21',
+      ]);
+
+      // A remembered target that no longer passes the check is not requested.
+      allow = false;
+      seen.clear();
+      final (res, body) = await _fetch(relay.uri);
+      expect(res.statusCode, 502);
+      expect(body, isEmpty);
+      expect(seen, ['nas auth=secret']);
+    },
+  );
+
+  test(
+    'a refused foreign redirect is never requested; metadata never leaves',
+    () async {
+      final stray = <String>[];
+      final cdn = await _server((req) async {
+        stray.add(req.uri.path);
+        await req.response.close();
+      });
+      final base = await _server((req) async {
+        await req.drain<void>();
+        // 307 keeps the POST entity, unlike 302.
+        await req.response.redirect(
+          cdn.resolve('signed'),
+          status: req.method == 'POST' ? 307 : 302,
+        );
+      });
+      final relay = await PrivateRelay.start(
+        base,
+        base.resolve('stream'),
+        const {'Authorization': 'secret'},
+        foreign: (_) async => false,
+      );
+      addTearDown(relay.close);
+      final (res, body) = await _fetch(relay.uri);
+      expect(res.statusCode, 502);
+      expect(body, isEmpty);
+      await expectLater(
+        _transport(base).request('GET', base.resolve('stream')),
+        throwsA(isA<HttpException>()),
+      );
+      // A request entity is never carried to another origin, even if approved.
+      final media = PrivateTransport.media(base, foreign: (_) async => true);
+      addTearDown(media.close);
+      await expectLater(
+        media.openStream('POST', base.resolve('stream'), body: [1]),
+        throwsFormatException,
+      );
+      expect(stray, isEmpty);
+    },
+  );
+
+  test('default foreign check allows only HTTPS to public addresses', () async {
+    for (final url in [
+      'https://8.8.8.8/v.mkv',
+      'https://[2606:4700:4700::1111]/v.mkv',
+    ]) {
+      expect(
+        await PrivateTransport.publicHttps(Uri.parse(url)),
+        isTrue,
+        reason: url,
+      );
+    }
+    for (final url in [
+      'http://8.8.8.8/v.mkv',
+      'https://user:pw@8.8.8.8/v.mkv',
+      'https://localhost/v.mkv',
+      'https://nas.localhost/v.mkv',
+      'https://127.0.0.1/v.mkv',
+      'https://0.0.0.0/v.mkv',
+      'https://10.1.2.3/v.mkv',
+      'https://100.64.0.1/v.mkv',
+      'https://169.254.169.254/latest',
+      'https://172.16.0.1/v.mkv',
+      'https://192.168.1.2/v.mkv',
+      'https://224.0.0.1/v.mkv',
+      'https://[::1]/v.mkv',
+      'https://[::]/v.mkv',
+      'https://[fe80::1]/v.mkv',
+      'https://[fd00::1]/v.mkv',
+      'https://[ff02::1]/v.mkv',
+      'https://[::ffff:127.0.0.1]/v.mkv',
+      'https://[::ffff:192.168.1.2]/v.mkv',
+      'ftp://8.8.8.8/v.mkv',
+    ]) {
+      expect(
+        await PrivateTransport.publicHttps(Uri.parse(url)),
+        isFalse,
+        reason: url,
+      );
+    }
+  });
+
+  test(
     'redirect loops are bounded; 303 discards the original POST entity',
     () async {
       var loop = 0;

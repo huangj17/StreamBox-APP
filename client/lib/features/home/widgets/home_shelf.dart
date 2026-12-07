@@ -11,6 +11,7 @@ import '../../../ui/glass.dart';
 import '../../../ui/layout.dart';
 import '../../../ui/tokens.dart';
 import '../../../widgets/tv_focus.dart';
+import '../../private_media/private_titles.dart';
 import '../../shared/title_actions.dart';
 
 /// 首页内容行里的一部片子（继续观看的条目带观看记录）
@@ -271,6 +272,7 @@ class HomeShelf extends StatelessWidget {
       return SbPosterCard(
         title: v.title,
         imageUrl: v.cover,
+        image: privateArtworkOf(v, wide: true),
         year: v.year,
         wide: true,
         width: cardSize.width,
@@ -292,6 +294,7 @@ class HomeShelf extends StatelessWidget {
     return SbPosterCard.poster(
       title: v.title,
       imageUrl: v.cover,
+      image: privateArtworkOf(v),
       year: v.year,
       subtitle: sub.isEmpty ? null : sub.join('  '),
       width: cardSize.width,

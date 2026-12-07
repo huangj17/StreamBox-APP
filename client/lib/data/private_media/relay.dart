@@ -7,18 +7,22 @@ import 'transport.dart';
 
 /// One loopback capability for one direct-play resource. No client-supplied
 /// URL, path, cookie or authorization header selects the upstream request.
+/// The server's own redirects may leave its origin, without credentials (see
+/// [PrivateTransport.media]).
 final class PrivateRelay {
   PrivateRelay._(
     this._server,
     this._base,
     this._media,
     this._headers,
+    this._foreign,
     this.uri,
   );
 
   final HttpServer _server;
   final Uri _base, _media;
   final Map<String, String> _headers;
+  final ForeignMediaCheck _foreign;
   final Uri uri;
   static final _live = <Uri>{};
   static bool owns(Uri uri) => _live.contains(uri);
@@ -28,11 +32,14 @@ final class PrivateRelay {
   final _handlers = <Future<void>>{};
   Future<void>? _closing;
 
+  /// [foreign] is only replaced by tests, whose loopback servers stand in
+  /// for public HTTPS hosts.
   static Future<PrivateRelay> start(
     Uri base,
     Uri media,
-    Map<String, String> headers,
-  ) async {
+    Map<String, String> headers, {
+    ForeignMediaCheck foreign = PrivateTransport.publicHttps,
+  }) async {
     PrivateTransport.checkUrl(base, media);
     final random = Random.secure();
     final token = base64Url.encode(
@@ -45,7 +52,14 @@ final class PrivateRelay {
       port: server.port,
       path: '/private-media/$token',
     );
-    final relay = PrivateRelay._(server, base, media, Map.of(headers), uri);
+    final relay = PrivateRelay._(
+      server,
+      base,
+      media,
+      Map.of(headers),
+      foreign,
+      uri,
+    );
     _live.add(uri);
     server.listen(relay._accept);
     return relay;
@@ -125,7 +139,10 @@ final class PrivateRelay {
       if (_closing != null) return;
       final socket = downstream;
       _sockets.add(socket);
-      final client = upstream = PrivateTransport.media(_base);
+      final client = upstream = PrivateTransport.media(
+        _base,
+        foreign: _foreign,
+      );
       _clients.add(client);
       void disconnect() {
         client.close();
@@ -144,11 +161,7 @@ final class PrivateRelay {
         final values = request.headers[name];
         if (values != null) headers[name] = values.join(', ');
       }
-      final source = await client.openStream(
-        request.method,
-        _media,
-        headers: headers,
-      );
+      final source = await _open(client, request.method, headers);
       final chunked =
           source.headers.chunkedTransferEncoding &&
           request.method != 'HEAD' &&
@@ -195,6 +208,54 @@ final class PrivateRelay {
       downstream?.destroy();
       _sockets.remove(downstream);
     }
+  }
+
+  /// Where the server's redirects last delivered the media outside its origin
+  /// (a signed CDN or cloud-drive URL). A player reads one file with many
+  /// range requests; each would otherwise walk the whole chain again, often
+  /// seconds per request. Later requests go straight there, on the same terms
+  /// as the chain's foreign hops; once it stops answering (an expired
+  /// signature) they start from the server again.
+  Uri? _direct;
+
+  static bool _delivers(HttpClientResponse res) =>
+      res.statusCode >= 200 && res.statusCode < 300;
+
+  Future<HttpClientResponse> _open(
+    PrivateTransport client,
+    String method,
+    Map<String, String> headers,
+  ) async {
+    Uri? landed;
+    final direct = _direct;
+    if (direct != null) {
+      try {
+        final res = await client.openStream(
+          method,
+          direct,
+          headers: headers,
+          foreign: true,
+          onForeign: (url) => landed = url,
+        );
+        if (_delivers(res)) {
+          if (landed != direct) _direct = landed;
+          return res;
+        }
+        await res.listen(null).cancel();
+      } catch (_) {
+        if (_closing != null) rethrow;
+      }
+      if (_direct == direct) _direct = null;
+      landed = null;
+    }
+    final res = await client.openStream(
+      method,
+      _media,
+      headers: headers,
+      onForeign: (url) => landed = url,
+    );
+    if (_delivers(res) && landed != null) _direct = landed;
+    return res;
   }
 
   Future<void> close() => _closing ??= _shutdown();

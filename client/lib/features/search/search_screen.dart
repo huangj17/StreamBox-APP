@@ -10,6 +10,8 @@ import '../../core/platform/voice_input.dart';
 import '../../data/hot/hot_search_repository.dart';
 import '../../data/models/category.dart';
 import '../../data/models/video_item.dart';
+import '../../data/private_media/models.dart';
+import '../../data/private_media/runtime.dart';
 import '../../ui/appearance.dart';
 import '../../ui/backdrop.dart';
 import '../../ui/cards.dart';
@@ -25,6 +27,8 @@ import '../../ui/tokens.dart';
 import '../../widgets/tv_focus.dart';
 import '../home/providers/categories_provider.dart';
 import '../library/library_data.dart';
+import '../private_media/private_library_screen.dart';
+import '../private_media/private_titles.dart';
 import '../../data/lan/phone_input_server.dart';
 import '../shared/phone_input_sheet.dart';
 import '../shared/title_actions.dart';
@@ -47,8 +51,17 @@ part 'search_result_grid.dart';
 /// - 右侧：空闲时是大家都在搜（豆瓣热门，取不到时换成最近更新）和最近搜索；输入时是首字母联想；搜索后是关键词、
 ///   各站点进度和按片子合并的结果。
 /// - 手机（窄屏或触屏设备）：系统键盘的输入框 + 结果网格。
+///
+/// 用着私人服务器时传 [private]：同一套页面，只搜这个账号的服务器。没有热搜
+/// 和最近更新（不请求豆瓣和公共站点），空闲时是这个账号的继续观看；联想、
+/// 搜索记录和输入记忆都按账号分开，私人片名不进公共片源的记录。
 class SearchScreen extends ConsumerStatefulWidget {
-  const SearchScreen({super.key, this.initialKeyword, this.voiceRequest});
+  const SearchScreen({
+    super.key,
+    this.initialKeyword,
+    this.voiceRequest,
+    this.private,
+  });
 
   /// 路由 extra 里带的关键词（`{'keyword': ...}`），进入后直接搜索
   final String? initialKeyword;
@@ -56,6 +69,9 @@ class SearchScreen extends ConsumerStatefulWidget {
   /// 路由 extra 里的语音请求序号（`{'voice': n}`，一级页面按语音键时由
   /// `SbRoot` 带上）：每次变化都打开一次语音识别
   final int? voiceRequest;
+
+  /// 正在使用的私人服务器连接（公共片源为空）
+  final PrivateConnection? private;
 
   @override
   ConsumerState<SearchScreen> createState() => _SearchScreenState();
@@ -213,10 +229,18 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   bool get _isCurrent => ModalRoute.of(context)?.isCurrent ?? true;
 
+  PrivateConnection? get _private => widget.private;
+
+  /// 搜索的范围（文案用）
+  String get _scope => _private == null ? '所有站点' : '这台服务器';
+
   @override
   void initState() {
     super.initState();
-    _memory = ref.read(searchInputMemoryProvider);
+    final c = _private;
+    _memory = c == null
+        ? ref.read(searchInputMemoryProvider)
+        : ref.read(privateSearchInputMemoryProvider(c.id));
     if (widget.initialKeyword?.trim().isNotEmpty != true &&
         widget.voiceRequest == null) {
       _restore();
@@ -242,9 +266,31 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (kw == null) return;
     _kw = kw;
     _text.text = kw;
+    // 私人服务器的结果在第一次构建时按关键词读出来，这里不用再搜一遍
+    if (_private != null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _kw == kw) ref.read(searchProvider.notifier).search(kw);
+      if (mounted && _kw == kw) _search(kw);
     });
+  }
+
+  /// 开始搜索：公共片源搜所有启用的站点；私人服务器只搜这个账号（结果由
+  /// 构建时按关键词读 [privateSearchProvider]，这里记下关键词，同一个关键词
+  /// 重新搜一遍）
+  void _search(String kw) {
+    final c = _private;
+    if (c == null) {
+      ref.read(searchProvider.notifier).search(kw);
+      return;
+    }
+    final storage = ref.read(searchHistoryStorageProvider);
+    unawaited(storage.addAccount(c.id, kw).catchError((Object _) {}));
+    ref.invalidate(privateSearchHistoryProvider(c.id));
+    ref.invalidate(privateSearchProvider((connection: c, keyword: kw)));
+  }
+
+  /// 停止 / 清掉这次搜索（私人服务器的结果跟着关键词走，不用清）
+  void _stopSearch() {
+    if (_private == null) ref.read(searchProvider.notifier).clear();
   }
 
   @override
@@ -348,7 +394,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       _kw = null;
       _q = '';
       _flying = 0;
-      ref.read(searchProvider.notifier).clear();
+      _stopSearch();
     }
     if (_q.length >= _maxLetters) {
       setState(() {});
@@ -372,7 +418,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (_kw != null) {
       _keepFocus();
       setState(() => _kw = null);
-      ref.read(searchProvider.notifier).clear();
+      _stopSearch();
       return;
     }
     if (_q.isEmpty) {
@@ -397,7 +443,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       _kw = null;
       _flying = 0;
     });
-    ref.read(searchProvider.notifier).clear();
+    _stopSearch();
   }
 
   /// 用中文片名去所有启用的站点搜索；焦点落在结果区顶部的关键词上
@@ -406,7 +452,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (kw.isEmpty) return;
     setState(() => _kw = kw);
     if (_text.text != kw) _text.text = kw;
-    ref.read(searchProvider.notifier).search(kw);
+    _search(kw);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_isCurrent || _kw != kw) return;
       if (_compact) {
@@ -420,7 +466,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   /// 关键词上按 OK：清除关键词，回到键盘
   void _clearKeyword() {
     setState(() => _kw = null);
-    ref.read(searchProvider.notifier).clear();
+    _stopSearch();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _isCurrent) _focusKbd();
     });
@@ -466,7 +512,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       context,
       from: from,
       width: 800,
-      builder: (_) => _ImeSheet(initial: _kw ?? ''),
+      builder: (_) => _ImeSheet(initial: _kw ?? '', scope: _scope),
     );
     if (!mounted || keyword == null) return;
     _runSearch(keyword);
@@ -727,6 +773,14 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   // ───────────────────────── 动作 ─────────────────────────
 
   void _showBackdrop(VideoItem? video, String title) {
+    if (_private != null) {
+      // 私人片子只用连接自己的凭据取图，不拿片名查第三方封面
+      final spec = video == null ? null : privateBackdropOf(ref, video);
+      ref
+          .read(stageBackdropProvider.notifier)
+          .show(spec ?? BackdropSpec(title: '', seed: title, lookup: false));
+      return;
+    }
     final url = video?.cover;
     ref
         .read(stageBackdropProvider.notifier)
@@ -813,20 +867,41 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     );
   }
 
+  /// 搜索记录：公共片源一份，每个私人服务器连接一份
+  List<String> _readRecent() {
+    final c = _private;
+    return c == null
+        ? ref.read(searchHistoryProvider)
+        : ref.read(privateSearchHistoryProvider(c.id));
+  }
+
+  void _refreshRecent() {
+    final c = _private;
+    if (c == null) {
+      ref.invalidate(searchHistoryProvider);
+    } else {
+      ref.invalidate(privateSearchHistoryProvider(c.id));
+    }
+  }
+
   Future<void> _removeRecent(String keyword) async {
-    final index = ref.read(searchHistoryProvider).indexOf(keyword);
+    final index = _readRecent().indexOf(keyword);
+    final storage = ref.read(searchHistoryStorageProvider);
+    final c = _private;
     try {
-      await ref.read(searchHistoryStorageProvider).remove(keyword);
+      await (c == null
+          ? storage.remove(keyword)
+          : storage.removeAccount(c.id, keyword));
     } catch (_) {
       SbToast.show('没能删除这条记录，请重试', icon: Icons.error_outline, tone: SbTone.bad);
       return;
     }
     if (!mounted) return;
-    ref.invalidate(searchHistoryProvider);
+    _refreshRecent();
     // 焦点落在原来位置上的下一条记录（删的是最后一条时落在「清空记录」）
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_isCurrent || _compact) return;
-      final rest = ref.read(searchHistoryProvider);
+      final rest = _readRecent();
       final next = rest.isEmpty || index < 0
           ? null
           : _recentNodes[rest[math.min(index, rest.length - 1)]];
@@ -845,7 +920,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   }
 
   Future<void> _clearRecent() async {
-    final count = ref.read(searchHistoryProvider).length;
+    final count = _readRecent().length;
     if (count == 0) return;
     final ok = await showSbConfirm(
       context,
@@ -855,14 +930,16 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       destructive: true,
     );
     if (!ok || !mounted) return;
+    final storage = ref.read(searchHistoryStorageProvider);
+    final c = _private;
     try {
-      await ref.read(searchHistoryStorageProvider).clearAll();
+      await (c == null ? storage.clearAll() : storage.clearAccount(c.id));
     } catch (_) {
       SbToast.show('没能清空，请重试', icon: Icons.error_outline, tone: SbTone.bad);
       return;
     }
     if (!mounted) return;
-    ref.invalidate(searchHistoryProvider);
+    _refreshRecent();
     SbToast.show(
       '已清空搜索记录',
       icon: Icons.delete_sweep_outlined,
@@ -889,7 +966,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               SbOptionRow(
                 autofocus: true,
                 icon: Icons.search_rounded,
-                title: '搜索所有站点',
+                title: '搜索$_scope',
                 debugLabel: 'search-recent-run',
                 onPressed: () {
                   closeSbLayers(ctx);
@@ -941,6 +1018,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   /// 已经加载过的片单：首页各行和片库缓存里的片子。只读已经存在的数据，
   /// 不会为了联想去加载（`ref.exists`）。
   Iterable<VideoItem> _loadedTitles() sync* {
+    final c = _private;
+    if (c != null) {
+      yield* _privateLoaded(c);
+      return;
+    }
     if (ref.exists(categoriesProvider)) {
       final cats = ref.read(categoriesProvider).valueOrNull ?? const [];
       for (final c in cats) {
@@ -957,6 +1039,28 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       for (final f in ref.read(libraryFeedCacheProvider).feeds) {
         yield* f.items;
       }
+    }
+  }
+
+  /// 私人服务器已经加载过的片子：首页根目录里的片子和每个媒体库的最近添加、
+  /// 片库缓存里的这个账号的片子
+  Iterable<VideoItem> _privateLoaded(PrivateConnection c) sync* {
+    final views = privateViewsProvider(c);
+    if (ref.exists(views)) {
+      final list = ref.read(views).valueOrNull ?? const <PrivateItem>[];
+      for (final v in list) {
+        if (v.kind != MediaKind.folder) yield privateVideo(c, v);
+      }
+      for (final v in list) {
+        final row = privateLatestProvider((connection: c, parent: v.id));
+        if (!ref.exists(row)) continue;
+        for (final i in ref.read(row).valueOrNull ?? const <PrivateItem>[]) {
+          yield privateVideo(c, i);
+        }
+      }
+    }
+    if (ref.exists(privateLibraryFeedsProvider)) {
+      yield* ref.read(privateLibraryFeedsProvider).loaded(c);
     }
   }
 
@@ -978,16 +1082,30 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       out.add(_Candidate(t, source, video));
     }
 
-    final watched =
-        _safe(() => ref.read(historyStorageProvider).getAllUnfiltered()) ??
-        const [];
-    for (final h in watched) {
-      add(h.title, '看过', VideoItem.fromHistory(h));
-    }
-    final favorites =
-        _safe(() => ref.read(favoriteStorageProvider).getAll()) ?? const [];
-    for (final f in favorites) {
-      add(f.title, '收藏', VideoItem.fromFavorite(f));
+    final c = _private;
+    if (c != null) {
+      // 只用这个账号自己的记录，不混进公共片源的看过、收藏
+      final store = _safe(() => ref.read(privateStoreProvider));
+      for (final i in store?.history(c.id) ?? const <PrivateItem>[]) {
+        final v = privateVideo(c, i);
+        add(v.title, '看过', v);
+      }
+      for (final i in store?.favorites(c.id) ?? const <PrivateItem>[]) {
+        final v = privateVideo(c, i);
+        add(v.title, '收藏', v);
+      }
+    } else {
+      final watched =
+          _safe(() => ref.read(historyStorageProvider).getAllUnfiltered()) ??
+          const [];
+      for (final h in watched) {
+        add(h.title, '看过', VideoItem.fromHistory(h));
+      }
+      final favorites =
+          _safe(() => ref.read(favoriteStorageProvider).getAll()) ?? const [];
+      for (final f in favorites) {
+        add(f.title, '收藏', VideoItem.fromFavorite(f));
+      }
     }
     for (final k in history) {
       add(k, '搜过', null);
@@ -1051,12 +1169,42 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   @override
   Widget build(BuildContext context) {
     final compact = _compact;
-    final history = ref.watch(searchHistoryProvider);
-    final latest = ref.watch(latestUpdatesProvider);
-    final hot = ref.watch(hotSearchProvider);
-    final results = ref.watch(searchProvider);
-    final progress = ref.watch(searchProgressProvider);
-    final sites = ref.watch(searchSiteStatusProvider);
+    final c = _private;
+    final kw = _kw;
+    final List<String> history;
+    final AsyncValue<List<VideoItem>> latest, results;
+    final AsyncValue<List<HotTitle>> hot;
+    final ({int completed, int total}) progress;
+    final List<SearchSiteStatus> sites;
+    if (c == null) {
+      history = ref.watch(searchHistoryProvider);
+      latest = ref.watch(latestUpdatesProvider);
+      hot = ref.watch(hotSearchProvider);
+      results = ref.watch(searchProvider);
+      progress = ref.watch(searchProgressProvider);
+      sites = ref.watch(searchSiteStatusProvider);
+    } else {
+      // 私人服务器：不请求豆瓣热搜和公共站点
+      history = ref.watch(privateSearchHistoryProvider(c.id));
+      latest = const AsyncValue.data([]);
+      hot = const AsyncValue.data([]);
+      results = kw == null
+          ? const AsyncValue.data([])
+          : ref.watch(privateSearchProvider((connection: c, keyword: kw)));
+      progress = (completed: results.isLoading ? 0 : 1, total: 1);
+      sites = [
+        SearchSiteStatus(
+          key: c.id,
+          name: c.name,
+          state: results.isLoading
+              ? SearchSiteState.waiting
+              : results.hasError
+              ? SearchSiteState.failed
+              : SearchSiteState.done,
+          count: results.valueOrNull?.length ?? 0,
+        ),
+      ];
+    }
     final latestItems = latest.valueOrNull ?? const <VideoItem>[];
     if (_mode != _Mode.suggest) _poolMemo = null;
     _remember();
@@ -1129,6 +1277,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 _KeyboardTip(
                   voice: ref.watch(voiceAvailableProvider).valueOrNull ?? false,
                 ),
+                if (_scopeNote case final note?) ...[
+                  const SizedBox(height: 14),
+                  _ScopeNote(note),
+                ],
               ],
             ),
           ),
@@ -1168,21 +1320,39 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           _CompactField(
             controller: _text,
             node: _textNode,
+            hint: '输入片名，搜索$_scope',
             onSubmit: _runSearch,
             onClear: () {
               _text.clear();
               if (_kw != null) {
                 setState(() => _kw = null);
-                ref.read(searchProvider.notifier).clear();
+                _stopSearch();
               }
               _textNode.requestFocus();
             },
           ),
+          if (_scopeNote case final note?) ...[
+            const SizedBox(height: 16),
+            _ScopeNote(note),
+          ],
           const SizedBox(height: 28),
           Expanded(child: body),
         ],
       ),
     );
+  }
+
+  /// WebDAV 只能搜根目录的文件名：在键盘下面（手机在输入框下面）说清楚
+  String? get _scopeNote => _private?.kind == PrivateKind.webdav
+      ? 'WebDAV 仅搜索根目录下的视频文件名，不搜索子目录。'
+      : null;
+
+  /// 私人服务器空闲时的「继续观看」：这个账号看到一半的片子
+  List<({VideoItem video, String meta})> _privateContinue(PrivateConnection c) {
+    return [
+      for (final i in privateContinue(ref, c).items.take(5))
+        (video: privateVideo(c, i), meta: privateHistory(c, i).episodeName),
+    ];
   }
 
   // 空闲：大家都在搜（豆瓣热门，取不到时换成最近更新）+ 最近搜索
@@ -1192,11 +1362,25 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     AsyncValue<List<VideoItem>> latest,
     bool compact,
   ) {
+    final c = _private;
     final hotTitles = (hot.valueOrNull ?? const <HotTitle>[]).take(5).toList();
-    final useHot = hot.isLoading || hotTitles.isNotEmpty;
-    final items = useHot
-        ? const <VideoItem>[]
-        : (latest.valueOrNull ?? const <VideoItem>[]).take(5).toList();
+    final useHot = c == null && (hot.isLoading || hotTitles.isNotEmpty);
+    // 公共片源：最近更新（打开详情）；私人服务器：继续观看（直接续播）
+    final resume = c != null;
+    final items = c != null
+        ? _privateContinue(c)
+        : useHot
+        ? const <({VideoItem video, String meta})>[]
+        : [
+            for (final v in (latest.valueOrNull ?? const <VideoItem>[]).take(5))
+              (
+                video: v,
+                meta: [v.remarks, v.mediaType ?? v.category, v.year]
+                    .whereType<String>()
+                    .map((s) => s.trim())
+                    .firstWhere((s) => s.isNotEmpty, orElse: () => ''),
+              ),
+          ];
     final hotKeys = <String>{};
     final rows = <Widget>[];
     for (var i = 0; i < hotTitles.length; i++) {
@@ -1236,14 +1420,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       );
     }
     for (var i = 0; i < items.length; i++) {
-      final v = items[i];
+      final (:video, :meta) = items[i];
+      final v = video;
       final key = '${v.siteKey}|${v.id}';
       hotKeys.add(key);
       final node = _nodeIn(_hotNodes, key, 'search-hot-$i');
-      final meta = [v.remarks, v.mediaType ?? v.category, v.year]
-          .whereType<String>()
-          .map((s) => s.trim())
-          .firstWhere((s) => s.isNotEmpty, orElse: () => '');
       rows.add(
         _HotRow(
           node: node,
@@ -1267,7 +1448,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     color: focused ? SbColors.ink2 : SbColors.text2,
                   ),
                 ),
-          onPressed: () => openTitle(context, ref, v),
+          onPressed: () =>
+              resume ? playTitle(context, ref, v) : openTitle(context, ref, v),
           onPlay: () => playTitle(context, ref, v),
           onMenu: () => showTitleMenu(context, ref, v),
           onFocus: () {
@@ -1280,9 +1462,18 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     _prune(_hotNodes, hotKeys);
     _prune(_recentNodes, history.toSet());
 
-    final listTitle = useHot ? '大家都在搜' : '最近更新';
+    final listTitle = c != null
+        ? '继续观看'
+        : useHot
+        ? '大家都在搜'
+        : '最近更新';
+    final listLoading = c != null
+        ? privateContinue(ref, c).loading
+        : useHot
+        ? hot.isLoading
+        : latest.isLoading;
     final sections = <Widget>[];
-    if ((useHot ? hot.isLoading : latest.isLoading) && rows.isEmpty) {
+    if (listLoading && rows.isEmpty) {
       sections.add(
         _Section(
           title: listTitle,
@@ -1347,7 +1538,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             : const EdgeInsets.fromLTRB(40, 200, 96, 0),
         child: SbStateView(
           icon: compact ? Icons.search_rounded : Icons.keyboard_rounded,
-          title: compact ? '输入片名搜索所有站点' : '按首字母找片',
+          title: compact ? '输入片名搜索$_scope' : '按首字母找片',
           text: compact
               ? '搜索过的片名会出现在这里。'
               : '用左边的键盘输入片名的拼音首字母，比如「星海来信」输入 XHLX；'
@@ -1382,9 +1573,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         child: SbStateView(
           icon: Icons.keyboard_rounded,
           title: '没有联想到“$_q”',
-          text:
-              '联想只覆盖看过的、收藏的、搜过的、热搜里的和已经加载过的片名。'
-              '可以用中文输入或手机输入完整片名，再去所有站点搜索。',
+          text: _private == null
+              ? '联想只覆盖看过的、收藏的、搜过的、热搜里的和已经加载过的片名。'
+                    '可以用中文输入或手机输入完整片名，再去所有站点搜索。'
+              : '联想只覆盖这个账号看过的、收藏的、搜过的和已经加载过的片名。'
+                    '可以用中文输入或手机输入完整片名，再搜索这台服务器。',
           actions: [
             SbStateAction(
               label: '中文输入',
@@ -1411,7 +1604,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         children: [
           _Section(
             title: '联想',
-            note: '选中后按片名搜索所有站点',
+            note: '选中后按片名搜索$_scope',
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1549,12 +1742,13 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     );
 
     void retry() => _runSearch(kw);
+    final private = _private != null;
     final Widget content;
     if (results.hasError && !loading) {
       content = state(
         Icons.wifi_off_rounded,
         '暂时无法完成搜索',
-        '检查网络后重试，或者换个片名。',
+        private ? '私人服务器没有响应，确认服务器在线后重试。' : '检查网络后重试，或者换个片名。',
         '重试',
         Icons.refresh_rounded,
         retry,
@@ -1593,7 +1787,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             colGap: colGap,
             rowGap: compact ? 40 : 82,
             padding: grid,
-            badgeOf: (v) => '${_siteCount(v)} 个站点',
+            badgeOf: private ? _episodeBadge : (v) => '${_siteCount(v)} 个站点',
             onOpen: _openResult,
             onPlay: _playResult,
             onMenu: _resultMenu,
@@ -1605,7 +1799,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       );
     } else if (pending) {
       content = _SkeletonGrid(compact: compact);
-    } else if (total == 0) {
+    } else if (total == 0 && !private) {
       content = state(
         Icons.dns_outlined,
         '没有可以搜索的站点',
@@ -1614,7 +1808,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         Icons.tune_rounded,
         () => context.go('/settings'),
       );
-    } else if (allFailed) {
+    } else if (allFailed && !private) {
       content = state(
         Icons.cloud_off_rounded,
         '站点都没有响应',
@@ -1628,7 +1822,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       content = state(
         Icons.search_off_rounded,
         '没有找到“$kw”',
-        '站点里没有这个片名。换个叫法，或者用中文输入、手机输入完整片名。',
+        '${private ? '这台服务器' : '站点'}里没有这个片名。换个叫法，或者用中文输入、手机输入完整片名。',
         '中文输入',
         Icons.keyboard_alt_outlined,
         () => _openIme(from: _stateNode.context),
@@ -1640,6 +1834,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       completed: completed,
       total: total,
       pending: pending,
+      lead: private ? (pending ? '正在搜索' : '已搜完') : null,
     );
     if (compact) {
       return Column(
@@ -1673,5 +1868,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         Positioned(left: 0, right: 0, top: 150, bottom: 0, child: content),
       ],
     );
+  }
+
+  /// 私人结果的角标：单集是第几集（剧名做大标题），其他没有
+  static String? _episodeBadge(VideoItem v) {
+    final t = privateTitleOf(v);
+    final ep = t == null ? '' : privateEpisodeLabel(t.item);
+    return ep.isEmpty ? null : ep;
   }
 }

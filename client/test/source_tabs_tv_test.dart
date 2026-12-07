@@ -113,7 +113,7 @@ void main() {
     // 进入时落在正在使用的分页上
     expect(_focus, 'source-tab-A');
     expect(_tabLabels(t), ['公共片源', '家庭影院 A']);
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
 
     await _key(t, right);
     expect(_focus, 'source-tab-add');
@@ -143,7 +143,7 @@ void main() {
     expect(added.name, '客厅片库');
     expect(_tabLabels(t), ['公共片源', '家庭影院 A', '客厅片库']);
     expect(_focus, 'source-tab-${added.id}');
-    expect(find.text('使用这个配置源'), findsOneWidget);
+    expect(find.text('使用这个服务器'), findsOneWidget);
     expect(SbToast.current.value?.message, '已新增配置源「客厅片库」');
     // 新增不改变正在使用的配置源
     expect(store.active, 'A');
@@ -161,7 +161,7 @@ void main() {
     expect(store.connections.map((c) => c.id), ['A']);
     expect(_tabLabels(t), ['公共片源', '家庭影院 A']);
     expect(_focus, 'source-tab-A');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     expect(container.read(privateSourceRevisionProvider), 2);
     expect(t.takeException(), isNull);
   });
@@ -176,15 +176,12 @@ void main() {
     await _key(t, right);
     expect(_focus, 'source-tab-B');
     await _dwell(t);
-    expect(
-      find.textContaining('WebDAV 服务器 · alice @ b.example'),
-      findsOneWidget,
-    );
+    expect(find.textContaining('WebDAV · alice @ b.example'), findsOneWidget);
     await _key(t, down);
     expect(_focus, 'source-private-use');
     await _key(t, ok);
     expect(store.active, 'B');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     expect(_focus, 'source-private-use');
     expect(SbToast.current.value?.message, '已切换到「家庭影院 B」');
 
@@ -206,7 +203,7 @@ void main() {
       ..accounts['B'] = _connection('B', PrivateKind.webdav);
     await _pump(t, store, preferPrivate: true);
     expect(_focus, 'source-tab-A');
-    expect(find.text('使用这个配置源'), findsOneWidget);
+    expect(find.text('使用这个服务器'), findsOneWidget);
     expect(find.byType(SourceManagePage), findsNothing);
     // 圆点仍标在正在使用的公共片源上
     final seg = t.widget<SbSegmented<String>>(find.byType(SbSegmented<String>));
@@ -217,7 +214,7 @@ void main() {
     store.active = 'B';
     await _pump(t, store, preferPrivate: true);
     expect(_focus, 'source-tab-B');
-    expect(find.text('正在使用这个配置源'), findsOneWidget);
+    expect(find.text('正在使用'), findsOneWidget);
     expect(t.takeException(), isNull);
   });
 }
