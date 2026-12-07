@@ -1,40 +1,46 @@
 # StreamBox
 
-Netflix 风格的跨平台流媒体播放器，对接 TVBox 生态片源。以电视、电视盒子和投影仪的遥控器操作为优先，同时适配桌面键鼠与手机触摸。全平台直接使用 CMS 接口；Android TV 和 Android 手机还可在本机运行 JAR/DEX Spider 插件，无需独立后端。
+液态玻璃风格的跨平台流媒体播放器，对接 TVBox 生态片源和 WebDAV / Emby / Jellyfin 私人媒体服务器。以电视、电视盒子和投影仪的遥控器操作为优先，同时适配桌面键鼠与手机触摸。全平台直接使用 CMS 接口；Android TV 和 Android 手机还可在本机运行 JAR/DEX Spider 插件，无需独立后端。
 
 ## 下载
 
-当前版本 **v0.8.0**（[更新内容](CHANGELOG.md#v080--2026-12-01)）：
+当前版本 **v0.9.0**（[更新内容](CHANGELOG.md#v090--2026-12-07)）：
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| Android TV / Android 手机 | [StreamBox-v0.8.0-android.apk](https://github.com/huangj17/StreamBox-APP/releases/download/v0.8.0/StreamBox-v0.8.0-android.apk) | 安装后可在「设置 → 关于 → 软件更新」在线升级 |
-| Windows | [StreamBox-v0.8.0-windows.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.8.0/StreamBox-v0.8.0-windows.zip) | 解压后运行 `streambox.exe` |
-| macOS | [StreamBox-v0.8.0-macos.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.8.0/StreamBox-v0.8.0-macos.zip) | 未经 Apple 公证，首次打开被拦截时，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
+| Android TV / Android 手机 | [StreamBox-v0.9.0-android.apk](https://github.com/huangj17/StreamBox-APP/releases/download/v0.9.0/StreamBox-v0.9.0-android.apk) | 安装后可在「设置 → 关于 → 软件更新」在线升级 |
+| Windows | [StreamBox-v0.9.0-windows.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.9.0/StreamBox-v0.9.0-windows.zip) | 解压后运行 `streambox.exe` |
+| macOS | [StreamBox-v0.9.0-macos.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.9.0/StreamBox-v0.9.0-macos.zip) | 未经 Apple 公证，首次打开被拦截时，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
 
 历史版本见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
 ## 页面与交互
 
-- **沉浸首页**：侧边导航、轮播推荐、继续观看和分类内容行；首页片源统一在设置中选择，顶部不再占用一整行。
-- **聚合搜索**：宽屏采用左侧搜索与历史、右侧结果网格；加宽海报卡片，片名与来源分层显示，方向键移动时自动滚动并保留焦点。
-- **遥控播放**：底部集中显示时间轴和常用操作，选集、线路与设置使用侧栏；左右键调整进度，松手自动跳转。
-- **电视直播**：进入直播自动恢复上次频道，上下键切台，确认键打开分组频道面板；播放失败自动尝试该频道的备用线路，订阅维护集中在直播设置。
-- **片源管理**：显示当前首页片源与搜索范围，按官方片源和自定义集合切换；确认片源行即可设置首页、启停片源或重新检测。健康检测最多 6 个片源同时进行，完成即补位，单源 12 秒超时；「等待检测」与「检测中」分别显示。
+- **液态玻璃界面**：顶部玻璃导航统一首页、片库、直播、我的、搜索、设置六个分区，焦点停在分区上即切换；页面背景跟随焦点换成当前片子的剧照。
+- **首页与详情**：主推区、继续观看和分类内容行；详情页按需跨站搜索同名片源，播放出错自动换线路或站点并说明原因。
+- **聚合搜索**：拼音首字母键盘、「大家都在搜」和扫码用手机输入；Android 支持遥控器语音搜索。
+- **遥控播放**：底部集中显示时间轴和常用操作，选集、线路、音轨、字幕和弹幕在侧栏；左右键调整进度，松手自动跳转。
+- **私人媒体服务器**：WebDAV、Emby、Jellyfin 作为配置源接入；使用时首页、片库、搜索和「我的」都换成服务器的内容，播放进度以服务器为准。
+- **电视直播**：频道列表加右侧预览，确认键全屏播放；有节目单时显示正在播出和后面两档。直播源在「设置 → 直播源」单独管理，点播换成私人服务器时直播照常可看。
+- **片源管理**：「设置 → 配置源」按公共片源和每个私人服务器分页；确认片源行即可设置首页、启停片源或重新检测。健康检测最多 6 个片源同时进行，完成即补位，单源 12 秒超时。
 
 具体操作见 [客户端使用方法与遥控器指南](client/README.md#使用方法)。
 
 ## 预览
 
-以下为 2026-09-03 在 macOS 运行当前版本截取的真实页面。截图展示宽屏布局；TV 遥控器与系统输入法仍需实机验收。
+以下为 2026-12-07 在 macOS 运行 v0.9.0 Release 版截取的真实页面，使用公共片源。截图展示宽屏布局；TV 遥控器与系统输入法仍需实机验收。
 
-![首页：侧边导航、轮播推荐与继续观看](client/assets/screenshots/home.jpg)
+![首页：顶部玻璃导航、继续观看与剧照背景](client/assets/screenshots/home.jpg)
 
-| 搜索：加宽卡片、搜索历史与来源信息 | 设置：片源分组、首页选择与搜索范围 |
+| 搜索：拼音键盘与跨站结果 | 详情：剧照背景、片源线路与选集 |
 | --- | --- |
-| ![搜索结果页面](client/assets/screenshots/search.jpg) | ![片源管理页面](client/assets/screenshots/sources.jpg) |
-| 播放：时间轴与常用操作集中在底部 | 播放侧栏：倍速、音量与播放信息 |
+| ![搜索结果页面](client/assets/screenshots/search.jpg) | ![详情页面](client/assets/screenshots/detail.jpg) |
+| 播放：时间轴与常用操作集中在底部 | 播放侧栏：倍速、线路、音量与硬件解码 |
 | ![播放控制页面](client/assets/screenshots/player.jpg) | ![播放设置侧栏](client/assets/screenshots/player-settings.jpg) |
+| 直播：频道列表与右侧频道信息 | 直播全屏：分组频道面板 |
+| ![直播页面](client/assets/screenshots/live.jpg) | ![直播全屏与频道面板](client/assets/screenshots/live-player.jpg) |
+| 设置 › 配置源：公共片源与私人服务器分页 | 设置 › 直播源：M3U 订阅单独管理 |
+| ![片源管理页面](client/assets/screenshots/sources.jpg) | ![直播源设置页面](client/assets/screenshots/settings-live.jpg) |
 
 点击图片可查看大图。[截图说明](client/assets/screenshots/README.md)。
 
@@ -90,8 +96,10 @@ Android JAR 配置、兼容范围及验收步骤见 [原生宿主说明](client/
 
 直播使用独立的 [live_sources.json](http://1.14.171.39/streambox/live_sources.json)，与点播 `sources.json` 分开维护。
 预置 Guovin IPv4 与 ngo5 IPv4／IPv6，支持 M3U 分组和同频道多线路；配置更新保留自定义订阅、移除偏好与观看记录。
-客户端启动、进入直播与前台恢复时检查配置，前台每 30 分钟同步；也可从「直播设置 → 更新直播配置」立即同步。
-进入直播自动播放上次成功频道，配置与频道下载失败时继续使用缓存。IPv6 视频需要相应网络支持，EPG 后续实现。
+直播配置与点播片源互不影响：点播用私人服务器时，直播照常同步、照常可看。
+客户端启动、进入直播与前台恢复时检查配置，前台每 30 分钟同步；也可在「设置 → 直播源」或直播页的「直播设置」里立即更新。
+进入直播焦点落在上次看的频道，确认键全屏播放；配置与频道下载失败时继续使用缓存。IPv6 视频需要相应网络支持。
+节目单读取配置里的 `epgUrls`（XMLTV），直播页显示正在播出和后面两档，可以预约提醒。
 格式、上传与验证步骤见 [直播配置部署指南](deploy/streambox/LIVE_SOURCES.md)。
 
 ### 旧 Bridge 迁移
