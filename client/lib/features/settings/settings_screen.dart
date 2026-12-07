@@ -5,12 +5,14 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/image/image_cache_manager.dart';
 import '../../core/platform/platform_service.dart';
 import '../../data/cover/providers.dart';
+import '../../data/private_media/runtime.dart';
 import '../../ui/appearance.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -487,6 +489,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Widget _panel(_Section s) => switch (s) {
+    _Section.source when ref.watch(activePrivateConnectionProvider) != null =>
+      _privatePanel(sourceEntry: true),
     _Section.source => SourceManagePage(
       embedded: true,
       entryFocusNode: _sourceEntry,
@@ -496,6 +500,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     _Section.cover => const _CoverPanel(),
     _Section.about => const _AboutPanel(),
   };
+
+  Widget _privatePanel({bool sourceEntry = false}) {
+    final active = ref.watch(activePrivateConnectionProvider);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SetHeader(
+          title: '私人媒体',
+          lead: active == null
+              ? '添加私人服务器后，可以在首页切换片源。'
+              : '当前使用「${active.name}」。首页、片库、搜索和观看记录仅显示此连接的内容。',
+        ),
+        SbButton(
+          label: '管理私人服务器',
+          icon: Icons.dns_outlined,
+          focusNode: sourceEntry ? _sourceEntry : null,
+          onPressed: () => context.push('/private-media'),
+        ),
+      ],
+    );
+  }
 
   Widget _buildCompact(BuildContext context) {
     final open = _open;

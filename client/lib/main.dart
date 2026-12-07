@@ -18,6 +18,8 @@ import 'data/local/favorite_storage.dart';
 import 'data/local/player_settings_storage.dart';
 import 'data/local/search_history_storage.dart';
 import 'data/local/live_storage.dart';
+import 'data/private_media/runtime.dart';
+import 'data/private_media/store.dart';
 import 'features/live/providers/live_provider.dart';
 import 'features/source/providers/source_provider.dart';
 import 'features/source/providers/source_library_provider.dart';
@@ -68,6 +70,7 @@ void main() async {
   final appSettingsStorage = AppSettingsStorage();
   final coverCache = CoverCache();
   final liveStorage = LiveStorage();
+  final privateStore = PrivateStore();
 
   await Future.wait([
     sourceStorage.init(),
@@ -78,6 +81,7 @@ void main() async {
     appSettingsStorage.init(),
     coverCache.init(),
     liveStorage.init(),
+    privateStore.init(),
   ]);
 
   // 限制内存中图片缓存（默认 100MB / 1000 张，降至 50MB / 200 张以控制内存）
@@ -96,6 +100,7 @@ void main() async {
         appSettingsStorageProvider.overrideWithValue(appSettingsStorage),
         coverCacheProvider.overrideWithValue(coverCache),
         liveStorageProvider.overrideWithValue(liveStorage),
+        privateStoreProvider.overrideWithValue(privateStore),
       ],
       child: const StreamBoxApp(),
     ),
@@ -111,6 +116,26 @@ class StreamBoxApp extends ConsumerStatefulWidget {
 
 class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     with WidgetsBindingObserver {
+  bool _foreground = true;
+  bool _publicStarted = false;
+
+  void _updateCatalogActivity({bool force = false}) {
+    final active =
+        _foreground && ref.read(activePrivateConnectionProvider) == null;
+    if (!active && !_publicStarted) return; // cold start straight into a NAS
+    final live = ref.read(liveProvider.notifier);
+    final sources = ref.read(sourceLibraryProvider.notifier);
+    live.setForeground(active);
+    sources.setForeground(active);
+    if (!active) return;
+    final first = !_publicStarted;
+    _publicStarted = true;
+    final health = ref.read(sourceHealthProvider.notifier);
+    unawaited(sources.restore());
+    unawaited(live.syncCatalog(force: force || first));
+    if (!first) unawaited(health.refreshStale());
+  }
+
   @override
   void initState() {
     super.initState();
@@ -119,11 +144,7 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     // ProviderScope has mounted before starting foreground work.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      // 片源从 Hive 恢复后自动触发首轮后台健康检测。
-      ref.read(sourceHealthProvider.notifier);
-      unawaited(ref.read(sourceLibraryProvider.notifier).restore());
-      ref.read(liveProvider.notifier).setForeground(true);
-      unawaited(ref.read(liveProvider.notifier).syncCatalog(force: true));
+      _updateCatalogActivity(force: true);
       // Only record update availability; never interrupt navigation or playback.
       unawaited(ref.read(appUpdateProvider.notifier).check());
     });
@@ -131,15 +152,9 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    ref
-        .read(liveProvider.notifier)
-        .setForeground(state == AppLifecycleState.resumed);
-    ref
-        .read(sourceLibraryProvider.notifier)
-        .setForeground(state == AppLifecycleState.resumed);
-    if (state == AppLifecycleState.resumed) {
-      unawaited(ref.read(liveProvider.notifier).syncCatalog());
-      unawaited(ref.read(sourceHealthProvider.notifier).refreshStale());
+    _foreground = state == AppLifecycleState.resumed;
+    _updateCatalogActivity();
+    if (_foreground) {
       unawaited(ref.read(appUpdateProvider.notifier).resumed());
     }
   }
@@ -152,6 +167,13 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
 
   @override
   Widget build(BuildContext context) {
+    // Keep ownership of account requests alive across page transitions, but
+    // dispose old credentials and cancel their requests on an actual switch.
+    ref.watch(currentPrivateAdapterProvider);
+    ref.listen(
+      activePrivateConnectionProvider.select((c) => c == null),
+      (_, _) => _updateCatalogActivity(),
+    );
     return MaterialApp.router(
       title: 'StreamBox',
       debugShowCheckedModeBanner: false,

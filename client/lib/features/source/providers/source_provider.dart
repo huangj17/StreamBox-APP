@@ -8,6 +8,7 @@ import '../../../data/models/site.dart';
 import '../../../data/models/source_config.dart';
 import '../../../data/models/source_health.dart';
 import '../../../data/models/warehouse.dart';
+import '../../../data/private_media/runtime.dart';
 import '../../../data/sources/source_health_checker.dart';
 import '../../../data/sources/source_parser.dart';
 import '../../home/providers/categories_provider.dart';
@@ -60,6 +61,7 @@ final sourceHealthProvider =
     });
 
 final sourceHealthUrlsProvider = Provider<List<String>>((ref) {
+  if (ref.watch(activePrivateConnectionProvider) != null) return const [];
   final library = ref.watch(sourceLibraryProvider);
   return library.allSites
       .where((s) => s.isSupported && !s.isJar)

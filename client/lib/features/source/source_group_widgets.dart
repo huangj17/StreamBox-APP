@@ -405,10 +405,11 @@ class _SiteRowState extends ConsumerState<_SiteRow> {
 
   Future<void> _manage() async {
     final fallback = widget.onRestoreFallback;
+    final identity = widget.site.identity;
     await showSbSheet<void>(
       context,
       width: setSheetWidth(context, 820),
-      builder: (_) => _SiteActionsSheet(identity: widget.site.identity),
+      builder: (_) => _SiteActionsSheet(identity: identity),
     );
     if (mounted) {
       _focus.requestFocus();
@@ -507,20 +508,26 @@ class _SiteActionsSheetState extends ConsumerState<_SiteActionsSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final library = ref.watch(sourceLibraryProvider);
-    final site = library.allSites
+    // A pageless sheet can outlive the public page that opened it.
+    final library = ref.watch(activePrivateConnectionProvider) == null
+        ? ref.watch(sourceLibraryProvider)
+        : null;
+    final site = library?.allSites
         .where((site) => site.identity == widget.identity)
         .firstOrNull;
-    if (site == null) {
+    if (library == null || site == null) {
       return Column(
         key: const ValueKey('source-site-sheet'),
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const SbSheetHeader(title: '片源已移除', lead: '这个片源已不在任何配置里。'),
+          if (library == null)
+            const SbSheetHeader(title: '已切换到私人片源', lead: '返回后可管理私人服务器。')
+          else
+            const SbSheetHeader(title: '片源已移除', lead: '这个片源已不在任何配置里。'),
           SbButton(
             label: '返回',
-            autofocus: true,
+            autofocus: ModalRoute.isCurrentOf(context) == true,
             expand: true,
             over: GlassOver.content,
             debugLabel: 'source-action-返回',

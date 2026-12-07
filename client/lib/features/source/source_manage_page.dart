@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../core/network/source_error_message.dart';
 import '../../core/network/url_policy.dart';
@@ -13,6 +14,7 @@ import '../../data/local/source_storage.dart';
 import '../../data/models/site.dart';
 import '../../data/models/source_health.dart';
 import '../../data/models/warehouse.dart';
+import '../../data/private_media/runtime.dart';
 import '../../data/sources/source_parser.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -254,10 +256,7 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
               title: '首页片源',
               subtitle: '${library.activeSites.length} 个片源已启用 · 搜索汇总所有已启用片源',
               trailing: SbValueTrailing(home?.name ?? '暂无可用片源'),
-              disabled: library.activeSites.isEmpty,
-              onPressed: library.activeSites.isEmpty
-                  ? null
-                  : () => showHomeSourcePicker(context),
+              onPressed: () => showHomeSourcePicker(context),
             ),
             SbSettingRow(
               focusNode: _addFocus,
@@ -338,6 +337,14 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
               if (mounted) _requestGroupFocus();
             });
           },
+        ),
+        const SetGroupTitle('私人媒体'),
+        SbSettingRow(
+          title: '管理私人服务器',
+          subtitle: '添加 WebDAV、Emby 或 Jellyfin；选中后各页面切换到该账号',
+          leading: const SetIcon(icon: Icons.dns_outlined),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onPressed: () => context.push('/private-media'),
         ),
       ],
     );

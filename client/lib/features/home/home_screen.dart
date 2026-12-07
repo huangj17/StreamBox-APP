@@ -90,6 +90,12 @@ class _Shelf {
 class _HomeScreenState extends ConsumerState<HomeScreen> {
   static const _contKey = 'cont';
   static const _pickerKey = 'picker';
+  static const _pickerShelf = _Shelf(
+    key: _pickerKey,
+    title: '片源',
+    picker: true,
+    card: Size.zero,
+  );
 
   /// 内容行的起点（原型 `.shelves { top: 664px }`）
   static const _shelvesTop = 664.0;
@@ -105,6 +111,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   final _playNode = FocusNode(debugLabel: 'home-play');
   final _infoNode = FocusNode(debugLabel: 'home-info');
   final _favNode = FocusNode(debugLabel: 'home-fav');
+  final _pickerNode = FocusNode(debugLabel: 'home-source-picker');
+  final _pickerWidgetKey = GlobalKey();
+  String? _homeIdentity;
   late final _heroTarget = _HeroTarget(this);
   FocusNode? _heroMem;
 
@@ -182,13 +191,20 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // 也会收到带着新分区的外壳：只认首页的，不然会占掉新分区的入口
     if (shell == null || shell.section == SbSection.home) {
       _shell = shell;
-      shell?.setEntry(_playNode);
+      shell?.setEntry(_shown == null ? _pickerNode : _playNode);
     }
   }
 
   @override
-  void dispose() {
+  void deactivate() {
+    // 同一路由内由公共首页换成私人首页时，新页面会立即登记自己的入口。
+    // dispose 在帧末才执行，届时再清除就会覆盖新页面的登记。
     _shell?.setEntry(null);
+    super.deactivate();
+  }
+
+  @override
+  void dispose() {
     _toTop?.removeListener(_onToTop);
     FocusManager.instance.removeListener(_onFocusChanged);
     SbFocusRegistry.detach(_heroGroup, _heroTarget);
@@ -198,6 +214,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     _playNode.dispose();
     _infoNode.dispose();
     _favNode.dispose();
+    _pickerNode.dispose();
     for (final n in _groups.values) {
       n.dispose();
     }
@@ -347,8 +364,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final n = m != null && m.context != null && m.canRequestFocus
         ? m
         : _playNode;
-    if (n.context == null) {
-      SbFocusRegistry.nudgePrimary(TraversalDirection.up);
+    if (!sbNodeAlive(n)) {
+      if (_shell != null) {
+        _shell!.focusNav();
+      } else {
+        SbFocusRegistry.nudgePrimary(TraversalDirection.up);
+      }
       return;
     }
     n.requestFocus();
@@ -409,7 +430,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _rowMem.clear();
       _heroMem = _playNode;
     });
-    _shell?.setEntry(_playNode);
+    _shell?.setEntry(_shown == null ? _pickerNode : _playNode);
     final reduce = context.sbReduceMotion;
     for (final c in [..._controllers.values, _compactScroll]) {
       if (!c.hasClients || c.offset == 0) continue;
@@ -674,8 +695,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final d = context.design;
     // 横屏平板的画布也可能放得下 TV 版，但触屏仍需要能拖动的列表和轨道。
     final compact = d.mobile || d.compact || d.size.height < 1000;
+    // 骨架和空状态都能从导航按下键进入片源选择；有主推时保留原来的播放入口。
+    _shell?.setEntry(_pickerNode);
     if (_restoring) return _loading(compact);
     final sites = ref.watch(homeSitesProvider);
+    if (_homeIdentity != sites.firstOrNull?.identity) {
+      _homeIdentity = sites.firstOrNull?.identity;
+      _featTimer?.cancel();
+      _featured = null;
+      _shown = null;
+      _backdropKey = null;
+    }
     if (sites.isEmpty) {
       return ref.watch(sitesProvider).isEmpty ? _noSource() : _unavailable();
     }
@@ -696,7 +726,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             title: '这个片源没有可浏览的分类',
             text: '换一个首页片源，或者到片源管理里重新检测',
             retry: true,
-            picker: true,
           );
         }
         final histories =
@@ -705,9 +734,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         HomeEntry entry(VideoItem v) =>
             HomeEntry(v, byVideo[(v.siteKey, v.id)]);
         final cont = _contEntries(histories);
-        final shelves = _buildShelves(cats, cont, entry, watch: !compact);
-        _shelves = shelves;
-        final shown = _resolveShown(cont, shelves, entry);
+        final rows = _buildShelves(cats, cont, entry, watch: !compact);
+        final shown = _resolveShown(cont, rows, entry);
+        // 主推和内容行都可能还在等待网络。把入口放在首行，而非屏幕外的行尾。
+        final shelves = _shelves = [
+          if (shown == null) _pickerShelf,
+          ...rows,
+          if (shown != null) _pickerShelf,
+        ];
+        if (shown != null) {
+          _shell?.setEntry(_heroMem ?? _playNode);
+        }
         _syncBackdrop(shown);
         final feature = _feature(shown, compact: compact);
         return compact
@@ -730,22 +767,29 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   );
 
   Widget _noSource() => _stateFrame(
-    SbStateView(
-      icon: Icons.video_library_outlined,
-      title: '还没有启用的片源',
-      text: '添加或启用片源后，这里会显示推荐内容',
-      actions: [
-        SbStateAction(
-          label: '去添加片源',
-          icon: Icons.add_rounded,
-          debugLabel: 'home-add-source',
-          onPressed: () => context.push('/source'),
+    Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SbStateView(
+          icon: Icons.video_library_outlined,
+          title: '还没有启用的片源',
+          text: '添加或启用公共站点，或切换到私人服务器',
+          actions: [
+            SbStateAction(
+              label: '去添加片源',
+              icon: Icons.add_rounded,
+              debugLabel: 'home-add-source',
+              onPressed: () => context.push('/source'),
+            ),
+            SbStateAction(
+              label: '打开设置',
+              icon: Icons.settings_outlined,
+              onPressed: () => context.go('/settings'),
+            ),
+          ],
         ),
-        SbStateAction(
-          label: '打开设置',
-          icon: Icons.settings_outlined,
-          onPressed: () => context.go('/settings'),
-        ),
+        const SizedBox(height: 28),
+        _picker(showCurrent: false),
       ],
     ),
   );
@@ -755,7 +799,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     title: '当前启用的片源暂不可用',
     text: '可以重新检测，或者换一个首页片源',
     retry: true,
-    picker: true,
   );
 
   Widget _state({
@@ -763,7 +806,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     required String title,
     String? text,
     bool retry = false,
-    bool picker = false,
   }) => _stateFrame(
     Column(
       mainAxisSize: MainAxisSize.min,
@@ -786,15 +828,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             SbStateAction(
               label: '管理片源',
               icon: Icons.tune_rounded,
+              debugLabel: 'home-manage-source',
               onPressed: () => context.push('/source'),
             ),
           ],
         ),
-        if (picker && ref.watch(sitesProvider).length > 1) ...[
-          const SizedBox(height: 28),
-          const HomeSourcePicker(),
-        ],
+        const SizedBox(height: 28),
+        _picker(),
       ],
+    ),
+  );
+
+  Widget _picker({bool showCurrent = true}) => IntrinsicWidth(
+    child: HomeSourcePicker(
+      key: _pickerWidgetKey,
+      focusNode: _pickerNode,
+      showCurrent: showCurrent,
     ),
   );
 
@@ -948,18 +997,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
       );
     }
-    if (ref.watch(sitesProvider).length > 1) {
-      shelves.add(
-        const _Shelf(
-          key: _pickerKey,
-          title: '片源',
-          picker: true,
-          card: Size.zero,
-        ),
-      );
-    }
     // 释放已经不存在的行
-    final keys = {for (final s in shelves) s.key};
+    final keys = {_pickerKey, for (final s in shelves) s.key};
     for (final k in _groups.keys.where((k) => !keys.contains(k)).toList()) {
       final g = _groups.remove(k)!;
       WidgetsBinding.instance.addPostFrameCallback((_) => g.dispose());
@@ -985,6 +1024,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (s.picker) {
       return _PickerShelf(
         group: _groupOf(s.key),
+        button: _picker(),
         current: i == cur,
         past: i < cur,
         compact: compact,
@@ -1116,7 +1156,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           compact: compact,
         ),
     ];
-    final feature = _feature(null, compact: compact);
+    final feature = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _feature(null, compact: compact),
+        _picker(showCurrent: false),
+      ],
+    );
     if (compact) {
       return ListView(
         physics: const NeverScrollableScrollPhysics(),
@@ -1206,12 +1253,14 @@ class _HeroTarget implements SbFocusTarget {
 class _PickerShelf extends StatelessWidget {
   const _PickerShelf({
     required this.group,
+    required this.button,
     required this.current,
     required this.past,
     required this.compact,
   });
 
   final FocusNode group;
+  final Widget button;
   final bool current;
   final bool past;
   final bool compact;
@@ -1247,7 +1296,7 @@ class _PickerShelf extends StatelessWidget {
                         const SizedBox(width: 14),
                         Flexible(
                           child: Text(
-                            '首页推荐来自这个片源，搜索仍会用到所有已启用的片源',
+                            '切换公共站点或私人服务器账号',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: SbText.sub,
@@ -1264,10 +1313,7 @@ class _PickerShelf extends StatelessWidget {
                 child: Padding(
                   // 片源按钮自带 16 的左右留白
                   padding: EdgeInsets.only(left: pad - 16),
-                  child: const Align(
-                    alignment: Alignment.centerLeft,
-                    child: IntrinsicWidth(child: HomeSourcePicker()),
-                  ),
+                  child: Align(alignment: Alignment.centerLeft, child: button),
                 ),
               ),
               const SizedBox(height: HomeShelfMetrics.bottom),

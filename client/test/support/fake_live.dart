@@ -234,6 +234,8 @@ class FakeLiveEngine implements VideoEngine {
   @override
   Stream<bool> get playingStream => const Stream.empty();
   @override
+  Stream<bool> get completedStream => const Stream.empty();
+  @override
   Stream<Duration> get bufferedStream => const Stream.empty();
   @override
   Stream<String> get errorStream => errors.stream;

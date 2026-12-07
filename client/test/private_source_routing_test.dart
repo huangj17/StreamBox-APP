@@ -1,0 +1,814 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:streambox/core/router/app_router.dart';
+import 'package:streambox/data/local/search_history_storage.dart';
+import 'package:streambox/data/local/source_storage.dart';
+import 'package:streambox/data/models/official_source_catalog.dart';
+import 'package:streambox/data/models/site.dart';
+import 'package:streambox/data/models/source_health.dart';
+import 'package:streambox/data/models/video_item.dart';
+import 'package:streambox/data/models/video_list_result.dart';
+import 'package:streambox/data/private_media/models.dart';
+import 'package:streambox/data/private_media/runtime.dart';
+import 'package:streambox/data/private_media/store.dart';
+import 'package:streambox/data/sources/source_health_checker.dart';
+import 'package:streambox/data/sources/source_parser.dart';
+import 'package:streambox/features/detail/detail_screen.dart';
+import 'package:streambox/features/home/home_screen.dart';
+import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/library/library_screen.dart';
+import 'package:streambox/features/live/live_screen.dart';
+import 'package:streambox/features/live/providers/live_provider.dart';
+import 'package:streambox/features/mine/mine_screen.dart';
+import 'package:streambox/features/private_media/private_connections_screen.dart';
+import 'package:streambox/features/private_media/private_player_screen.dart';
+import 'package:streambox/features/private_media/private_section.dart';
+import 'package:streambox/features/search/providers/search_provider.dart';
+import 'package:streambox/features/search/search_screen.dart';
+import 'package:streambox/features/settings/settings_screen.dart';
+import 'package:streambox/features/source/providers/source_library_provider.dart';
+import 'package:streambox/features/source/providers/source_provider.dart';
+import 'package:streambox/features/source/source_manage_page.dart';
+import 'package:streambox/features/update/app_update_controller.dart';
+import 'package:streambox/main.dart';
+import 'package:streambox/ui/backdrop.dart';
+
+import 'library_tv_test.dart' as public;
+import 'support/fake_app_updates.dart';
+import 'support/fake_live.dart';
+import 'support/sb_harness.dart';
+
+PrivateConnection _account(String id, {Uri? base}) => PrivateConnection(
+  id: id,
+  name: '家庭影院 $id',
+  username: id,
+  userId: 'user-$id',
+  kind: PrivateKind.jellyfin,
+  base: base ?? Uri.parse('https://nas.example/media/'),
+);
+
+PrivateItem _item(String title, {MediaKind kind = MediaKind.movie}) =>
+    PrivateItem(id: 'shared-id', title: title, kind: kind);
+
+// Two logins on the same origin. All three sources deliberately reuse item IDs.
+class _Accounts extends PrivateStore {
+  _Accounts({this.activeId, Uri? base})
+    : _protectedBase = base,
+      connections = [
+        for (final id in ['A', 'B'])
+          _account(id, base: base == null ? null : Uri.parse(base.origin)),
+      ];
+  final Uri? _protectedBase;
+  @override
+  String? activeId;
+  @override
+  final List<PrivateConnection> connections;
+  Completer<void>? pendingSelection;
+  @override
+  Future<void> select(String? id) async {
+    if (pendingSelection case final write?) await write.future;
+    activeId = id;
+  }
+
+  @override
+  List<PrivateItem> history(String id) => [_item('$id 的播放记录')];
+  @override
+  List<PrivateItem> favorites(String id) => [_item('$id 的收藏')];
+  final vaultReads = <String>[];
+  Completer<String>? pendingSecret;
+  @override
+  Future<(PrivateConnection, String)> access(PrivateConnection snapshot) async {
+    vaultReads.add(snapshot.id);
+    final token =
+        await (pendingSecret?.future ??
+            Future.value('test-token-${snapshot.id}'));
+    final full = _protectedBase == null
+        ? snapshot
+        : PrivateConnection.fromMap({
+            ...snapshot.toMap(),
+            'base': _protectedBase.toString(),
+          });
+    return (full, token);
+  }
+}
+
+class _Media extends Fake implements PrivateAdapter {
+  _Media(this.id);
+  final String id;
+  final searches = <String>[];
+  final played = <String>[];
+  bool offline = false;
+  Completer<List<PrivateItem>>? pendingSearch;
+  @override
+  Future<List<PrivateItem>> browse(String? parent) async {
+    if (offline) throw const HttpException('offline');
+    return [
+      if (parent == null)
+        _item('$id 的目录', kind: MediaKind.folder)
+      else
+        _item('$id 的影片'),
+    ];
+  }
+
+  @override
+  Future<List<PrivateItem>> resume() async {
+    if (offline) throw const HttpException('offline');
+    return [_item('$id 的服务器续看')];
+  }
+
+  @override
+  Future<List<PrivateItem>> search(String query) async {
+    searches.add(query);
+    if (offline) throw const HttpException('offline');
+    return pendingSearch?.future ?? Future.value([_item('$id 的搜索结果')]);
+  }
+
+  @override
+  Future<PrivateStream> resolve(PrivateItem item) async {
+    played.add(item.title);
+    // Keep the real player and its error/back actions, without a native decoder.
+    throw UnsupportedError('无静态原文件');
+  }
+}
+
+class _PublicStorage extends Fake implements SourceStorage {
+  final catalog = OfficialSourceCatalog.fromJson([
+    {
+      'id': 'cms',
+      'name': '公共站点',
+      'url': 'https://cms.example/api.php/provide/vod',
+    },
+  ]);
+  late OfficialSourceSnapshot snapshot = OfficialSourceSnapshot(
+    catalog,
+    DateTime.utc(2026),
+  );
+  int restores = 0;
+  @override
+  Future<void> initDefaultsIfEmpty() async => restores++;
+  @override
+  OfficialSourceSnapshot getOfficialSnapshot() => snapshot;
+  @override
+  Future<void> saveOfficialSnapshot(OfficialSourceSnapshot value) async =>
+      snapshot = value;
+  @override
+  List<String> getAll() => [SourceStorage.officialUrl];
+  final enabled = <String, bool>{};
+  @override
+  Map<String, bool> getSiteEnabled() => enabled;
+  String? selectedHome;
+  @override
+  String getHomeSite() => selectedHome ?? catalog.config.sites.single.identity;
+  @override
+  Future<void> setHomeSite(String value) async => selectedHome = value;
+}
+
+class _Parser extends Fake implements SourceParser {
+  _Parser(this.storage);
+  final _PublicStorage storage;
+  int syncs = 0;
+  @override
+  Future<OfficialSourceCatalog> parseOfficialCatalog() async {
+    syncs++;
+    return storage.catalog;
+  }
+}
+
+class _Checker extends Fake implements SourceHealthChecker {
+  final probes = <String>[];
+  @override
+  Future<SourceHealth> checkCms(String url, {CancelToken? cancelToken}) async {
+    probes.add(url);
+    return SourceHealth.available();
+  }
+}
+
+class _Cms extends public.FakeCms {
+  final searches = <String>[];
+  @override
+  Future<VideoListResult> search({
+    required Site site,
+    required String keyword,
+    CancelToken? cancelToken,
+  }) async {
+    searches.add(keyword);
+    return VideoListResult(
+      items: [
+        VideoItem(
+          id: 'shared-id',
+          title: '公共搜索结果',
+          cover: '',
+          siteKey: site.key,
+        ),
+      ],
+      total: 1,
+      pageCount: 1,
+    );
+  }
+}
+
+class _Keywords extends Fake implements SearchHistoryStorage {
+  final words = <String>['公共旧搜索词'];
+  @override
+  Future<void> add(String keyword) async => words.insert(0, keyword);
+  @override
+  List<String> getAll() => [...words];
+}
+
+class _Fixture {
+  _Fixture({String? active}) : accounts = _Accounts(activeId: active);
+  final _Accounts accounts;
+  final storage = _PublicStorage();
+  late final parser = _Parser(storage);
+  final checker = _Checker();
+  final cms = _Cms();
+  final keywords = _Keywords();
+  final live = FakeLiveRepository()
+    ..catalogResponse = (() async => liveTestCatalog());
+  final media = {
+    for (final id in ['A', 'B']) id: _Media(id),
+  };
+  late ProviderContainer container;
+  late GoRouter router;
+
+  Future<void> mount(
+    WidgetTester tester, {
+    String initial = '/',
+    bool app = false,
+  }) async {
+    useTvScreen(tester);
+    router = app ? appRouter : buildAppRouter(initialLocation: initial);
+    if (!app) addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...sbTestOverrides(),
+          privateStoreProvider.overrideWithValue(accounts),
+          for (final c in accounts.connections)
+            privateAdapterProvider(c).overrideWithValue(media[c.id]!),
+          sourceStorageProvider.overrideWithValue(storage),
+          sourceParserProvider.overrideWithValue(parser),
+          sourceHealthCheckerProvider.overrideWithValue(checker),
+          cmsApiProvider.overrideWithValue(cms),
+          searchHistoryStorageProvider.overrideWithValue(keywords),
+          historyStorageProvider.overrideWithValue(
+            public.FakeHistory([
+              public.hist('shared-id', '公共观看记录', site: 'official:cms'),
+            ]),
+          ),
+          favoriteStorageProvider.overrideWithValue(
+            public.FakeFavorites([
+              public.fav('shared-id', '公共收藏', site: 'official:cms'),
+            ]),
+          ),
+          liveStorageProvider.overrideWithValue(FakeLiveStorage()),
+          liveRepositoryProvider.overrideWithValue(live),
+          appUpdateRepositoryProvider.overrideWithValue(
+            FakeAppUpdateRepository(),
+          ),
+        ],
+        child: app
+            ? const StreamBoxApp()
+            : sbTestApp(router: router, rootRouter: true),
+      ),
+    );
+    container = ProviderScope.containerOf(
+      tester.element(find.byType(MaterialApp)),
+    );
+    await _frames(tester);
+  }
+
+  String get path =>
+      router.routerDelegate.currentConfiguration.last.matchedLocation;
+
+  Future<void> go(WidgetTester tester, String path, {Object? extra}) async {
+    router.go(path, extra: extra);
+    await _frames(tester);
+  }
+
+  // Select through the production sheet. A programmatic provider change alone
+  // wouldn't catch a missing revision write or a broken dismiss/return path.
+  Future<void> pick(WidgetTester tester, String? id) async {
+    if (accounts.activeId == null) {
+      for (var n = 0; _focus != 'home-source-picker' && n < 10; n++) {
+        await _key(tester, LogicalKeyboardKey.arrowDown);
+      }
+      expect(_focus, 'home-source-picker');
+      await _key(tester, LogicalKeyboardKey.select);
+    } else {
+      await tester.tap(find.text('切换片源'));
+      await _frames(tester);
+    }
+    await tester.tap(
+      find.byKey(
+        id == null ? const ValueKey('public') : ValueKey(('private', id)),
+      ),
+    );
+    await _frames(tester);
+    expect(container.read(activePrivateConnectionProvider)?.id, id);
+    expect(find.byKey(const ValueKey('home-source-sheet')), findsNothing);
+  }
+
+  void expectPrivate(String id, String path) {
+    final section = find.byType(PrivateSection);
+    expect(section, findsOneWidget);
+    final widget = section.evaluate().single.widget as PrivateSection;
+    expect(widget.path, path);
+    expect(
+      widget.connection,
+      same(accounts.connections.singleWhere((c) => c.id == id)),
+    );
+    for (final type in [
+      HomeScreen,
+      LibraryScreen,
+      SearchScreen,
+      LiveScreen,
+      MineScreen,
+      StageBackdrop,
+    ]) {
+      expect(
+        find.byType(type, skipOffstage: false),
+        findsNothing,
+        reason: '$type mounted on $path',
+      );
+    }
+    expect(find.textContaining('${id == 'A' ? 'B' : 'A'} 的'), findsNothing);
+    expect(find.textContaining('公共观看记录'), findsNothing);
+    expect(find.text('公共收藏'), findsNothing);
+    expect(find.text('公共搜索结果'), findsNothing);
+  }
+}
+
+// Finite pumps also work for pending requests and an animating home skeleton.
+Future<void> _frames(WidgetTester tester) async {
+  for (var i = 0; i < 7; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
+Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
+  await tester.sendKeyEvent(key);
+  await _frames(tester);
+}
+
+String? get _focus => FocusManager.instance.primaryFocus?.debugLabel;
+
+Future<void> _openStandalonePicker(WidgetTester tester) async {
+  for (var n = 0; _focus != 'source-home' && n < 3; n++) {
+    await _key(tester, LogicalKeyboardKey.arrowUp);
+  }
+  expect(_focus, 'source-home');
+  await _key(tester, LogicalKeyboardKey.select);
+  expect(find.byKey(const ValueKey('home-source-sheet')), findsOneWidget);
+}
+
+void main() {
+  testWidgets('独立 /source：从公共首页推入，在浮层确认私源后仅替换栈顶，返回可操作的私人首页', (tester) async {
+    final f = _Fixture();
+    f.storage.enabled[f.storage.getHomeSite()] = false;
+    await f.mount(tester);
+    expect(_focus, 'home-add-source');
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(f.path, '/source');
+    expect(find.byType(SourceManagePage), findsOneWidget);
+    await _openStandalonePicker(tester);
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(_focus, 'home-source-private-A');
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(f.accounts.activeId, 'A');
+    expect(f.path, '/private-media');
+    expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
+    expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
+    expect(_focus, 'private:add');
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(f.path, '/');
+    f.expectPrivate('A', '/');
+    expect(_focus, 'private-page-action');
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(_focus, 'home-source-private-A');
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(_focus, 'private-page-action');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('独立 /source 深链被其他页面和浮层覆盖时不抢路由，重新可见才替换', (tester) async {
+    final f = _Fixture();
+    await f.mount(tester, initial: '/source');
+    await _openStandalonePicker(tester);
+    final site = f.storage.catalog.config.sites.single;
+    expect(_focus, 'home-source-${site.key}');
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(f.storage.selectedHome, site.identity);
+    expect(_focus, 'source-home');
+    expect(f.path, '/source'); // A public site selection stays on the page.
+    await _openStandalonePicker(tester);
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(_focus, 'home-source-private-A');
+    final writing = f.accounts.pendingSelection = Completer<void>();
+    await _key(tester, LogicalKeyboardKey.select);
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    for (var n = 0; _focus != 'source-row-${site.key}' && n < 8; n++) {
+      await _key(tester, LogicalKeyboardKey.arrowDown);
+    }
+    expect(_focus, 'source-row-${site.key}');
+    await _key(tester, LogicalKeyboardKey.contextMenu);
+    expect(_focus, 'source-action-启停');
+    // Both layers belong to later navigation, not to the pending write.
+    unawaited(f.router.push('/private-media'));
+    await _frames(tester);
+    final manager = tester.state(find.byType(PrivateConnectionsScreen));
+    writing.complete();
+    await _frames(tester);
+    expect(f.accounts.activeId, 'A');
+    expect(tester.state(find.byType(PrivateConnectionsScreen)), same(manager));
+    expect(find.byType(SourceManagePage, skipOffstage: false), findsNothing);
+    expect(_focus, 'private:add');
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(find.byKey(const ValueKey('source-site-sheet')), findsOneWidget);
+    expect(_focus, 'source-action-返回');
+    expect(find.text(site.name), findsNothing);
+    expect(find.text('停用此片源'), findsNothing);
+    expect(f.path, '/source');
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(f.path, '/private-media');
+    expect(f.router.canPop(), isFalse); // Deep link: no synthetic home entry.
+    expect(_focus, 'private:add');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('生产路由：公共 → A → B → 公共；同名 ID 不混合目录、搜索、收藏、记录和续看', (tester) async {
+    final f = _Fixture();
+    await f.mount(tester);
+    expect(find.byType(HomeScreen), findsOneWidget);
+    expect(find.text('动作片 1-0'), findsWidgets);
+    await f.go(tester, '/search', extra: {'keyword': '公共查询'});
+    expect(find.text('公共搜索结果'), findsOneWidget);
+    await f.go(tester, '/');
+
+    for (final id in ['A', 'B']) {
+      await f.pick(tester, id);
+      f.expectPrivate(id, '/');
+      expect(find.text('$id 的服务器续看'), findsOneWidget);
+      expect(find.text('$id 的目录'), findsOneWidget);
+      await f.go(tester, '/library');
+      f.expectPrivate(id, '/library');
+      await _key(tester, LogicalKeyboardKey.arrowDown);
+      final origin = FocusManager.instance.primaryFocus;
+      await _key(tester, LogicalKeyboardKey.select);
+      expect(find.text('$id 的影片'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await _frames(tester);
+      expect(f.path, '/library');
+      expect(FocusManager.instance.primaryFocus, same(origin));
+      await _key(tester, LogicalKeyboardKey.gameButtonB);
+      expect(_focus, 'nav-library');
+      await _key(tester, LogicalKeyboardKey.gameButtonB);
+      expect(f.path, '/');
+      f.expectPrivate(id, '/');
+
+      await f.go(tester, '/live');
+      f.expectPrivate(id, '/live');
+      expect(find.textContaining('暂不支持直播'), findsOneWidget);
+      expect(f.live.requests, isEmpty);
+      await f.go(tester, '/search', extra: {'keyword': '私有查询 $id'});
+      f.expectPrivate(id, '/search');
+      expect(find.text('$id 的搜索结果'), findsOneWidget);
+      expect(f.media[id]!.searches, ['私有查询 $id']);
+      expect(f.cms.searches, ['公共查询']);
+      expect(f.keywords.getAll(), ['公共查询', '公共旧搜索词']);
+      await f.go(tester, '/mine');
+      f.expectPrivate(id, '/mine');
+      for (final title in ['服务器续看', '收藏', '播放记录']) {
+        expect(find.text('$id 的$title'), findsOneWidget);
+      }
+      await f.go(tester, '/');
+    }
+    await f.pick(tester, null);
+    expect(find.byType(HomeScreen), findsOneWidget);
+    expect(find.text('首页片源：公共站点'), findsOneWidget);
+    expect(find.text('动作片 1-0'), findsWidgets);
+    await f.go(tester, '/mine');
+    expect(find.byType(MineScreen), findsOneWidget);
+    expect(find.text('公共观看记录'), findsWidgets);
+    expect(find.text('公共收藏'), findsOneWidget);
+    expect(find.textContaining('的服务器续看'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('私源冷启动与前后台恢复不启动公共服务；设置和管理可返回，切回公共后恢复同步与健康检查', (tester) async {
+    final f = _Fixture(active: 'A');
+    await f.mount(tester, app: true);
+    void expectDormant() {
+      final exists = f.container.exists;
+      expect(exists(sourceLibraryProvider), isFalse);
+      expect(exists(sourceHealthProvider), isFalse);
+      expect(exists(liveProvider), isFalse);
+      expect(exists(searchProvider), isFalse);
+      expect(exists(hotSearchProvider), isFalse);
+      expect(exists(cmsApiProvider), isFalse);
+      expect(f.storage.restores, 0);
+      expect(f.parser.syncs, 0);
+      expect(f.live.catalogTokens, isEmpty);
+      expect(f.checker.probes, isEmpty);
+    }
+
+    expectDormant();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(hours: 1));
+    await _key(tester, LogicalKeyboardKey.arrowUp);
+    for (final section in ['home', 'library', 'live', 'mine', 'search']) {
+      if (section != 'home') {
+        await _key(tester, LogicalKeyboardKey.arrowRight);
+        await _frames(tester); // 400ms 导航停留后，等两个分区交叉淡入淡出结束。
+      }
+      f.expectPrivate('A', section == 'home' ? '/' : '/$section');
+      expect(_focus, 'nav-$section');
+      await _key(tester, LogicalKeyboardKey.arrowDown);
+      expect(_focus, 'private-page-action');
+      await _key(tester, LogicalKeyboardKey.gameButtonB);
+      expect(_focus, 'nav-$section');
+      expectDormant();
+    }
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+    expect(_focus, 'nav-settings');
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(find.byType(SettingsScreen), findsOneWidget);
+    expect(find.byType(SourceManagePage), findsNothing);
+    expect(find.text('管理私人服务器'), findsOneWidget);
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+    final origin = FocusManager.instance.primaryFocus;
+    await _key(tester, LogicalKeyboardKey.select);
+    expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
+    expect(_focus, 'private:add');
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    expect(f.path, '/settings');
+    expect(FocusManager.instance.primaryFocus, same(origin));
+    expectDormant();
+    await _key(tester, LogicalKeyboardKey.select);
+    await tester.tap(find.text('家庭影院 B'));
+    await _frames(tester);
+    f.expectPrivate('B', '/');
+    expectDormant();
+    await f.pick(tester, null);
+    await tester.pump(const Duration(seconds: 3));
+    await _frames(tester);
+    expect(find.byType(HomeScreen), findsOneWidget);
+    expect(f.storage.restores, 1);
+    expect(f.parser.syncs, 1);
+    expect(f.live.catalogTokens, hasLength(1));
+    expect(f.checker.probes, [f.storage.catalog.config.sites.single.api]);
+    await f.pick(tester, 'A');
+    await tester.pump(const Duration(hours: 1));
+    await _frames(tester);
+    expect(f.parser.syncs, 1);
+    expect(f.live.catalogTokens, hasLength(1));
+    expect(f.checker.probes, hasLength(1));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('A 的迟到搜索不回填 B；私服出错不回退 CMS，重试仍请求原账号', (tester) async {
+    final f = _Fixture(active: 'A');
+    final pending = f.media['A']!.pendingSearch =
+        Completer<List<PrivateItem>>();
+    await f.mount(tester);
+    // The source write finishes after the user dismissed the picker and went
+    // to Search. A and B therefore use the *same mounted route* and keyword.
+    final writing = f.accounts.pendingSelection = Completer<void>();
+    await _key(tester, LogicalKeyboardKey.select);
+    await _key(tester, LogicalKeyboardKey.arrowDown);
+    expect(_focus, 'home-source-private-B');
+    await _key(tester, LogicalKeyboardKey.select);
+    await _key(tester, LogicalKeyboardKey.gameButtonB);
+    await f.go(tester, '/search', extra: {'keyword': '同一个检索词'});
+    expect(f.media['A']!.searches, ['同一个检索词']);
+    writing.complete();
+    await _frames(tester);
+    expect(f.path, '/search');
+    expect(find.text('B 的搜索结果'), findsOneWidget);
+    pending.complete([_item('A 的迟到结果')]);
+    await _frames(tester);
+    f.expectPrivate('B', '/search');
+    expect(find.text('B 的搜索结果'), findsOneWidget);
+    f.media['B']!.offline = true;
+    await f.go(tester, '/');
+    f.expectPrivate('B', '/');
+    expect(find.textContaining('无法加载'), findsOneWidget);
+    expect(find.text('重试同步'), findsOneWidget);
+    expect(f.cms.calls, isEmpty);
+    expect(f.cms.searches, isEmpty);
+    expect(f.storage.restores, 0);
+    f.media['B']!.offline = false;
+    await tester.tap(find.text('重试'));
+    await _frames(tester);
+    expect(find.text('B 的目录'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('公共首页请求尚未返回时切到私源，迟到片单不覆盖私源内容或舞台', (tester) async {
+    final f = _Fixture();
+    final gate = f.cms.gate = Completer<void>();
+    await f.mount(tester);
+    expect(f.cms.calls, isNotEmpty);
+    await f.pick(tester, 'A');
+    final count = f.cms.calls.length;
+    gate.complete();
+    await _frames(tester);
+    f.expectPrivate('A', '/');
+    expect(find.text('A 的目录'), findsOneWidget);
+    expect(find.text('动作片 1-0'), findsNothing);
+    expect(f.cms.calls.length, count);
+    expect(f.container.read(stageBackdropProvider).spec?.lookup, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('深链、旧入口和播放器鉴权走真实 redirect；仅当前连接可进入私有播放器', (tester) async {
+    final f = _Fixture(active: 'A');
+    await f.mount(tester, initial: '/detail');
+    f.expectPrivate('A', '/');
+    for (final path in [
+      '/aggregate-detail',
+      '/player',
+      '/category',
+      '/live/subscriptions',
+      '/detail',
+    ]) {
+      await f.go(tester, path);
+      expect(f.path, '/', reason: path);
+      f.expectPrivate('A', '/');
+    }
+    await f.go(tester, '/source');
+    expect(f.path, '/private-media');
+    expect(find.byType(PrivateConnectionsScreen), findsOneWidget);
+    for (final path in ['/favorites', '/history']) {
+      await f.go(tester, path);
+      f.expectPrivate('A', '/mine');
+      expect(find.text('A 的收藏'), findsOneWidget);
+      expect(find.text('A 的播放记录'), findsOneWidget);
+    }
+    final a = f.accounts.connections.first;
+    final movie = _item('A 的影片');
+    for (final extra in <Object?>[
+      null,
+      (connection: f.accounts.connections.last, item: movie),
+      (connection: PrivateConnection.fromMap(a.toMap()), item: movie),
+      (connection: a, item: _item('目录', kind: MediaKind.folder)),
+    ]) {
+      await f.go(tester, '/private-player', extra: extra);
+      expect(f.path, '/');
+      expect(find.byType(PrivatePlayerScreen), findsNothing);
+    }
+    expect(f.media['A']!.played, isEmpty);
+    expect(f.media['B']!.played, isEmpty);
+    unawaited(
+      f.router.push('/private-player', extra: (connection: a, item: movie)),
+    );
+    await _frames(tester);
+    expect(find.byType(PrivatePlayerScreen), findsOneWidget);
+    expect(f.media['A']!.played, ['A 的影片']);
+    await tester.binding.handlePopRoute();
+    await _frames(tester);
+    expect(f.path, '/');
+    expect(f.container.exists(cmsApiProvider), isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('公共模式仍可进入原有详情，不能用遗留私源播放参数进入私人播放器', (tester) async {
+    final f = _Fixture();
+    await f.mount(tester);
+    await f.go(
+      tester,
+      '/detail',
+      extra: {
+        'site': f.storage.catalog.config.sites.single,
+        'videoId': 'shared-id',
+      },
+    );
+    expect(find.byType(DetailScreen), findsOneWidget);
+    await f.go(
+      tester,
+      '/private-player',
+      extra: (connection: f.accounts.connections.first, item: _item('A 的影片')),
+    );
+    expect(f.path, '/');
+    expect(find.byType(HomeScreen), findsOneWidget);
+    expect(f.media['A']!.played, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('播放期间切换账号会撤下旧播放器，返回新账号首页', (tester) async {
+    final f = _Fixture(active: 'A');
+    await f.mount(tester);
+    unawaited(
+      f.router.push(
+        '/private-player',
+        extra: (connection: f.accounts.connections.first, item: _item('A 的影片')),
+      ),
+    );
+    await _frames(tester);
+    expect(find.byType(PrivatePlayerScreen), findsOneWidget);
+    await f.accounts.select('B');
+    f.container.read(privateSourceRevisionProvider.notifier).state++;
+    await _frames(tester);
+    expect(find.byType(PrivatePlayerScreen, skipOffstage: false), findsNothing);
+    f.expectPrivate('B', '/');
+    expect(f.media['B']!.played, isEmpty);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  test('真实 runtime 在同服切换时轮换 HTTP 鉴权，未解锁的旧凭证不能发出请求', () async {
+    // Widget tests install an HTTP-400 stub. Use actual loopback sockets in
+    // this non-widget test so assertions see the headers that reach the NAS.
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final paths = <String>[];
+      final authorizations = <String?>[];
+      server.listen((request) async {
+        paths.add(request.uri.path);
+        authorizations.add(request.headers.value('Authorization'));
+        request.response.write(jsonEncode({'Items': []}));
+        await request.response.close();
+      });
+      final accounts = _Accounts(
+        activeId: 'A',
+        base: Uri.parse('http://127.0.0.1:${server.port}/nas'),
+      );
+      final c = ProviderContainer(
+        overrides: [privateStoreProvider.overrideWithValue(accounts)],
+      );
+      addTearDown(c.dispose);
+      final a = accounts.connections.first, b = accounts.connections.last;
+      // Same ownership watch as StreamBoxApp; no override of either adapter.
+      final owner = c.listen(currentPrivateAdapterProvider, (_, _) {});
+      addTearDown(owner.close);
+      final aSession = c.read(privateAdapterProvider(a));
+      await aSession.browse(null);
+      expect(a.base.path, isEmpty);
+      expect(aSession.requestRoot.path, '/nas/');
+      expect(paths.single, '/nas/Users/user-A/Views');
+      expect(authorizations.single, contains('Token="test-token-A"'));
+      Future<void> select(String? id) async {
+        await accounts.select(id);
+        c.read(privateSourceRevisionProvider.notifier).state++;
+        await c.pump();
+      }
+
+      await select('B');
+      final vault = accounts.pendingSecret = Completer<String>();
+      final blocked = c.read(privateAdapterProvider(b)).search('不应发出');
+      expect(accounts.vaultReads.last, 'B');
+      await select(null);
+      final rejects = expectLater(blocked, throwsStateError);
+      vault.complete('retired-B');
+      await rejects;
+      expect(paths, hasLength(1));
+      accounts.pendingSecret = null;
+      await select('B');
+      await c.read(privateAdapterProvider(b)).search('正常请求');
+      expect(paths, hasLength(2));
+      expect(paths.last, '/nas/Users/user-B/Items');
+      expect(authorizations.last, contains('Token="test-token-B"'));
+      expect(authorizations.last, isNot(contains('test-token-A')));
+      expect(() => c.read(privateAdapterProvider(a)), throwsStateError);
+      // Artwork must use the decrypted account root too, not the wider
+      // display origin (shared by both accounts and other proxy mounts).
+      final outside = privateImageProvider((
+        connection: b,
+        url: b.base.resolve('/other/poster'),
+      ));
+      final observing = c.listen(outside, (_, _) {});
+      addTearDown(observing.close);
+      await expectLater(c.read(outside.future), throwsA(isA<HttpException>()));
+      expect(paths, isNot(contains('/other/poster')));
+      final inside = privateImageProvider((
+        connection: b,
+        url: b.base.resolve('/nas/poster'),
+      ));
+      final art = c.listen(inside, (_, _) {});
+      addTearDown(art.close);
+      expect(await c.read(inside.future), isNotEmpty);
+      expect(paths.last, '/nas/poster');
+      expect(authorizations.last, contains('Token="test-token-B"'));
+    }, _LoopbackHttp());
+  });
+}
+
+class _LoopbackHttp extends HttpOverrides {}

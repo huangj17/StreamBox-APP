@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage.xml"/>
+        <exclude domain="root" path="app_flutter/private_media_v1.hive"/>
+        <exclude domain="root" path="app_flutter/private_media_v1.hivec"/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
+        <exclude domain="sharedpref" path="FlutterSecureKeyStorage.xml"/>
+        <exclude domain="root" path="app_flutter/private_media_v1.hive"/>
+        <exclude domain="root" path="app_flutter/private_media_v1.hivec"/>
+    </device-transfer>
+</data-extraction-rules>

@@ -1,9 +1,13 @@
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/models/category.dart';
 import '../../data/models/episode.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
+import '../../data/private_media/models.dart';
+import '../../data/private_media/runtime.dart';
 import '../../features/detail/aggregate_detail_screen.dart';
 import '../../features/detail/detail_screen.dart';
 import '../../features/detail/providers/cross_site_provider.dart';
@@ -14,6 +18,9 @@ import '../../features/live/live_screen.dart';
 import '../../features/live/live_subscriptions_screen.dart';
 import '../../features/mine/mine_screen.dart';
 import '../../features/player/player_screen.dart';
+import '../../features/private_media/private_connections_screen.dart';
+import '../../features/private_media/private_player_screen.dart';
+import '../../features/private_media/private_section.dart';
 import '../../features/search/search_screen.dart';
 import '../../features/settings/settings_screen.dart';
 import '../../features/source/source_manage_page.dart';
@@ -28,6 +35,26 @@ import '../../ui/shell.dart';
 /// `context.push` 盖在外壳上面（没有导航）。
 GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
   initialLocation: initialLocation,
+  redirect: (context, state) {
+    // These pages require a public catalog/playlist as input. A restored or
+    // externally opened public detail URL must never load inside a NAS account.
+    if (!const {
+      '/detail',
+      '/aggregate-detail',
+      '/player',
+      '/category',
+      '/source',
+      '/live/subscriptions',
+    }.contains(state.uri.path)) {
+      return null;
+    }
+    final active = ProviderScope.containerOf(
+      context,
+      listen: false,
+    ).read(activePrivateConnectionProvider);
+    if (active == null) return null;
+    return state.uri.path == '/source' ? '/private-media' : '/';
+  },
   observers: [SbLaunchObserver()],
   routes: [
     ShellRoute(
@@ -40,26 +67,26 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
       routes: [
         GoRoute(
           path: '/',
-          pageBuilder: (_, state) => sbSectionPage(state, const HomeScreen()),
+          pageBuilder: (_, state) => _sourceSection(state, const HomeScreen()),
         ),
         GoRoute(
           path: '/library',
           pageBuilder: (_, state) =>
-              sbSectionPage(state, _library(state.extra)),
+              _sourceSection(state, _library(state.extra)),
         ),
         GoRoute(
           path: '/live',
-          pageBuilder: (_, state) => sbSectionPage(state, const LiveScreen()),
+          pageBuilder: (_, state) => _sourceSection(state, const LiveScreen()),
         ),
         GoRoute(
           path: '/mine',
-          pageBuilder: (_, state) => sbSectionPage(state, const MineScreen()),
+          pageBuilder: (_, state) => _sourceSection(state, const MineScreen()),
         ),
         GoRoute(
           path: '/search',
           pageBuilder: (_, state) {
             final extra = state.extra as Map<String, dynamic>?;
-            return sbSectionPage(
+            return _sourceSection(
               state,
               SearchScreen(
                 initialKeyword: extra?['keyword'] as String?,
@@ -74,6 +101,60 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
               sbSectionPage(state, const SettingsScreen()),
         ),
       ],
+    ),
+    GoRoute(
+      path: '/private-media',
+      pageBuilder: (_, state) =>
+          sbPage(state, const PrivateConnectionsScreen()),
+    ),
+    GoRoute(
+      path: '/private-player',
+      redirect: (context, state) {
+        final active = ProviderScope.containerOf(
+          context,
+          listen: false,
+        ).read(activePrivateConnectionProvider);
+        final target = state.extra;
+        if (target is! ({PrivateConnection connection, PrivateItem item}) ||
+            !identical(active, target.connection) ||
+            !target.item.playable) {
+          return '/';
+        }
+        return null;
+      },
+      pageBuilder: (_, state) {
+        final target =
+            state.extra as ({PrivateConnection connection, PrivateItem item});
+        return sbPage(
+          state,
+          Consumer(
+            builder: (context, ref, _) {
+              if (identical(
+                ref.watch(activePrivateConnectionProvider),
+                target.connection,
+              )) {
+                return PrivatePlayerScreen(
+                  connection: target.connection,
+                  item: target.item,
+                );
+              }
+              // A deleted/reauthenticated account must also revoke an already
+              // open decoder/relay, not just block future navigation to it.
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (context.mounted &&
+                    ModalRoute.isCurrentOf(context) == true &&
+                    !identical(
+                      ref.read(activePrivateConnectionProvider),
+                      target.connection,
+                    )) {
+                  context.go('/');
+                }
+              });
+              return const SizedBox.shrink();
+            },
+          ),
+        );
+      },
     ),
     GoRoute(
       path: '/live/subscriptions',
@@ -138,7 +219,7 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
     ),
     GoRoute(
       path: '/source',
-      pageBuilder: (context, state) => sbPage(state, const SourceManagePage()),
+      pageBuilder: (_, state) => sbPage(state, const _StandaloneSourceRoute()),
     ),
     // 旧入口：收藏和播放记录合并进「我的」
     GoRoute(path: '/favorites', redirect: (_, _) => '/mine'),
@@ -147,6 +228,55 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
 );
 
 final appRouter = buildAppRouter();
+
+/// redirect handles entry/deep links; the picker can also change the account
+/// while this route is already on the stack, including underneath another UI.
+class _StandaloneSourceRoute extends ConsumerWidget {
+  const _StandaloneSourceRoute();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    if (ref.watch(activePrivateConnectionProvider) == null) {
+      return const SourceManagePage();
+    }
+
+    final route = ModalRoute.of(context)!;
+    if (route.isCurrent) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted || !route.isCurrent) return;
+        final router = GoRouter.of(context);
+        if (router.state.matchedLocation == '/source' &&
+            ref.read(activePrivateConnectionProvider) != null) {
+          router.pushReplacement('/private-media');
+        }
+      });
+    }
+    // Drop public controls immediately; ModalRoute notifies us when a covering
+    // page or pageless sheet closes. Only ever replace our own stack entry.
+    return const SizedBox.shrink();
+  }
+}
+
+/// Keep navigation/focus infrastructure, not public catalog widgets or their
+/// providers, when switching sources. Existing public URLs remain unchanged.
+Page<void> _sourceSection(GoRouterState state, Widget publicPage) =>
+    sbSectionPage(
+      state,
+      Consumer(
+        builder: (_, ref, _) {
+          final c = ref.watch(activePrivateConnectionProvider);
+          if (c == null) return publicPage;
+          final extra = state.extra;
+          return PrivateSection(
+            key: ObjectKey(c),
+            connection: c,
+            path: state.uri.path,
+            initialKeyword: extra is Map ? extra['keyword'] as String? : null,
+            voiceRequest: extra is Map ? extra['voice'] as int? : null,
+          );
+        },
+      ),
+    );
 
 /// 首页「查看全部」带着分类和站点进片库：`extra: {'category': Category, 'site': Site}`
 LibraryScreen _library(Object? extra) {

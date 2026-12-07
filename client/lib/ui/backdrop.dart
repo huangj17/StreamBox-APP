@@ -223,10 +223,15 @@ class _StageBackdropState extends ConsumerState<StageBackdrop>
   );
   int _resolveGen = 0;
   String _blurKey = '';
+  bool _loadedInitial = false;
 
   @override
-  void initState() {
-    super.initState();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Returning from a private source can mount the stage with an existing
+    // backdrop. Even the no-image path reads the inherited appearance.
+    if (_loadedInitial) return;
+    _loadedInitial = true;
     final s = ref.read(stageBackdropProvider);
     if (s.spec != null) _load(s.spec!, instant: true);
   }

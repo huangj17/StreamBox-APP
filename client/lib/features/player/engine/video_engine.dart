@@ -59,6 +59,9 @@ abstract class VideoEngine {
   Stream<Duration> get bufferedStream;
 
   Stream<bool> get playingStream;
+
+  /// Decoder-confirmed end of file; unlike `playing == false`, not buffering.
+  Stream<bool> get completedStream;
   Stream<String> get errorStream;
 
   /// HLS 多码率列表。空列表表示无多码率或嗅探失败。

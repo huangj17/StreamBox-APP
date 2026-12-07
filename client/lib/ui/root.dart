@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../data/private_media/runtime.dart';
 import 'appearance.dart';
 import 'backdrop.dart';
 import 'design_canvas.dart';
@@ -48,7 +49,7 @@ class SbRoot extends ConsumerStatefulWidget {
     '/' => BackdropMode.crisp,
     '/live' => BackdropMode.crisp,
     '/detail' || '/aggregate-detail' => BackdropMode.crisp,
-    '/player' => BackdropMode.none,
+    '/player' || '/private-player' => BackdropMode.none,
     _ => BackdropMode.soft,
   };
 
@@ -58,6 +59,8 @@ class SbRoot extends ConsumerStatefulWidget {
 
 class _SbRootState extends ConsumerState<SbRoot> {
   final _blur = StageBlur();
+  // Lite glass must not sample a cached public backdrop while browsing a NAS.
+  final _privateBlur = StageBlur();
   LogicalKeyboardKey? _backDown;
 
   @override
@@ -80,6 +83,7 @@ class _SbRootState extends ConsumerState<SbRoot> {
   void dispose() {
     widget.router?.routerDelegate.removeListener(_onRoute);
     _blur.dispose();
+    _privateBlur.dispose();
     super.dispose();
   }
 
@@ -211,6 +215,7 @@ class _SbRootState extends ConsumerState<SbRoot> {
   @override
   Widget build(BuildContext context) {
     final look = ref.watch(appearanceProvider);
+    final privateSource = ref.watch(activePrivateConnectionProvider) != null;
     final reduce =
         look.reduceMotion ||
         (MediaQuery.maybeDisableAnimationsOf(context) ?? false);
@@ -219,7 +224,7 @@ class _SbRootState extends ConsumerState<SbRoot> {
       tier: look.tier,
       reduceMotion: reduce,
       child: StageBlurScope(
-        blur: _blur,
+        blur: privateSource ? _privateBlur : _blur,
         child: DesignCanvas(
           mobile: widget.mobile,
           child: Actions(
@@ -240,7 +245,8 @@ class _SbRootState extends ConsumerState<SbRoot> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      RepaintBoundary(child: StageBackdrop(blur: _blur)),
+                      if (!privateSource)
+                        RepaintBoundary(child: StageBackdrop(blur: _blur)),
                       widget.child,
                       const SbLaunchLayer(),
                       const SbToastHost(),

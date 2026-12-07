@@ -1276,6 +1276,8 @@ class _Engine implements VideoEngine {
   @override
   Stream<bool> get playingStream => playing.stream;
   @override
+  Stream<bool> get completedStream => const Stream.empty();
+  @override
   Stream<Duration> get bufferedStream => const Stream.empty();
   @override
   Stream<String> get errorStream => errors.stream;

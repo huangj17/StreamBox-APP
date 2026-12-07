@@ -4,9 +4,9 @@ import 'package:flutter/widgets.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
-import '../../../core/network/url_policy.dart';
 import '../player_buffering.dart';
 import 'media_kit_subtitles.dart';
+import 'playback_target.dart';
 import 'video_engine.dart';
 
 /// 桌面端播放引擎：基于 media_kit / libmpv
@@ -15,6 +15,7 @@ import 'video_engine.dart';
 /// 现在 `vo` 固定为 `gpu`，硬解由 libmpv 属性 `hwdec` 控制。
 class MediaKitEngine implements VideoEngine {
   final bool hardwareDecode;
+  final PlaybackTarget target;
 
   late final Player _player;
   late final VideoController _controller;
@@ -58,7 +59,10 @@ class MediaKitEngine implements VideoEngine {
   // 画质 id → 原始 VideoTrack（setVideoTrack 需要原始对象）
   final Map<String, VideoTrack> _trackById = {};
 
-  MediaKitEngine({required this.hardwareDecode}) {
+  MediaKitEngine({
+    required this.hardwareDecode,
+    this.target = const PlaybackTarget.public(),
+  }) {
     _player = Player(
       // bufferSize 对应 libmpv 的 demuxer-max-bytes/back-bytes，必须构造时传入
       // （后置 setProperty 对已开流不生效）。默认 32 MiB 对 HLS 多码率偏小。
@@ -140,7 +144,7 @@ class MediaKitEngine implements VideoEngine {
     _bufferedSub = _player.stream.buffer.listen(_onBuffer);
     _playSub = _player.stream.playing.distinct().listen(_playingCtrl.add);
     _errSub = _player.stream.error.listen((e) {
-      if (e.isNotEmpty) _errorCtrl.add(e);
+      if (e.isNotEmpty) _errorCtrl.add(target.errorMessage(e));
     });
 
     _tracksSub = _player.stream.tracks.listen((tracks) {
@@ -249,6 +253,9 @@ class MediaKitEngine implements VideoEngine {
   Stream<bool> get playingStream => _playingCtrl.stream;
 
   @override
+  Stream<bool> get completedStream => _player.stream.completed;
+
+  @override
   Stream<String> get errorStream => _errorCtrl.stream;
 
   @override
@@ -259,8 +266,13 @@ class MediaKitEngine implements VideoEngine {
 
   @override
   Future<void> open(String url, {Map<String, String>? headers}) {
-    final validated = UrlPolicy.requirePlaybackUrl(url);
-    return _player.open(Media(validated.toString(), httpHeaders: headers));
+    final validated = target.require(url, headers: headers);
+    return _player.open(
+      Media(
+        validated.toString(),
+        httpHeaders: target.isPrivate ? null : headers,
+      ),
+    );
   }
 
   @override

@@ -22,6 +22,8 @@
         android:name="${applicationName}"
         android:icon="@drawable/streambox_icon"
         android:banner="@drawable/streambox_banner"
+        android:fullBackupContent="@xml/private_media_backup"
+        android:dataExtractionRules="@xml/private_media_extraction"
         android:usesCleartextTraffic="true"
         android:networkSecurityConfig="@xml/network_security_config">
         <receiver

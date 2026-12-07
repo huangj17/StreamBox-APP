@@ -5,8 +5,8 @@ import 'package:flutter/widgets.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../../core/network/bounded_response.dart';
-import '../../../core/network/url_policy.dart';
 import '../player_buffering.dart';
+import 'playback_target.dart';
 import 'video_engine.dart';
 
 /// 移动/TV 端播放引擎：基于 video_player
@@ -20,6 +20,9 @@ import 'video_engine.dart';
 /// video_player 没有轨道选择 API，手动切画质通过 reopen sub-playlist URL
 /// 实现（保留播放位置 + 播放状态）。
 class NativeEngine implements VideoEngine {
+  NativeEngine({this.target = const PlaybackTarget.public()});
+
+  final PlaybackTarget target;
   VideoPlayerController? _controller;
   Timer? _posTimer;
   // ExoPlayer/AVPlayer 有内部重试机制，瞬态错误（网络抖动、HLS master 首次
@@ -42,6 +45,7 @@ class NativeEngine implements VideoEngine {
 
   // 去重 emit 的上一次值
   bool? _lastPlaying;
+  bool? _lastCompleted;
   bool? _lastBuffering;
   Duration? _lastPosition;
   Duration? _lastDuration;
@@ -54,6 +58,7 @@ class NativeEngine implements VideoEngine {
   final _bufferingCtrl = StreamController<bool>.broadcast();
   final _bufferedCtrl = StreamController<Duration>.broadcast();
   final _playingCtrl = StreamController<bool>.broadcast();
+  final _completedCtrl = StreamController<bool>.broadcast();
   final _errorCtrl = StreamController<String>.broadcast();
   final _qualitiesCtrl = StreamController<List<VideoQuality>>.broadcast();
   final _currentQualityCtrl = StreamController<VideoQuality>.broadcast();
@@ -77,6 +82,9 @@ class NativeEngine implements VideoEngine {
   Stream<bool> get playingStream => _playingCtrl.stream;
 
   @override
+  Stream<bool> get completedStream => _completedCtrl.stream;
+
+  @override
   Stream<String> get errorStream => _errorCtrl.stream;
 
   @override
@@ -87,7 +95,7 @@ class NativeEngine implements VideoEngine {
 
   @override
   Future<void> open(String url, {Map<String, String>? headers}) async {
-    url = UrlPolicy.requirePlaybackUrl(url).toString();
+    url = target.require(url, headers: headers).toString();
     final generation = ++_openGeneration;
     _masterUrl = url;
     _masterHeaders = Map.unmodifiable(headers ?? const {});
@@ -98,7 +106,9 @@ class NativeEngine implements VideoEngine {
     _currentQualityCtrl.add(const VideoQuality.auto());
 
     // 异步嗅探 HLS 画质列表（不阻塞播放）
-    unawaited(_probeQualities(url, generation, _masterHeaders));
+    if (!target.isPrivate) {
+      unawaited(_probeQualities(url, generation, _masterHeaders));
+    }
 
     await _openUrl(url, generation: generation, headers: _masterHeaders);
   }
@@ -116,7 +126,9 @@ class NativeEngine implements VideoEngine {
     _bufferingCtrl.add(true);
 
     final controller = VideoPlayerController.networkUrl(
-      Uri.parse(url),
+      // Disposing the previous controller may have yielded while the private
+      // session was revoked. Recheck at the actual decoder boundary.
+      target.isPrivate ? target.require(url, headers: headers) : Uri.parse(url),
       httpHeaders: headers,
     );
     _controller = controller;
@@ -135,7 +147,7 @@ class NativeEngine implements VideoEngine {
       if (!_disposed &&
           generation == _openGeneration &&
           identical(_controller, controller)) {
-        _errorCtrl.add(e.toString());
+        _errorCtrl.add(target.errorMessage(e.toString()));
       }
       return;
     }
@@ -180,7 +192,7 @@ class NativeEngine implements VideoEngine {
       }
     } catch (e) {
       if (!_disposed && generation == _openGeneration) {
-        _errorCtrl.add(e.toString());
+        _errorCtrl.add(target.errorMessage(e.toString()));
       }
     }
   }
@@ -202,7 +214,7 @@ class NativeEngine implements VideoEngine {
         // 首帧已渲染，也不应被用来吞掉真实错误。
         if (now.hasError && now.errorDescription == msg) {
           _lastError = msg;
-          _errorCtrl.add(msg);
+          _errorCtrl.add(target.errorMessage(msg));
         }
       });
       return;
@@ -220,6 +232,14 @@ class NativeEngine implements VideoEngine {
     if (d > Duration.zero && d != _lastDuration) {
       _lastDuration = d;
       _durationCtrl.add(d);
+    }
+    // video_player also computes isCompleted as position == duration on
+    // position updates. Initial 0/0 while the length is unknown isn't EOF.
+    if (v.isInitialized &&
+        d > Duration.zero &&
+        v.isCompleted != _lastCompleted) {
+      _lastCompleted = v.isCompleted;
+      _completedCtrl.add(v.isCompleted);
     }
     // 只展示包含当前播放位置的连续缓冲段，避免 seek 后把离散区间之间的
     // 空洞误画成已缓存。
@@ -256,6 +276,7 @@ class NativeEngine implements VideoEngine {
 
   void _resetCachedState() {
     _lastPlaying = null;
+    _lastCompleted = null;
     _lastBuffering = null;
     _lastPosition = null;
     _lastDuration = null;
@@ -439,7 +460,7 @@ class NativeEngine implements VideoEngine {
 
   @override
   Future<void> setQuality(VideoQuality q) async {
-    if (q.id == _currentQuality.id) return;
+    if (target.isPrivate || q.id == _currentQuality.id) return;
     // 保存当前位置 + 播放状态
     final pos = _controller?.value.position ?? Duration.zero;
     final targetUrl = q.isAuto
@@ -496,6 +517,7 @@ class NativeEngine implements VideoEngine {
     await _bufferingCtrl.close();
     await _bufferedCtrl.close();
     await _playingCtrl.close();
+    await _completedCtrl.close();
     await _errorCtrl.close();
     await _qualitiesCtrl.close();
     await _currentQualityCtrl.close();
