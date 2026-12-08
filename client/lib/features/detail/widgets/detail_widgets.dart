@@ -7,428 +7,96 @@ import '../../../ui/cards.dart';
 import '../../../ui/controls.dart';
 import '../../../ui/design_canvas.dart';
 import '../../../ui/glass.dart';
-import '../../../ui/layout.dart';
 import '../../../ui/tokens.dart';
 import '../../../widgets/tv_focus.dart';
+import '../../shared/title_page.dart';
 
-/// 详情页的展示组件（对应原型 `.d-left` `.d-panel` `.src-row` `.ep` 等）。
-/// 只负责外观，状态和按键逻辑在 `detail_screen.dart`。
+/// 详情页的展示组件：收藏、片源按钮，选集卡片，换源面板里的行，加载骨架。
+/// 只负责外观，状态和按键逻辑在 `detail_screen.dart`；页面骨架（主推区、
+/// 一行行的分区）在 `features/shared/title_page.dart`，和私人服务器共用。
 
 /// 选集每段 30 集
 const kEpisodeRange = 30;
 
-/// 剧集行高 78 + 行距 6（`.eps { gap: 6px }`）
-const kEpisodeExtent = 84.0;
-
-/// 简介文字颜色 rgba(244,247,251,.84)
-const _descColor = Color(0xD6F4F7FB);
-
-/// 左侧信息栏要显示的内容
-@immutable
-class DetailInfo {
-  const DetailInfo({
-    required this.title,
-    required this.kind,
-    required this.series,
-    this.region,
-    this.score,
-    this.year,
-    this.genre,
-    this.extra,
-    this.pill,
-    this.description,
-    this.director,
-    this.actor,
-  });
-
-  final String title;
-
-  /// 「国产剧」「电影」
-  final String kind;
-  final bool series;
-  final String? region;
-  final String? score;
-  final String? year;
-  final String? genre;
-
-  /// 「全 36 集」「更新至 20 集」「HD」
-  final String? extra;
-
-  /// 画质标签「1080P」
-  final String? pill;
-  final String? description;
-  final String? director;
-  final String? actor;
-}
-
-/// 左侧信息栏：类型、片名、元信息、简介（最多 4 行）、导演和主演各一行
-class DetailInfoColumn extends StatelessWidget {
-  const DetailInfoColumn({super.key, required this.info, this.compact = false});
-
-  final DetailInfo info;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final i = info;
-    final titleStyle = SbText.detailTitle.copyWith(
-      fontSize: compact ? 76 : 120,
-      letterSpacing: compact ? -2.4 : -4.8,
-      shadows: const [
-        Shadow(color: Color(0x66000000), offset: Offset(0, 8), blurRadius: 40),
-      ],
-    );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        SizedBox(
-          height: 30,
-          child: Row(
-            children: [
-              Icon(
-                i.series
-                    ? Icons.format_list_bulleted_rounded
-                    : Icons.play_circle_outline_rounded,
-                size: 26,
-                color: SbColors.text2,
-              ),
-              const SizedBox(width: 14),
-              Flexible(
-                child: Text(
-                  [i.kind, if (i.region != null) i.region!].join('   '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: SbText.meta.copyWith(fontSize: 24),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        SbFitTitle(i.title, style: titleStyle, minSize: compact ? 52 : 80),
-        const SizedBox(height: 22),
-        DetailMetaRow(info: i),
-        if (i.description != null) ...[
-          SizedBox(height: compact ? 22 : 28),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 780),
-            child: Text(
-              i.description!,
-              maxLines: compact ? 5 : 4,
-              overflow: TextOverflow.ellipsis,
-              style: SbText.body.copyWith(
-                fontSize: 25,
-                height: 1.7,
-                color: _descColor,
-              ),
-            ),
-          ),
-        ],
-        if (i.director != null || i.actor != null) ...[
-          const SizedBox(height: 20),
-          if (i.director != null) _CrewLine(label: '导演', value: i.director!),
-          if (i.actor != null) _CrewLine(label: '主演', value: i.actor!),
-        ],
-      ],
-    );
-  }
-}
-
-class _CrewLine extends StatelessWidget {
-  const _CrewLine({required this.label, required this.value});
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) => ConstrainedBox(
-    constraints: const BoxConstraints(maxWidth: 780),
-    child: Text.rich(
-      TextSpan(
-        children: [
-          TextSpan(
-            text: '$label  ',
-            style: const TextStyle(
-              color: SbColors.text,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          TextSpan(text: value),
-        ],
-      ),
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: SbText.meta.copyWith(fontSize: 24, height: 1.7),
-    ),
-  );
-}
-
-/// 元信息（`.meta`）：评分、年份、类型、集数、画质标签
-class DetailMetaRow extends StatelessWidget {
-  const DetailMetaRow({super.key, required this.info});
-  final DetailInfo info;
-
-  @override
-  Widget build(BuildContext context) {
-    final i = info;
-    final items = <Widget>[
-      if (i.score != null)
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            const Icon(Icons.star_rounded, size: 26, color: SbColors.text),
-            const SizedBox(width: 6),
-            Text(
-              i.score!,
-              style: SbText.label.copyWith(fontSize: 26, height: 1.2),
-            ),
-          ],
-        ),
-      if (i.year != null) Text(i.year!, style: SbText.meta),
-      if (i.genre != null)
-        Flexible(
-          child: Text(
-            i.genre!,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: SbText.meta,
-          ),
-        ),
-      if (i.extra != null)
-        Flexible(
-          child: Text(
-            i.extra!,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: SbText.meta,
-          ),
-        ),
-      if (i.pill != null)
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(color: const Color(0x66FFFFFF), width: 1.5),
-          ),
-          child: Text(
-            i.pill!,
-            style: SbText.tiny.copyWith(
-              fontSize: 20,
-              color: SbColors.text,
-              height: 1.2,
-            ),
-          ),
-        ),
-    ];
-    final row = <Widget>[];
-    for (var k = 0; k < items.length; k++) {
-      if (k > 0) row.add(const SizedBox(width: 22));
-      row.add(items[k]);
-    }
-    return SizedBox(height: 36, child: Row(children: row));
-  }
-}
-
-/// 片源行（`.src-row`）：84 高，左边「片源 / 站点名」，右边状态点、说明和箭头
-class DetailSourceRow extends StatelessWidget {
-  const DetailSourceRow({
+/// 选集卡片（公共片源没有分集剧照）：集名最多两行，下面一行是「正在看 ·
+/// 剩 21 分钟」「不可播放」和进度条
+class DetailEpisodeCard extends StatelessWidget {
+  const DetailEpisodeCard({
     super.key,
-    required this.value,
-    required this.status,
+    required this.name,
     required this.focusNode,
     required this.onPressed,
-    this.label = '片源',
-    this.tone = SbDotTone.ok,
-    this.pulse = false,
-    this.chevron = true,
-    this.onKeyEvent,
-    this.ensureVisible = false,
-  });
-
-  final String label;
-  final String value;
-  final String status;
-  final SbDotTone tone;
-  final bool pulse;
-  final bool chevron;
-  final FocusNode focusNode;
-  final VoidCallback onPressed;
-  final KeyEventResult Function(FocusNode, KeyEvent)? onKeyEvent;
-  final bool ensureVisible;
-
-  @override
-  Widget build(BuildContext context) {
-    return SbFocusRow(
-      focusNode: focusNode,
-      height: 84,
-      radius: 26,
-      padding: const EdgeInsets.symmetric(horizontal: 24),
-      background: SbColors.faint,
-      onPressed: onPressed,
-      onKeyEvent: onKeyEvent,
-      ensureVisible: ensureVisible,
-      builder: (context, f) => Row(
-        children: [
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  label,
-                  style: SbText.sub.copyWith(
-                    color: f ? SbColors.ink2 : SbColors.text3,
-                    height: 1.25,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  value,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: SbText.label.copyWith(
-                    fontSize: 23,
-                    height: 1.25,
-                    color: f ? SbColors.ink : SbColors.text,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 16),
-          SbDot(tone: tone, pulse: pulse),
-          const SizedBox(width: 10),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 240),
-            child: Text(
-              status,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: SbText.sub.copyWith(
-                color: f ? SbColors.ink2 : SbColors.text2,
-              ),
-            ),
-          ),
-          if (chevron) ...[
-            const SizedBox(width: 6),
-            Icon(
-              Icons.chevron_right_rounded,
-              size: 30,
-              color: f ? SbColors.ink2 : SbColors.text2,
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-/// 选集标题（`.d-panel h3`）：「选集」+ 右侧「共 36 集」
-class DetailSectionTitle extends StatelessWidget {
-  const DetailSectionTitle({super.key, required this.title, this.note});
-  final String title;
-  final String? note;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 4),
-    child: Row(
-      children: [
-        Text(title, style: SbText.label.copyWith(fontSize: 22, height: 1.2)),
-        const Spacer(),
-        if (note != null) Text(note!, style: SbText.sub.copyWith(height: 1.2)),
-      ],
-    ),
-  );
-}
-
-/// 剧集行（`.ep`）：序号 / 正在看的波形、集名、进度、右侧说明
-class DetailEpisodeRow extends StatelessWidget {
-  const DetailEpisodeRow({
-    super.key,
-    required this.number,
-    required this.name,
-    required this.onPressed,
+    this.onLongPress,
     this.current = false,
     this.progress,
-    this.trailing,
+    this.note,
     this.disabled = false,
-    this.focusNode,
-    this.debugLabel,
-    this.onLongPress,
-    this.onPlay,
-    this.onFocusChange,
-    this.onKeyEvent,
-    this.reveal = true,
   });
 
-  final int number;
   final String name;
+  final FocusNode focusNode;
+  final VoidCallback onPressed;
+  final VoidCallback? onLongPress;
+
+  /// 正在看的那一集（前面画跳动的竖条）
   final bool current;
 
   /// 0–1；null 不显示进度条（没看过）
   final double? progress;
-  final String? trailing;
+  final String? note;
   final bool disabled;
-  final FocusNode? focusNode;
-  final String? debugLabel;
-  final VoidCallback onPressed;
-  final VoidCallback? onLongPress;
-  final VoidCallback? onPlay;
-  final ValueChanged<bool>? onFocusChange;
-  final KeyEventResult Function(FocusNode, KeyEvent)? onKeyEvent;
 
-  /// 在自己的滚动列表里：最小滚动（上 10 / 下 110），不滚到正中
-  final bool reveal;
+  static const width = 300.0;
+  static const height = 140.0;
+  static const gap = 20.0;
 
   @override
-  Widget build(BuildContext context) {
-    final row = SbFocusRow(
+  Widget build(BuildContext context) => SizedBox(
+    width: width,
+    child: SbFocusRow(
       focusNode: focusNode,
-      debugLabel: debugLabel,
-      height: 78,
-      radius: 24,
-      padding: const EdgeInsets.symmetric(horizontal: 22),
+      height: height,
+      radius: 26,
+      scale: 1.06,
+      padding: const EdgeInsets.fromLTRB(26, 20, 26, 18),
+      background: const Color(0x14FFFFFF),
       disabled: disabled,
+      ensureVisible: false,
       onPressed: onPressed,
+      onPlay: onPressed,
       onLongPress: onLongPress,
-      onPlay: onPlay,
-      onFocusChange: onFocusChange,
-      onKeyEvent: onKeyEvent,
-      ensureVisible: !reveal,
       builder: (context, f) {
         final fg = f ? SbColors.ink : SbColors.text;
         final weak = f ? SbColors.ink3 : SbColors.text3;
-        return Row(
+        // 两行集名 2 × 32.5 + 下面一行 27.3 = 92.3，内边距 38，[height] 留了余量
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            SizedBox(
-              width: 44,
-              child: current
-                  ? DetailEqBars(color: fg)
-                  : Text(
-                      number.toString().padLeft(2, '0'),
-                      style: SbText.label.copyWith(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        color: weak,
-                      ),
-                    ),
+            titleCardText(
+              name,
+              SbText.label.copyWith(fontSize: 25, color: fg),
+              height: 1.3,
+              maxLines: 2,
             ),
-            const SizedBox(width: 20),
-            Expanded(
+            const Spacer(),
+            SizedBox(
+              height: 28,
               child: Row(
                 children: [
-                  Flexible(
-                    child: Text(
-                      name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: SbText.label.copyWith(fontSize: 23, color: fg),
-                    ),
+                  if (current) ...[
+                    DetailEqBars(color: fg),
+                    const SizedBox(width: 6),
+                  ],
+                  Expanded(
+                    child: note == null
+                        ? const SizedBox.shrink()
+                        : titleCardText(
+                            note!,
+                            SbText.sub.copyWith(fontSize: 21, color: weak),
+                          ),
                   ),
                   if (progress != null) ...[
-                    const SizedBox(width: 20),
+                    const SizedBox(width: 12),
                     SizedBox(
                       width: 64,
                       child: SbProgressBar(
@@ -443,21 +111,104 @@ class DetailEpisodeRow extends StatelessWidget {
                 ],
               ),
             ),
-            if (trailing != null) ...[
-              const SizedBox(width: 16),
-              Text(
-                trailing!,
-                maxLines: 1,
-                style: SbText.sub.copyWith(color: weak),
-              ),
-            ],
           ],
         );
       },
-    );
-    if (!reveal) return row;
-    return SbRevealOnFocus(padStart: 10, padEnd: 110, child: row);
-  }
+    ),
+  );
+}
+
+/// 主推区的「片源」按钮：玻璃胶囊，站点名（和线路）、状态点、说明，按下打开
+/// 换源面板
+class DetailSourceButton extends StatelessWidget {
+  const DetailSourceButton({
+    super.key,
+    required this.value,
+    required this.status,
+    required this.focusNode,
+    required this.onPressed,
+    this.tone = SbDotTone.ok,
+    this.pulse = false,
+    this.chevron = true,
+  });
+
+  /// 「非凡资源 · 线路 2」
+  final String value;
+
+  /// 「514 ms · 13 个站点」「正在检查 4/13」
+  final String status;
+  final SbDotTone tone;
+  final bool pulse;
+  final bool chevron;
+  final FocusNode focusNode;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => TvFocusable(
+    focusNode: focusNode,
+    onActivate: onPressed,
+    ensureVisibleOnFocus: false,
+    builder: (context, focused) {
+      final fg = focused ? SbColors.ink : SbColors.text;
+      return SbFocusScale(
+        focused: focused,
+        scale: 1.07,
+        child: Glass(
+          height: SbSize.button,
+          radius: SbSize.button / 2,
+          lit: focused,
+          padding: const EdgeInsets.symmetric(horizontal: 32),
+          child: Center(
+            widthFactor: 1,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.alt_route_rounded, size: 28, color: fg),
+                const SizedBox(width: 14),
+                // 手机上放不下时站点名和说明一起缩（站点名多留一些）
+                Flexible(
+                  flex: 2,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 360),
+                    child: Text(
+                      value,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: SbText.button.copyWith(color: fg),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                SbDot(tone: tone, pulse: pulse),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 320),
+                    child: Text(
+                      status,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: SbText.sub.copyWith(
+                        color: focused ? SbColors.ink2 : SbColors.text2,
+                      ),
+                    ),
+                  ),
+                ),
+                if (chevron) ...[
+                  const SizedBox(width: 4),
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 30,
+                    color: focused ? SbColors.ink2 : SbColors.text2,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 /// 正在看的那一集：三根跳动的竖条（`.eq`）。只在「完整」档动，其他档位
@@ -586,6 +337,7 @@ class _DetailFavButtonState extends State<DetailFavButton> {
             over: widget.over,
             padding: const EdgeInsets.symmetric(horizontal: 30),
             child: Center(
+              widthFactor: 1,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -770,18 +522,7 @@ class DetailSheetLabel extends StatelessWidget {
   );
 }
 
-/// 骨架块
-class _Bone extends StatelessWidget {
-  const _Bone(this.width, this.height);
-  final double width;
-  final double height;
-
-  @override
-  Widget build(BuildContext context) =>
-      SbSkeletonCard(width: width, height: height);
-}
-
-/// 加载中的骨架：和正式页面同样的版式
+/// 加载中的骨架：和正式页面同样的版式（主推区左下角的片名、简介、按钮）
 class DetailSkeleton extends StatelessWidget {
   const DetailSkeleton({super.key, this.compact = false, this.note});
 
@@ -792,93 +533,50 @@ class DetailSkeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final noteText = note == null
-        ? null
-        : Text(note!, style: SbText.sub.copyWith(color: SbColors.text2));
+    final pad = compact ? 48.0 : SbSize.gutter;
+    final screen = context.design.size.height;
+    final hero = TitleHero.heightOf(context);
     final info = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        const _Bone(220, 30),
+        const SbSkeletonCard(width: 220, height: 30),
         const SizedBox(height: 18),
-        _Bone(compact ? 420 : 680, compact ? 76 : 110),
+        SbSkeletonCard(width: compact ? 420 : 680, height: compact ? 76 : 110),
         const SizedBox(height: 26),
-        const _Bone(420, 30),
-        const SizedBox(height: 32),
-        for (var k = 0; k < 4; k++) ...[
-          _Bone(k == 3 ? 460 : (compact ? 560 : 760), 26),
-          const SizedBox(height: 16),
+        const SbSkeletonCard(width: 420, height: 34),
+        const SizedBox(height: 28),
+        for (var k = 0; k < 3; k++) ...[
+          SbSkeletonCard(
+            width: k == 2 ? 460 : (compact ? 560 : 900),
+            height: 26,
+          ),
+          const SizedBox(height: 14),
         ],
-        if (noteText != null) ...[const SizedBox(height: 18), noteText],
-      ],
-    );
-    final panel = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const _Bone(568, 72),
-        const SizedBox(height: 16),
-        const Row(
+        const SizedBox(height: 20),
+        Wrap(
+          spacing: 18,
+          runSpacing: 18,
           children: [
-            Expanded(child: _Bone(276, 72)),
-            SizedBox(width: 16),
-            Expanded(child: _Bone(276, 72)),
+            SbSkeletonCard(width: compact ? 300 : 360, height: SbSize.button),
+            const SbSkeletonCard(width: 190, height: SbSize.button),
+            if (!compact)
+              const SbSkeletonCard(width: 300, height: SbSize.button),
           ],
         ),
-        const SizedBox(height: 26),
-        const _Bone(568, 84),
-        const SizedBox(height: 34),
-        const Align(alignment: Alignment.centerLeft, child: _Bone(120, 26)),
-        const SizedBox(height: 22),
-        for (var k = 0; k < 5; k++) ...[
-          const _Bone(568, 72),
-          const SizedBox(height: 12),
+        if (note != null) ...[
+          const SizedBox(height: 22),
+          Text(note!, style: SbText.sub.copyWith(color: SbColors.text2)),
         ],
       ],
     );
-    if (compact) {
-      return SingleChildScrollView(
-        physics: const NeverScrollableScrollPhysics(),
-        padding: EdgeInsets.fromLTRB(
-          48,
-          math.max(60, context.sbStatusBar + 24),
-          48,
-          60,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            info,
-            const SizedBox(height: 36),
-            Glass(
-              radius: 40,
-              dark: true,
-              padding: const EdgeInsets.all(28),
-              child: panel,
-            ),
-          ],
-        ),
-      );
-    }
     return Stack(
       children: [
-        Positioned(left: 120, top: 168, width: 900, child: info),
         Positioned(
-          right: 96,
-          top: 60,
-          bottom: 60,
-          width: 640,
-          child: Glass(
-            radius: 48,
-            dark: true,
-            padding: const EdgeInsets.fromLTRB(36, 40, 36, 0),
-            child: ClipRect(
-              child: OverflowBox(
-                alignment: Alignment.topCenter,
-                maxHeight: double.infinity,
-                child: panel,
-              ),
-            ),
-          ),
+          left: pad,
+          right: pad,
+          bottom: math.max(24, screen - hero + (compact ? 28 : 44)),
+          child: info,
         ),
       ],
     );

@@ -436,20 +436,21 @@ Future<void> key(WidgetTester tester, LogicalKeyboardKey key) async {
   await settle(tester);
 }
 
-/// 播放按钮 → 下 →（从头播放 / 收藏）→ 下 → 片源行
+/// 主推区：播放 → 右 →（从头播放）→ 收藏 → 片源
 Future<void> toSource(WidgetTester tester) async {
   expect(focus(), 'detail-play');
-  await key(tester, LogicalKeyboardKey.arrowDown);
-  expect(focus(), anyOf('detail-restart', 'detail-favorite'));
-  await key(tester, LogicalKeyboardKey.arrowDown);
+  for (var i = 0; i < 3 && focus() != 'detail-source-switch'; i++) {
+    await key(tester, LogicalKeyboardKey.arrowRight);
+  }
   expect(focus(), 'detail-source-switch');
 }
 
-/// 片源行 → 上 → 上 → 播放按钮
+/// 片源 → 左 → … → 播放按钮
 Future<void> toPlay(WidgetTester tester) async {
   expect(focus(), 'detail-source-switch');
-  await key(tester, LogicalKeyboardKey.arrowUp);
-  await key(tester, LogicalKeyboardKey.arrowUp);
+  for (var i = 0; i < 3 && focus() != 'detail-play'; i++) {
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+  }
   expect(focus(), 'detail-play');
 }
 

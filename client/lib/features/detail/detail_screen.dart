@@ -3,7 +3,6 @@ import 'dart:io' show InternetAddress;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollCacheExtent;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -28,6 +27,7 @@ import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart';
 import '../shared/title_actions.dart';
+import '../shared/title_page.dart';
 import 'providers/aggregate_detail_provider.dart';
 import 'providers/cross_site_provider.dart';
 import 'providers/detail_provider.dart';
@@ -75,10 +75,10 @@ class DetailSources {
   final CrossSiteQuery? crossSite;
 }
 
-/// 详情页（v3 液态玻璃）。
-///
-/// 左侧是片名、元信息、简介；右侧深色玻璃面板里是播放 / 收藏、片源、选集；
-/// 左下是相似内容。舞台背景就是这部片子（进入时立即切换）。
+/// 详情页（v3 液态玻璃），和私人服务器的详情页同一套骨架（`TitlePageBody`）：
+/// 整页竖向滚动，第一屏是主推区（左下角类型、片名、元信息、简介、导演主演，
+/// 播放 / 从头播放 / 收藏 / 片源），往下是选集（分段 + 选集卡片）、相似内容。
+/// 舞台背景就是这部片子（进入时立即切换），主推区透出它。
 ///
 /// 单站详情（不传 [sources]）的片源行也能换到别的站点：打开「切换片源」时
 /// 才按片名去其他站点找（[crossSiteProvider]），选中后按集名定位到正在看的那一集。
@@ -390,6 +390,9 @@ class _PageKeys implements SbFocusTarget {
 /// 要播放的那一集
 typedef _Target = ({int group, int episode, int positionMs});
 
+/// 详情页从上到下的几行
+enum _Row { hero, ranges, episodes, similar }
+
 class _DetailContentState extends ConsumerState<_DetailContent>
     with SingleTickerProviderStateMixin {
   late bool _fav;
@@ -410,38 +413,22 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     canRequestFocus: false,
     skipTraversal: true,
   );
-  final _panelNode = FocusNode(
-    debugLabel: 'detail-panel-keys',
-    canRequestFocus: false,
-    skipTraversal: true,
-  );
-  final _similarKeysNode = FocusNode(
-    debugLabel: 'detail-similar-keys',
-    canRequestFocus: false,
-    skipTraversal: true,
-  );
   final _playNode = FocusNode(debugLabel: 'detail-play');
   final _ownSourceNode = FocusNode(debugLabel: 'detail-source-switch');
 
-  /// 一段最多 30 集：每个位置一个焦点，翻页后复用
-  final _rowNodes = List.generate(kEpisodeRange, (k) => FocusNode());
+  /// 从上到下的几行：上下键在行之间走，回到一行时落在上次停留的位置
+  final _rows = TitleRows<_Row>(labelPrefix: 'detail-row-');
+
+  /// 选集卡片的焦点（见 [_episodeNode]）
+  final _episodeNodes = <String, FocusNode>{};
 
   /// 选集分段控件每一项的焦点（从上 / 下进入时落在已选的那一段上）
   final _rangeNodes = <int, FocusNode>{};
 
-  /// 选集列表里上次停留的位置（从上面按下键回到这里）
-  int? _epMemory;
-  final _similarNodes = List.generate(
-    6,
-    (i) => FocusNode(debugLabel: 'detail-similar-$i'),
-  );
-  int _lastSimilar = 0;
-  int _similarCount = 0;
-
-  /// 从右侧面板进入相似内容前的焦点（从相似内容最右端按右回到这里）
-  FocusNode? _returnTo;
-
-  final _epScroll = ScrollController();
+  /// 选集轨道的滚动（每一段一个：换段时直接停在要看的那一集，不先显示
+  /// 开头再跳过去）
+  ScrollController? _epScroll;
+  Object? _epScrollFor;
   late final AnimationController _epFade = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 260),
@@ -465,7 +452,6 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     if (old.site.key != widget.site.key || old.vod.vodId != widget.vod.vodId) {
       // 聚合详情页换了站点：同一个页面，换成新站点的剧集
       _warmed = false;
-      _returnTo = null;
       _load();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -492,20 +478,13 @@ class _DetailContentState extends ConsumerState<_DetailContent>
   void dispose() {
     SbFocusRegistry.detach(_pageNode, _keys);
     _pageNode.dispose();
-    _panelNode.dispose();
-    _similarKeysNode.dispose();
     _playNode.dispose();
     _ownSourceNode.dispose();
-    for (final n in _rowNodes) {
+    _rows.dispose();
+    for (final n in [..._episodeNodes.values, ..._rangeNodes.values]) {
       n.dispose();
     }
-    for (final n in _rangeNodes.values) {
-      n.dispose();
-    }
-    for (final n in _similarNodes) {
-      n.dispose();
-    }
-    _epScroll.dispose();
+    _epScroll?.dispose();
     _epFade.dispose();
     super.dispose();
   }
@@ -538,7 +517,7 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     final resume = _currentResume();
     _line = resume?.groupIndex ?? _firstPlayableGroup() ?? 0;
     _range = _rangeOf(_currentIn(_line) ?? 0);
-    _epMemory = null;
+    _rows.forget(_Row.episodes);
     if (resume != null && _hasHistory) {
       widget.onPlaybackResumeChanged?.call(resume);
     }
@@ -722,6 +701,8 @@ class _DetailContentState extends ConsumerState<_DetailContent>
       ),
     );
     final range = _range;
+    // 从某一集进的播放器：回来后焦点跟着落到正在看的那一集
+    final fromEpisode = _episodeFocused;
     final resume = await context.push<PlaybackResume>(
       '/player',
       extra: {
@@ -775,8 +756,8 @@ class _DetailContentState extends ConsumerState<_DetailContent>
       }
     }
     // 选集落点换成正在看的那一集并滚到它：在播放器里自动播到下一集后返回，
-    // 从片源行按下键落在新的那一集上，不是进播放器前的那一集
-    _epMemory = null;
+    // 从上面按下键落在新的那一集上，不是进播放器前的那一集
+    _rows.forget(_Row.episodes);
     final cur = _currentIn(_line);
     if (cur != null && _rangeOf(cur) != range) {
       _switchRange(_rangeOf(cur));
@@ -787,10 +768,10 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     }
     // 焦点停在选集上（从某一集进的播放器）时，跟着落到正在看的那一集
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final k = _currentInPage();
-      if (k == null || !_rowNodes.any((n) => n.hasPrimaryFocus)) return;
-      final node = _rowNodes[k];
+      if (!mounted || !(fromEpisode || _episodeFocused)) return;
+      final now = _currentIn(_line);
+      if (now == null) return;
+      final node = _episodeNode(_line, now);
       if (!node.hasPrimaryFocus && sbNodeAlive(node)) node.requestFocus();
     });
   }
@@ -849,10 +830,8 @@ class _DetailContentState extends ConsumerState<_DetailContent>
 
   void _switchRange(int range) {
     if (range == _range) return;
-    setState(() {
-      _range = range;
-      _epMemory = null;
-    });
+    setState(() => _range = range);
+    _rows.forget(_Row.episodes);
     if (!context.sbReduceMotion) _epFade.forward(from: 0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _scrollToCurrent();
@@ -864,8 +843,8 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     setState(() {
       _line = line;
       _range = _rangeOf(_currentIn(line) ?? 0);
-      _epMemory = null;
     });
+    _rows.forget(_Row.episodes);
     if (!context.sbReduceMotion) _epFade.forward(from: 0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _scrollToCurrent();
@@ -882,25 +861,6 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     return i < names.length && names[i].trim().isNotEmpty
         ? names[i]
         : '线路 ${i + 1}';
-  }
-
-  /// 选集列表滚到正在看的那一集（最小滚动：上 10 / 下 110）
-  void _scrollToCurrent() {
-    if (!_epScroll.hasClients || _epScroll.positions.length != 1) return;
-    final pos = _epScroll.position;
-    final cur = _currentIn(_line);
-    final inPage = cur != null && _rangeOf(cur) == _range
-        ? cur - _range * kEpisodeRange
-        : null;
-    if (inPage == null) {
-      pos.jumpTo(0);
-      return;
-    }
-    final top = 8 + inPage * kEpisodeExtent;
-    final view = pos.viewportDimension;
-    var target = 0.0;
-    if (top + 78 > view - 110) target = top + 78 - (view - 110);
-    pos.jumpTo(target.clamp(0.0, pos.maxScrollExtent));
   }
 
   /// 换源：打开「切换片源」面板（各站点 + 当前站点的线路）
@@ -1089,62 +1049,20 @@ class _DetailContentState extends ConsumerState<_DetailContent>
 
   bool get _isSeries => _groups.any((g) => g.length > 1);
 
-  /// 右侧面板里按左：同一行还有按钮就走过去，否则进入左下的相似内容
-  KeyEventResult _onPanelKey(FocusNode node, KeyEvent event) {
-    if (event is KeyUpEvent ||
-        event.logicalKey != LogicalKeyboardKey.arrowLeft ||
-        _similarCount == 0 ||
-        context.design.compact) {
-      return KeyEventResult.ignored;
-    }
-    final cur = FocusManager.instance.primaryFocus;
-    if (cur == null) return KeyEventResult.ignored;
-    final a = cur.rect;
-    final sideways = _panelNode.traversalDescendants.any((n) {
-      if (identical(n, cur) || !n.canRequestFocus) return false;
-      final b = n.rect;
-      return b.center.dx < a.center.dx - 2 &&
-          b.right <= a.right - 4 &&
-          b.top < a.bottom &&
-          b.bottom > a.top;
-    });
-    if (sideways) return KeyEventResult.ignored;
-    _returnTo = cur;
-    final i = _lastSimilar.clamp(0, _similarCount - 1);
-    _similarNodes[i].requestFocus();
-    return KeyEventResult.handled;
-  }
-
-  /// 相似内容：上下回弹；最右端按右回到离开面板时的位置
-  KeyEventResult _onSimilarKey(FocusNode node, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowUp ||
-        key == LogicalKeyboardKey.arrowDown) {
-      SbFocusRegistry.nudgePrimary(
-        key == LogicalKeyboardKey.arrowUp
-            ? TraversalDirection.up
-            : TraversalDirection.down,
-      );
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowRight) {
-      final i = _similarNodes.indexWhere((n) => n.hasPrimaryFocus);
-      if (i < 0 || i < _similarCount - 1) return KeyEventResult.ignored;
-      final back = _returnTo;
-      (back != null && back.context != null && back.canRequestFocus
-              ? back
-              : _playNode)
-          .requestFocus();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
   FocusNode _rangeNode(int i) => _rangeNodes.putIfAbsent(
     i,
     () => FocusNode(debugLabel: 'detail-range-$i'),
   );
+
+  /// 第 [episode] 集的焦点：按站点、线路、集分开，换分段、换线路、换站点时
+  /// 不会两张卡片共用一个
+  FocusNode _episodeNode(int line, int episode) => _episodeNodes.putIfAbsent(
+    '${widget.site.key}:${widget.vod.vodId}/$line/$episode',
+    () => FocusNode(debugLabel: 'episode-$line-$episode'),
+  );
+
+  bool get _episodeFocused =>
+      _episodeNodes.values.any((n) => n.hasPrimaryFocus);
 
   /// 当前这一段里正在看的那一集的位置
   int? _currentInPage() {
@@ -1159,239 +1077,133 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     return n.clamp(0, kEpisodeRange);
   }
 
-  bool get _hasRanges =>
-      _line < _groups.length && _groups[_line].length > kEpisodeRange;
-
-  bool _isDown(KeyEvent e) =>
-      e is! KeyUpEvent && e.logicalKey == LogicalKeyboardKey.arrowDown;
-
-  bool _isUp(KeyEvent e) =>
-      e is! KeyUpEvent && e.logicalKey == LogicalKeyboardKey.arrowUp;
-
-  /// 片源行按下键：进入选集分段时落在已选的那一段（否则停留 0.4 秒就翻页了）；
-  /// 没有分段时直接进选集
-  KeyEventResult _onSourceKey(FocusNode node, KeyEvent event) {
-    if (!_isDown(event)) return KeyEventResult.ignored;
-    if (_hasRanges) {
-      final seg = _rangeNode(_range);
-      if (seg.parent == null) return KeyEventResult.ignored;
-      seg.requestFocus();
-      return KeyEventResult.handled;
-    }
-    return _enterEpisodes();
-  }
-
-  /// 从选集上面按下键：回到上次停留的那一集，没有就落在正在看的那一集上
-  /// （不是第 1 集）
-  KeyEventResult _enterEpisodes() {
-    final count = _pageCount;
-    if (count == 0) return KeyEventResult.ignored;
-    final k = (_epMemory ?? _currentInPage() ?? 0).clamp(0, count - 1);
-    final target = _rowNodes[k];
-    if (target.parent == null || !target.canRequestFocus) {
-      return KeyEventResult.ignored;
-    }
-    target.requestFocus();
-    return KeyEventResult.handled;
-  }
-
-  /// 选集第一行按上键：回到已选的那一段（或片源行）
-  KeyEventResult _onFirstRowKey(FocusNode node, KeyEvent event) {
-    if (!_isUp(event)) return KeyEventResult.ignored;
-    final target = _hasRanges ? _rangeNode(_range) : _sourceNode;
-    if (target.parent == null) return KeyEventResult.ignored;
-    target.requestFocus();
-    return KeyEventResult.handled;
-  }
-
   // ───────────────────────── 界面 ─────────────────────────
 
-  DetailInfo _info() {
-    final vod = widget.vod;
-    String? clean(String? s) {
-      final v = s?.replaceAll(RegExp(r'\s+'), ' ').trim();
-      return v == null || v.isEmpty || v == '0' ? null : v;
-    }
+  double get _pad => context.design.compact ? 48.0 : SbSize.gutter;
 
+  /// 选集轨道停在第 [index] 张时的位置（它前面留一张）
+  double _episodeOffset(int index, int count) {
+    const step = DetailEpisodeCard.width + DetailEpisodeCard.gap;
+    final content = _pad * 2 + count * step - DetailEpisodeCard.gap;
+    final end = math.max(0.0, content - context.design.size.width);
+    return (math.max(0, index - 1) * step).clamp(0.0, end);
+  }
+
+  /// [key] 这一段的选集轨道，第一次显示时就停在正在看的那一集。换段时旧的
+  /// 轨道这一帧还在用旧的控制器，下一帧再释放。
+  ScrollController _episodeController(
+    Object key, {
+    required int index,
+    required int count,
+  }) {
+    final current = _epScroll;
+    if (current != null && _epScrollFor == key) return current;
+    if (current != null) sbAfterFrame((_) => current.dispose());
+    _epScrollFor = key;
+    return _epScroll = ScrollController(
+      initialScrollOffset: _episodeOffset(index, count),
+    );
+  }
+
+  /// 选集轨道滚到正在看的那一集（不在这一段时回到开头）
+  void _scrollToCurrent() {
+    final c = _epScroll;
+    if (c == null || !c.hasClients || c.positions.length != 1) return;
+    final target = _episodeOffset(_currentInPage() ?? 0, _pageCount);
+    c.jumpTo(target.clamp(0.0, c.position.maxScrollExtent));
+  }
+
+  static String? _clean(String? s) {
+    final v = s?.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return v == null || v.isEmpty || v == '0' ? null : v;
+  }
+
+  /// 「伍镇焯,王裕仁」→「伍镇焯 / 王裕仁」，最多 [max] 个
+  static String _names(String? s, int max) => (s ?? '')
+      .split(RegExp(r'\s*[,，/、|]\s*'))
+      .map((n) => n.trim())
+      .where((n) => n.isNotEmpty)
+      .take(max)
+      .join(' / ');
+
+  @override
+  Widget build(BuildContext context) {
+    final compact = context.design.compact;
+    final pad = _pad;
+    final vod = widget.vod;
+    final similar =
+        ref
+            .watch(
+              similarTitlesProvider((
+                siteKey: widget.site.key,
+                videoId: vod.vodId.toString(),
+                typeName: vod.mediaType,
+              )),
+            )
+            .valueOrNull ??
+        const <VideoItem>[];
+    final groups = _groups;
+    final line = _line < groups.length ? _line : 0;
+    final episodes = groups.isEmpty ? const <Episode>[] : groups[line];
+    final playable = episodes.where(_playable).length;
+
+    _rows.begin();
+    final hero = _rows.row(
+      _Row.hero,
+      TitleHero(
+        pad: pad,
+        back: TitleBackChip(
+          debugLabel: 'detail-back',
+          onPressed: () => Navigator.maybePop(context),
+        ),
+        child: _heroText(compact: compact, line: line, playable: playable),
+      ),
+    );
+    final sections = <Widget>[
+      if (playable == 0)
+        _notice(pad)
+      else if (episodes.length > 1)
+        ..._episodeRows(pad: pad, line: line, episodes: episodes),
+      ?_similarRow(pad, similar),
+    ];
+    return Focus(
+      focusNode: _pageNode,
+      canRequestFocus: false,
+      skipTraversal: true,
+      child: TitlePageBody(rows: _rows, hero: hero, sections: sections),
+    );
+  }
+
+  /// 主推区：类型、片名、评分 / 年份 / 类型 / 集数、画质、简介、导演主演，
+  /// 播放 / 从头播放 / 收藏 / 片源
+  Widget _heroText({
+    required bool compact,
+    required int line,
+    required int playable,
+  }) {
+    final vod = widget.vod;
+    final groups = _groups;
     final series = _isSeries;
-    final count = _line < _groups.length ? _groups[_line].length : 0;
-    final remarks = clean(vod.vodRemarks);
+    final count = line < groups.length ? groups[line].length : 0;
     final score = _hasScore(vod.vodDoubanScore)
         ? vod.vodDoubanScore
         : _hasScore(vod.vodScore)
         ? vod.vodScore
         : null;
     final names = vod.sourceNames;
-    final lineName = _line < names.length ? names[_line] : '';
     final quality = RegExp(
       r'(4K|1080P|720P|480P)$',
-    ).firstMatch(lineName)?.group(1);
-    return DetailInfo(
-      title: vod.vodName,
-      kind: clean(vod.mediaType) ?? (series ? '剧集' : '电影'),
-      series: series,
-      region: clean(vod.vodArea),
-      score: score,
-      year: clean(vod.vodYear),
-      genre: clean(vod.vodClass)?.replaceAll(RegExp(r'\s*[,，/]\s*'), ' / '),
-      extra: remarks ?? (series && count > 1 ? '全 $count 集' : null),
-      pill: quality,
-      description: clean(vod.vodContent),
-      director: clean(vod.vodDirector),
-      actor: clean(vod.vodActor),
-    );
-  }
+    ).firstMatch(line < names.length ? names[line] : '')?.group(1);
 
-  @override
-  Widget build(BuildContext context) {
-    final compact = context.design.compact;
-    final vod = widget.vod;
-    final similar = ref
-        .watch(
-          similarTitlesProvider((
-            siteKey: widget.site.key,
-            videoId: vod.vodId.toString(),
-            typeName: vod.mediaType,
-          )),
-        )
-        .valueOrNull;
-    final showSimilar =
-        similar != null &&
-        similar.isNotEmpty &&
-        (compact || context.design.size.height >= 980);
-    _similarCount = showSimilar ? math.min(similar.length, 6) : 0;
-
-    final info = DetailInfoColumn(info: _info(), compact: compact);
-    final panel = _panel(compact: compact);
-    final similarRow = showSimilar
-        ? _similarRow(similar.take(6).toList(), compact: compact)
-        : null;
-
-    Widget body;
-    if (compact) {
-      body = SingleChildScrollView(
-        // 手机上从状态栏下面开始，不压住挖孔
-        padding: EdgeInsets.fromLTRB(
-          48,
-          math.max(60, context.sbStatusBar + 24),
-          48,
-          80,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            info,
-            const SizedBox(height: 36),
-            Glass(
-              radius: 40,
-              dark: true,
-              padding: const EdgeInsets.fromLTRB(28, 32, 28, 28),
-              child: panel,
-            ),
-            if (similarRow != null) ...[const SizedBox(height: 44), similarRow],
-          ],
-        ),
-      );
-    } else {
-      final size = context.design.size;
-      final infoWidth = math.min(900.0, size.width - 96 - 640 - 120 - 40);
-      body = Stack(
-        children: [
-          // 带 key：相似内容异步出现时，不能让面板的 element 被挪去给相似内容用
-          Positioned(
-            key: const ValueKey('detail-info'),
-            left: 120,
-            top: size.height >= 980 ? 168 : 96,
-            width: infoWidth,
-            child: info,
-          ),
-          if (similarRow != null)
-            Positioned(
-              key: const ValueKey('detail-similar'),
-              left: 0,
-              bottom: 64,
-              width: size.width - 96 - 640 - 4,
-              child: similarRow,
-            ),
-          Positioned(
-            key: const ValueKey('detail-panel'),
-            right: 96,
-            top: 60,
-            bottom: 60,
-            width: 640,
-            child: _EnterFromRight(
-              child: Glass(radius: 48, dark: true, child: panel),
-            ),
-          ),
-        ],
-      );
-    }
-    return Focus(
-      focusNode: _pageNode,
-      canRequestFocus: false,
-      skipTraversal: true,
-      child: body,
-    );
-  }
-
-  /// 右侧面板（手机上是信息下面的一块）：播放 / 收藏、片源、选集
-  Widget _panel({required bool compact}) {
-    final groups = _groups;
-    final line = _line < groups.length ? _line : 0;
-    final episodes = groups.isEmpty ? const <Episode>[] : groups[line];
     final t = _target();
     final h = _savedHistory();
     final playName = t == null ? null : groups[t.group][t.episode].name;
-    final hasResume = (_resumePositionMs ?? 0) > 0 && t != null;
     final sub = _hasHistory && t != null && playName != null
         ? [
-            if (_isSeries) _short(playName),
+            if (series) _short(playName),
             _progressNote(playName, t.positionMs, h),
           ].whereType<String>().join('  ')
         : null;
-    final playable = episodes.where(_playable).length;
-    final ranges = (episodes.length / kEpisodeRange).ceil();
-    final range = math.min(_range, math.max(0, ranges - 1));
-
-    final play = SbButton(
-      focusNode: _playNode,
-      // 手机上没有遥控器：不预先点亮（也不会因此把页面滚到播放按钮）
-      autofocus: !context.design.mobile,
-      primary: true,
-      expand: true,
-      over: GlassOver.content,
-      ensureVisible: compact,
-      icon: Icons.play_arrow_rounded,
-      label: t == null ? '暂无可播放的剧集' : (_hasHistory ? '继续观看' : '播放'),
-      sub: sub == null || sub.isEmpty ? null : sub,
-      onPressed: _play,
-    );
-    final buttons = Row(
-      children: [
-        if (hasResume) ...[
-          Expanded(
-            child: SbButton(
-              debugLabel: 'detail-restart',
-              expand: true,
-              over: GlassOver.content,
-              ensureVisible: compact,
-              icon: Icons.replay_rounded,
-              label: '从头播放',
-              onPressed: () => _play(restart: true),
-            ),
-          ),
-          const SizedBox(width: 16),
-        ],
-        Expanded(
-          child: DetailFavButton(
-            debugLabel: 'detail-favorite',
-            favorited: _fav,
-            ensureVisible: compact,
-            onPressed: _toggleFavorite,
-          ),
-        ),
-      ],
-    );
 
     final slot = widget.sources;
     final lineSuffix = groups.length > 1 ? ' · ${_lineName(line)}' : '';
@@ -1403,133 +1215,118 @@ class _DetailContentState extends ConsumerState<_DetailContent>
           : '可以播放',
       ?slot?.note,
     ].join(' · ');
-    final sourceRow = DetailSourceRow(
-      focusNode: _sourceNode,
-      value: '${widget.site.name}$lineSuffix',
-      status: slot?.status ?? ownStatus,
-      tone: slot?.status != null
-          ? slot!.tone
-          : (playable == 0 ? SbDotTone.bad : SbDotTone.ok),
-      pulse: slot?.status != null && slot!.pulse,
-      chevron: slot != null || groups.length > 1,
-      ensureVisible: compact,
-      onPressed: _openSources,
-      onKeyEvent: _onSourceKey,
-    );
 
-    final seg = ranges > 1
-        ? Padding(
-            padding: const EdgeInsets.only(bottom: 14),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: SbSegmented<int>(
-                options: List.generate(ranges, (i) => i),
-                selected: range,
-                height: 58,
-                fontSize: 22,
-                over: GlassOver.content,
-                // 段数多或字号放大时放不下，横向滚动（焦点移动时自动滚到可见）
-                scrollable: true,
-                debugLabelPrefix: 'detail-range-',
-                labelOf: (i) =>
-                    '${i * kEpisodeRange + 1}–${math.min(episodes.length, (i + 1) * kEpisodeRange)}',
-                onSelected: _switchRange,
-                focusNodeOf: _rangeNode,
-                onKeyEvent: (_, node, event) =>
-                    _isDown(event) ? _enterEpisodes() : KeyEventResult.ignored,
-              ),
+    return TitleHeroText(
+      kicker: [
+        _clean(vod.mediaType) ?? (series ? '剧集' : '电影'),
+        ?_clean(vod.vodArea),
+      ].join('   '),
+      heading: TitleHeroText.title(vod.vodName, compact: compact),
+      scores: [
+        if (score != null) TitleScore(icon: Icons.star_rounded, text: score),
+      ],
+      facts: [
+        ?_clean(vod.vodYear),
+        ?_clean(vod.vodClass)?.replaceAll(RegExp(r'\s*[,，/]\s*'), ' / '),
+        ?(_clean(vod.vodRemarks) ??
+            (series && count > 1 ? '全 $count 集' : null)),
+      ],
+      pills: [?quality],
+      overview: _clean(vod.vodContent),
+      directors: _names(_clean(vod.vodDirector), 2),
+      actors: _names(_clean(vod.vodActor), 4),
+      actions: TitleActions(
+        children: [
+          // 宽度跟着内容（「继续观看 第36集 剩 24 分钟」不截断）
+          ConstrainedBox(
+            constraints: BoxConstraints(minWidth: compact ? 300 : 360),
+            child: SbButton(
+              focusNode: _playNode,
+              // 手机上没有遥控器：不预先点亮
+              autofocus: !context.design.mobile,
+              primary: true,
+              ensureVisible: false,
+              icon: Icons.play_arrow_rounded,
+              label: t == null ? '暂无可播放的剧集' : (_hasHistory ? '继续观看' : '播放'),
+              sub: sub == null || sub.isEmpty ? null : sub,
+              onPressed: _play,
             ),
-          )
-        : null;
-
-    final start = range * kEpisodeRange;
-    final pageCount = math.max(
-      0,
-      math.min(kEpisodeRange, episodes.length - start),
+          ),
+          if ((_resumePositionMs ?? 0) > 0 && t != null)
+            SbButton(
+              debugLabel: 'detail-restart',
+              ensureVisible: false,
+              icon: Icons.replay_rounded,
+              label: '从头播放',
+              onPressed: () => _play(restart: true),
+            ),
+          DetailFavButton(
+            debugLabel: 'detail-favorite',
+            over: GlassOver.backdrop,
+            favorited: _fav,
+            onPressed: _toggleFavorite,
+          ),
+          // 四个按钮放不下时片源按钮缩短（站点名、说明省略）
+          Flexible(
+            child: DetailSourceButton(
+              focusNode: _sourceNode,
+              value: '${widget.site.name}$lineSuffix',
+              status: slot?.status ?? ownStatus,
+              tone: slot?.status != null
+                  ? slot!.tone
+                  : (playable == 0 ? SbDotTone.bad : SbDotTone.ok),
+              pulse: slot?.status != null && slot!.pulse,
+              chevron: slot != null || groups.length > 1,
+              onPressed: _openSources,
+            ),
+          ),
+        ],
+      ),
     );
+  }
+
+  /// 选集：集数超过一段时上面是分段（1–30、31–60…），下面是这一段的选集卡片
+  List<Widget> _episodeRows({
+    required double pad,
+    required int line,
+    required List<Episode> episodes,
+  }) {
+    final h = _savedHistory();
+    final ranges = (episodes.length / kEpisodeRange).ceil();
+    final range = math.min(_range, math.max(0, ranges - 1));
+    final start = range * kEpisodeRange;
+    final count = math.min(kEpisodeRange, episodes.length - start);
     final cur = _currentIn(line);
-    Widget row(int k) {
+    final inPage = cur != null && _rangeOf(cur) == range ? cur - start : null;
+    final listKey = ('${widget.site.key}:${widget.vod.vodId}', line, range);
+
+    Widget card(int k) {
       final i = start + k;
       final ep = episodes[i];
       final isCur = cur == i;
       final ok = _playable(ep);
-      return DetailEpisodeRow(
-        focusNode: _rowNodes[k]..debugLabel = 'episode-$line-$i',
-        onFocusChange: (f) {
-          if (f) _epMemory = k;
-        },
-        onKeyEvent: k == 0 ? _onFirstRowKey : null,
-        number: i + 1,
+      final position = _resumePositionMs ?? 0;
+      return DetailEpisodeCard(
+        focusNode: _episodeNode(line, i),
         name: ep.name.trim().isEmpty ? '第 ${i + 1} 集' : ep.name,
         current: isCur,
         progress: isCur
-            ? _progressOf(ep.name, _resumePositionMs ?? 0, h)
+            ? _progressOf(ep.name, position, h)
             : (cur != null && i < cur ? 1.0 : null),
-        trailing: !ok
+        note: !ok
             ? '不可播放'
             : isCur
-            ? _progressNote(ep.name, _resumePositionMs ?? 0, h)
+            ? ['正在看', ?_progressNote(ep.name, position, h)].join(' · ')
             : null,
         disabled: !ok,
-        reveal: !compact,
         onPressed: () => _playEpisode(line, i),
-        onPlay: () => _playEpisode(line, i),
         onLongPress: () => _openEpisodeMenu(line, i),
       );
     }
 
-    final Widget list;
-    if (episodes.isEmpty || playable == 0) {
-      list = Padding(
-        padding: const EdgeInsets.fromLTRB(8, 16, 8, 24),
-        child: _PanelNotice(
-          title: '这个片源暂时没有可播放的剧集',
-          text: slot != null || groups.length > 1
-              ? '可能已经下架或线路失效，可以按上面的「片源」换一个试试。'
-              : '可能已经下架或线路失效，可以返回后换个片源或去搜索看看。',
-        ),
-      );
-    } else if (compact) {
-      list = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var k = 0; k < pageCount; k++) ...[
-            if (k > 0) const SizedBox(height: 6),
-            row(k),
-          ],
-        ],
-      );
-    } else {
-      Widget scroller = ListView.builder(
-        controller: _epScroll,
-        padding: const EdgeInsets.fromLTRB(36, 8, 36, 120),
-        itemExtent: kEpisodeExtent,
-        // 一段最多 30 集，全部建出来：方向键在列表里连续走不会断
-        scrollCacheExtent: const ScrollCacheExtent.pixels(
-          kEpisodeExtent * kEpisodeRange,
-        ),
-        clipBehavior: Clip.hardEdge,
-        itemCount: pageCount,
-        itemBuilder: (context, k) =>
-            Padding(padding: const EdgeInsets.only(bottom: 6), child: row(k)),
-      );
-      if (context.sbFx != FxTier.lite) {
-        scroller = ShaderMask(
-          blendMode: BlendMode.dstIn,
-          shaderCallback: (r) => LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: const [Colors.white, Colors.white, Color(0x00FFFFFF)],
-            stops: [0, r.height <= 90 ? 0 : (r.height - 90) / r.height, 1],
-          ).createShader(r),
-          child: scroller,
-        );
-      }
-      list = scroller;
-    }
-    final animatedList = AnimatedBuilder(
+    final track = AnimatedBuilder(
       animation: _epFade,
-      // 结构保持不变（动画结束后换掉外层会让列表重建、滚动位置丢失）
+      // 结构保持不变（动画结束后换掉外层会让轨道重建、滚动位置丢失）
       builder: (context, child) {
         final v = SbMotion.expoOut.transform(_epFade.value);
         return Opacity(
@@ -1540,147 +1337,135 @@ class _DetailContentState extends ConsumerState<_DetailContent>
           ),
         );
       },
-      child: list,
-    );
-
-    final header = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        play,
-        const SizedBox(height: 16),
-        buttons,
-        const SizedBox(height: 26),
-        sourceRow,
-        const SizedBox(height: 34),
-        DetailSectionTitle(
-          title: _isSeries ? '选集' : '视频',
-          note: episodes.isEmpty
-              ? null
-              : _isSeries
-              ? '共 ${episodes.length} 集'
-              : '${episodes.length} 个',
+      child: TitleTrack(
+        key: ValueKey(('detail-episodes', listKey)),
+        controller: _episodeController(
+          listKey,
+          index: inPage ?? 0,
+          count: count,
         ),
-        const SizedBox(height: 16),
-        ?seg,
-      ],
-    );
-
-    final Widget content = compact
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [header, animatedList],
-          )
-        : Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(36, 40, 36, 0),
-                child: header,
-              ),
-              Expanded(child: animatedList),
-            ],
-          );
-    return SbFocusRegion(
-      name: 'detail-panel',
-      child: Focus(
-        focusNode: _panelNode,
-        canRequestFocus: false,
-        skipTraversal: true,
-        onKeyEvent: _onPanelKey,
-        child: content,
+        pad: pad,
+        height: DetailEpisodeCard.height,
+        gap: DetailEpisodeCard.gap,
+        itemExtent: DetailEpisodeCard.width,
+        itemCount: count,
+        itemBuilder: (_, k) => card(k),
       ),
     );
-  }
 
-  /// 左下的相似内容（`.d-similar`）：海报 150×225
-  Widget _similarRow(List<VideoItem> items, {required bool compact}) {
-    final cards = <Widget>[];
-    for (var i = 0; i < items.length; i++) {
-      final v = items[i];
-      if (i > 0) cards.add(const SizedBox(width: 26));
-      cards.add(
-        Builder(
-          builder: (ctx) => SbPosterCard.poster(
-            focusNode: _similarNodes[i],
-            title: v.title,
-            imageUrl: v.cover,
-            year: v.year,
-            subtitle: [
-              v.mediaType ?? v.category,
-              v.year,
-            ].whereType<String>().where((s) => s.trim().isNotEmpty).join('  '),
-            width: 150,
-            height: 225,
-            titleSize: 22,
-            ensureVisible: compact,
-            onFocusChange: (f) {
-              if (f) _lastSimilar = i;
-            },
-            onPressed: () => openTitle(context, ref, v),
-            onPlay: () => playTitle(context, ref, v),
-            onMenu: () => showTitleMenu(context, ref, v, from: ctx),
+    // 进入选集时落在正在看的那一集上（不在这一段时是这一段的第一集）
+    FocusNode? current() =>
+        count <= 0 ? null : _episodeNode(line, start + (inPage ?? 0));
+    final title = TitleSectionTitle(
+      pad: pad,
+      title: '选集',
+      note: '共 ${episodes.length} 集',
+    );
+    if (ranges <= 1) {
+      return [
+        const SizedBox(height: TitlePageBody.gap),
+        _rows.row(
+          _Row.episodes,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [title, const SizedBox(height: 26), track],
           ),
+          entry: current,
         ),
-      );
+      ];
     }
-    return SbFocusRegion(
-      name: 'detail-similar',
-      child: Focus(
-        focusNode: _similarKeysNode,
-        canRequestFocus: false,
-        skipTraversal: true,
-        onKeyEvent: compact ? null : _onSimilarKey,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
+    return [
+      const SizedBox(height: TitlePageBody.gap),
+      _rows.row(
+        _Row.ranges,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            title,
+            const SizedBox(height: 18),
             Padding(
-              padding: EdgeInsets.only(left: compact ? 0 : 120, bottom: 20),
-              child: Text(
-                '相似内容',
-                style: SbText.label.copyWith(color: SbColors.text2),
+              padding: EdgeInsets.symmetric(horizontal: pad),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: SbSegmented<int>(
+                  options: List.generate(ranges, (i) => i),
+                  selected: range,
+                  height: 58,
+                  fontSize: 22,
+                  over: GlassOver.content,
+                  // 段数多或字号放大时放不下，横向滚动（焦点移动时自动滚到可见）
+                  scrollable: true,
+                  debugLabelPrefix: 'detail-range-',
+                  labelOf: (i) =>
+                      '${i * kEpisodeRange + 1}–${math.min(episodes.length, (i + 1) * kEpisodeRange)}',
+                  onSelected: _switchRange,
+                  focusNodeOf: _rangeNode,
+                ),
               ),
-            ),
-            SizedBox(
-              height: 225,
-              child: compact
-                  ? ListView(
-                      scrollDirection: Axis.horizontal,
-                      clipBehavior: Clip.none,
-                      children: cards,
-                    )
-                  : Padding(
-                      padding: const EdgeInsets.only(left: 120),
-                      child: Row(children: cards),
-                    ),
             ),
           ],
         ),
+        // 从上下进来时落在已选的那一段（否则停留 0.4 秒就翻页了）
+        entry: () => _rangeNode(range),
+        remember: false,
+      ),
+      const SizedBox(height: 30),
+      _rows.row(_Row.episodes, track, entry: current),
+    ];
+  }
+
+  /// 片源下架：没有可播放的剧集
+  Widget _notice(double pad) {
+    final slot = widget.sources;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(pad, TitlePageBody.gap, pad, 0),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 900),
+          child: _PanelNotice(
+            title: '这个片源暂时没有可播放的剧集',
+            text: slot != null || _groups.length > 1
+                ? '可能已经下架或线路失效，可以按上面的「片源」换一个试试。'
+                : '可能已经下架或线路失效，可以返回后换个片源或去搜索看看。',
+          ),
+        ),
       ),
     );
   }
-}
 
-/// 面板进入时从右侧滑入（`gsap.from(.d-panel, { x: 120, opacity: 0 })`）
-class _EnterFromRight extends StatelessWidget {
-  const _EnterFromRight({required this.child});
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: 1),
-      duration: context.sbDur(const Duration(milliseconds: 500)),
-      curve: const Interval(.2, 1, curve: SbMotion.expoOut),
-      // 结构保持不变：动画结束后换掉外层会让整个面板重建
-      builder: (context, v, child) => Opacity(
-        opacity: v.clamp(0.0, 1.0),
-        child: Transform.translate(
-          offset: Offset(120 * (1 - v), 0),
-          child: child,
-        ),
+  Widget? _similarRow(double pad, List<VideoItem> items) {
+    if (items.isEmpty) return null;
+    return _rows.section(
+      _Row.similar,
+      pad: pad,
+      title: '相似内容',
+      note: '共 ${items.length} 部',
+      child: TitleTrack(
+        pad: pad,
+        height: SbSize.gridPosterH,
+        itemCount: items.length,
+        itemBuilder: (context, i) {
+          final v = items[i];
+          return Builder(
+            builder: (ctx) => SbPosterCard.poster(
+              title: v.title,
+              imageUrl: v.cover,
+              year: v.year,
+              subtitle: [v.mediaType ?? v.category, v.year]
+                  .whereType<String>()
+                  .where((s) => s.trim().isNotEmpty)
+                  .join('  '),
+              width: SbSize.gridPosterW,
+              height: SbSize.gridPosterH,
+              debugLabel: 'detail-similar-$i',
+              onPressed: () => openTitle(context, ref, v),
+              onPlay: () => playTitle(context, ref, v),
+              onMenu: () => showTitleMenu(context, ref, v, from: ctx),
+            ),
+          );
+        },
       ),
-      child: child,
     );
   }
 }

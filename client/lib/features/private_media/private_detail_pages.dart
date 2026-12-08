@@ -14,18 +14,11 @@ class _BackChip extends StatelessWidget {
   final VoidCallback onPressed;
 
   @override
-  Widget build(BuildContext context) {
-    if (PlatformService.isTv) return const SizedBox.shrink();
-    return ExcludeFocus(
-      child: SbRoundButton(
-        icon: Icons.arrow_back_rounded,
-        tooltip: '返回上一级',
-        debugLabel: 'private-back',
-        ensureVisible: false,
-        onPressed: onPressed,
-      ),
-    );
-  }
+  Widget build(BuildContext context) => TitleBackChip(
+    onPressed: onPressed,
+    debugLabel: 'private-back',
+    tooltip: '返回上一级',
+  );
 }
 
 // ═══════════════ 文件夹 ═══════════════

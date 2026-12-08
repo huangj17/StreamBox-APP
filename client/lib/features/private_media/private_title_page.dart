@@ -19,40 +19,8 @@ final _similar = FutureProvider.autoDispose.family<List<PrivateItem>, _ItemKey>(
       privateSimilar(ref.watch(privateAdapterProvider(k.connection)), k.id),
 );
 
-/// 详情页从上到下的几行。遥控器上下键在行之间走，回到一行时落在上次停留的
-/// 位置（没去过时落在默认的那一项：正在看的那一集、选中的季）。
+/// 详情页从上到下的几行（上下键在行之间走，见 [TitleRows]）
 enum _Row { hero, seasons, episodes, people, stills, similar, media }
-
-/// 主推区下面内容的底色：舞台背景还透出一点
-const _sheet = Color(0xEB030509);
-
-/// 主推区和下面内容区交界处的颜色（不透明：两边的背景不一样，半透明会
-/// 看出接缝）
-const _seam = Color(0xFF030509);
-
-/// 主推区文字的阴影：背景图上亮的地方字也看得清
-const _lift = [Shadow(color: Color(0xA6000000), blurRadius: 16)];
-
-/// 卡片里的文字：行高固定为 字号 × [height]。中文用的回退字体行高比西文
-/// 大，不固定的话按西文算好的卡片高度会溢出。
-Text _cardText(
-  String text,
-  TextStyle style, {
-  double height = 1.3,
-  int maxLines = 1,
-  TextAlign? textAlign,
-}) => Text(
-  text,
-  maxLines: maxLines,
-  overflow: TextOverflow.ellipsis,
-  textAlign: textAlign,
-  style: style.copyWith(height: height),
-  strutStyle: StrutStyle(
-    fontSize: style.fontSize,
-    height: height,
-    forceStrutHeight: true,
-  ),
-);
 
 /// 电影、剧集（或单独打开的一季）、单集、视频文件的详情页，整页竖向滚动：
 ///
@@ -61,7 +29,8 @@ Text _cardText(
 /// - 往下是选集（季 + 分集剧照卡片，只有剧集和季有）、演职人员、剧照、相似内容、
 ///   媒体信息；单集多一个「查看剧集」，WebDAV 文件只有主推区
 ///
-/// 所有图片只用这个连接自己的凭据取，不拿片名查第三方。
+/// 所有图片只用这个连接自己的凭据取，不拿片名查第三方。页面骨架和公共片源
+/// 的详情页共用（`features/shared/title_page.dart`）。
 class _TitlePage extends ConsumerStatefulWidget {
   const _TitlePage({
     super.key,
@@ -80,7 +49,9 @@ class _TitlePage extends ConsumerStatefulWidget {
 }
 
 class _TitlePageState extends ConsumerState<_TitlePage> {
-  final _scroll = ScrollController();
+  late final _rows = TitleRows<_Row>(labelPrefix: 'private-row-')
+    // 分集还在换：等它加载好，不要越过去跳到更下面的行
+    ..hold = (row) => row == _Row.episodes && _episodesStale;
 
   /// 分集轨道的滚动（每一季一个：换季时直接定位到要看的那一集，不先显示
   /// 开头再跳过去）
@@ -89,23 +60,8 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
   final _playNode = FocusNode(debugLabel: 'private-detail-play');
   final _favNode = FocusNode(debugLabel: 'private-detail-favorite');
   final _seriesNode = FocusNode(debugLabel: 'private-detail-series');
-  final _groups = {
-    for (final r in _Row.values)
-      r: FocusNode(
-        debugLabel: 'private-row-${r.name}',
-        canRequestFocus: false,
-        skipTraversal: true,
-      ),
-  };
   final _seasonNodes = <String, FocusNode>{};
   final _episodeNodes = <String, FocusNode>{};
-
-  /// 本次构建里出现的行（从上到下），以及进入每一行时默认落在哪
-  final _order = <_Row>[];
-  final _entries = <_Row, FocusNode? Function()>{};
-
-  /// 每一行上次停留的位置
-  final _memory = <_Row, FocusNode>{};
 
   /// 用户选的季（null：正在看的那一季，否则第一季）
   String? _seasonId;
@@ -141,16 +97,12 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
 
   @override
   void dispose() {
-    _scroll.dispose();
+    _rows.dispose();
     _episodeScroll?.dispose();
     _playNode.dispose();
     _favNode.dispose();
     _seriesNode.dispose();
-    for (final n in [
-      ..._groups.values,
-      ..._seasonNodes.values,
-      ..._episodeNodes.values,
-    ]) {
+    for (final n in [..._seasonNodes.values, ..._episodeNodes.values]) {
       n.dispose();
     }
     super.dispose();
@@ -247,7 +199,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     if (id == _seasonId) return;
     setState(() {
       _seasonId = id;
-      _memory.remove(_Row.episodes);
+      _rows.forget(_Row.episodes);
     });
   }
 
@@ -288,84 +240,6 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
   FocusNode _episodeNode(int index, String id) =>
       _episodeNodes.putIfAbsent(id, FocusNode.new)
         ..debugLabel = 'private-episode-$index';
-
-  FocusNode? _entryOf(_Row row) {
-    final group = _groups[row]!;
-    bool usable(FocusNode? n) =>
-        sbNodeAlive(n) &&
-        n!.canRequestFocus &&
-        group.traversalDescendants.contains(n);
-    final remembered = _memory[row];
-    if (usable(remembered)) return remembered;
-    final preferred = _entries[row]?.call();
-    if (usable(preferred)) return preferred;
-    return group.traversalDescendants
-        .where((n) => n.canRequestFocus)
-        .firstOrNull;
-  }
-
-  /// 上下键：在行之间走（行里的左右由默认的方向键处理）。主推区再往上交给
-  /// 外壳（进顶部导航）。
-  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    final key = event.logicalKey;
-    final down = key == LogicalKeyboardKey.arrowDown;
-    if (!down && key != LogicalKeyboardKey.arrowUp) {
-      return KeyEventResult.ignored;
-    }
-    final at = _order.indexWhere((r) => _groups[r]!.hasFocus);
-    if (at < 0) return KeyEventResult.ignored;
-    final focus = FocusManager.instance.primaryFocus;
-    if (focus != null) _memory[_order[at]] = focus;
-    for (
-      var i = at + (down ? 1 : -1);
-      i >= 0 && i < _order.length;
-      i += down ? 1 : -1
-    ) {
-      // 分集还在换：等它加载好，不要越过去跳到更下面的行
-      if (_order[i] == _Row.episodes && _episodesStale) {
-        return KeyEventResult.handled;
-      }
-      final target = _entryOf(_order[i]);
-      if (target != null) {
-        target.requestFocus();
-        return KeyEventResult.handled;
-      }
-    }
-    return KeyEventResult.ignored;
-  }
-
-  /// 焦点进入一行：主推区回到顶部，其他行最小滚动到导航下面
-  void _reveal(_Row row) {
-    if (SbPointerFocus.active || !_scroll.hasClients) return;
-    if (row == _Row.hero) {
-      if (_scroll.offset <= 0) return;
-      if (context.sbReduceMotion) {
-        _scroll.jumpTo(0);
-      } else {
-        _scroll.animateTo(0, duration: SbMotion.page, curve: SbMotion.expoOut);
-      }
-      return;
-    }
-    final ctx = _groups[row]!.context;
-    if (ctx != null) sbReveal(ctx, padStart: context.sbPageTop, padEnd: 60);
-  }
-
-  /// 一行：登记顺序和默认落点，焦点进来时滚动到可见
-  Widget _row(_Row row, Widget child, {FocusNode? Function()? entry}) {
-    _order.add(row);
-    if (entry != null) _entries[row] = entry;
-    return KeyedSubtree(
-      key: ValueKey(row),
-      child: Focus(
-        focusNode: _groups[row],
-        onFocusChange: (f) {
-          if (f) _reveal(row);
-        },
-        child: child,
-      ),
-    );
-  }
 
   // ───────────────────────── 界面 ─────────────────────────
 
@@ -510,9 +384,8 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
         ? detail?.seriesId
         : null;
 
-    _order.clear();
-    _entries.clear();
-    final hero = _row(
+    _rows.begin();
+    final hero = _rows.row(
       _Row.hero,
       _hero(
         compact: compact,
@@ -570,52 +443,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       ),
     ];
 
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onKeyEvent: _onKey,
-      child: SingleChildScrollView(
-        controller: _scroll,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            hero,
-            DecoratedBox(
-              decoration: const BoxDecoration(color: _sheet),
-              child: Stack(
-                children: [
-                  // 从主推区底部的不透明色慢慢过渡到半透明的底色
-                  const Positioned(
-                    left: 0,
-                    right: 0,
-                    top: 0,
-                    height: 240,
-                    child: IgnorePointer(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [_seam, Color(0x00030509)],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 140),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: sections,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
+    return TitlePageBody(rows: _rows, hero: hero, sections: sections);
   }
 
   // ───────────────────────── 主推区 ─────────────────────────
@@ -647,8 +475,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       label = resume ? '继续播放' : '播放';
       sub = resume ? _left(info) : null;
     }
-    return Row(
-      mainAxisSize: MainAxisSize.min,
+    return TitleActions(
       children: [
         // 宽度跟着内容（「继续观看 第 2 季 第 13 集 剩 45 分钟」不截断）
         ConstrainedBox(
@@ -666,7 +493,6 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
             },
           ),
         ),
-        const SizedBox(width: 18),
         DetailFavButton(
           focusNode: _favNode,
           debugLabel: 'private-detail-favorite',
@@ -675,8 +501,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
           onPressed: () => togglePrivateFavorite(ref, _c, widget.item),
         ),
         // 单集：打开整部剧（返回回到这里）
-        if (series != null) ...[
-          const SizedBox(width: 18),
+        if (series != null)
           SbButton(
             focusNode: _seriesNode,
             ensureVisible: false,
@@ -684,7 +509,6 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
             label: '查看剧集',
             onPressed: () => _openFolderFrom(context, series, _seriesNode),
           ),
-        ],
       ],
     );
   }
@@ -698,9 +522,6 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     required int seasonCount,
     required Widget actions,
   }) {
-    final size = context.design.size;
-    // 下面留出下一行的标题，提示还能往下翻
-    final height = math.max(compact ? 720.0 : 800.0, size.height - 150);
     final kind = widget.item.kind;
     final seasonOnly = kind == MediaKind.season;
     final episode = kind == MediaKind.episode;
@@ -715,24 +536,9 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
             if (series != null) info.title,
           ].where((t) => t.isNotEmpty).join(' · ')
         : '';
-    final titleStyle = SbText.detailTitle.copyWith(
-      fontSize: compact ? 72 : 100,
-      letterSpacing: compact ? -2.4 : -4,
-      shadows: const [
-        Shadow(color: Color(0x66000000), offset: Offset(0, 8), blurRadius: 40),
-      ],
-    );
-    final plain = SbFitTitle(
-      title,
-      style: titleStyle,
-      minSize: compact ? 48 : 68,
-    );
     final logo = detail?.logo;
     final heading = logo == null
-        ? ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1240),
-            child: plain,
-          )
+        ? TitleHeroText.title(title, compact: compact)
         : SizedBox(
             width: compact ? 520 : 760,
             height: compact ? 120 : 180,
@@ -743,7 +549,10 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
               alignment: Alignment.bottomLeft,
               cacheWidth: 900,
               // 片名图还没下载好或者坏了：显示片名
-              placeholder: Align(alignment: Alignment.bottomLeft, child: plain),
+              placeholder: Align(
+                alignment: Alignment.bottomLeft,
+                child: TitleHeroText.titleText(title, compact: compact),
+              ),
             ),
           );
 
@@ -760,182 +569,66 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     final when = single
         ? (premiere == null ? info.year?.toString() : _fullDate(premiere))
         : _years(detail, info);
-    final facts = [
-      ?when,
-      if (info.genres.isNotEmpty) info.genres.take(3).join(' / '),
-      if (single && info.duration > Duration.zero)
-        '${(info.duration.inSeconds / 60).round()} 分钟',
-      if (_series && seasonCount > 1) '共 $seasonCount 季',
-      if (detail != null && detail.studios.isNotEmpty) detail.studios.first,
-    ];
-    final scores = <Widget>[
-      if (info.rating != null)
-        _Score(icon: Icons.star_rounded, text: info.rating!.toStringAsFixed(1)),
-      if (detail?.criticRating case final critic?)
-        _Score(label: '影评', text: '$critic%'),
-      if (detail?.officialRating case final rated?) _Pill(rated),
-    ];
-    final meta = <Widget>[];
-    for (final w in scores) {
-      meta
-        ..add(w)
-        ..add(const SizedBox(width: 22));
-    }
-    if (facts.isNotEmpty) {
-      meta.add(
-        Flexible(
-          child: Text(
-            facts.join('  ·  '),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: SbText.meta.copyWith(fontSize: 24, shadows: _lift),
-          ),
-        ),
-      );
-    } else if (meta.isNotEmpty) {
-      meta.removeLast();
-    }
-    final tech = _techTags(source);
     final people = detail?.people ?? const <PrivatePerson>[];
-    final directors = [
-      for (final p in people)
-        if (p.type == PrivatePersonType.director) p.name,
-    ].take(2).join(' / ');
-    final actors = [
-      for (final p in people)
-        if (p.type == PrivatePersonType.actor) p.name,
-    ].take(4).join(' / ');
-    final overview = info.overview?.trim() ?? '';
-    final tagline = detail?.tagline;
 
-    final column = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          kicker,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: SbText.meta.copyWith(fontSize: 24, shadows: _lift),
-        ),
-        const SizedBox(height: 12),
-        heading,
-        if (episodeLine.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          Text(
-            episodeLine,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: SbText.h3.copyWith(
-              fontSize: compact ? 28 : 34,
-              shadows: _lift,
+    return TitleHero(
+      pad: pad,
+      // 舞台背景是柔化过的：主推区自己铺一张清晰的
+      pictures: _heroPictures(
+        preview: privateImageOf(_c, info, wide: true),
+        full: detail?.backdrop,
+      ),
+      back: _BackChip(onPressed: widget.up),
+      child: TitleHeroText(
+        kicker: kicker,
+        heading: heading,
+        subtitle: episodeLine,
+        tagline: detail?.tagline,
+        scores: [
+          if (info.rating != null)
+            TitleScore(
+              icon: Icons.star_rounded,
+              text: info.rating!.toStringAsFixed(1),
             ),
-          ),
+          if (detail?.criticRating case final critic?)
+            TitleScore(label: '影评', text: '$critic%'),
+          if (detail?.officialRating case final rated?) TitlePill(rated),
         ],
-        if (tagline != null) ...[
-          const SizedBox(height: 10),
-          Text(
-            tagline,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: SbText.h3.copyWith(
-              fontSize: compact ? 24 : 28,
-              fontWeight: FontWeight.w500,
-              color: SbColors.text2,
-              shadows: _lift,
-            ),
-          ),
+        facts: [
+          ?when,
+          if (info.genres.isNotEmpty) info.genres.take(3).join(' / '),
+          if (single && info.duration > Duration.zero)
+            '${(info.duration.inSeconds / 60).round()} 分钟',
+          if (_series && seasonCount > 1) '共 $seasonCount 季',
+          if (detail != null && detail.studios.isNotEmpty) detail.studios.first,
         ],
-        if (meta.isNotEmpty) ...[
-          const SizedBox(height: 22),
-          SizedBox(height: 40, child: Row(children: meta)),
-        ],
-        if (tech.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 12,
-            runSpacing: 10,
-            children: [for (final t in tech) _Pill(t)],
-          ),
-        ],
-        if (overview.isNotEmpty) ...[
-          const SizedBox(height: 22),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1080),
-            child: Text(
-              overview,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-              style: SbText.body.copyWith(
-                fontSize: 25,
-                height: 1.6,
-                color: SbColors.text2,
-                shadows: _lift,
-              ),
-            ),
-          ),
-        ],
-        if (directors.isNotEmpty || actors.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1080),
-            child: Text.rich(
-              TextSpan(
-                children: [
-                  if (directors.isNotEmpty) ...[
-                    const TextSpan(text: '导演  ', style: _crewLabel),
-                    TextSpan(text: directors),
-                    if (actors.isNotEmpty) const TextSpan(text: '      '),
-                  ],
-                  if (actors.isNotEmpty) ...[
-                    const TextSpan(text: '主演  ', style: _crewLabel),
-                    TextSpan(text: actors),
-                  ],
-                ],
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: SbText.meta.copyWith(fontSize: 23, shadows: _lift),
-            ),
-          ),
-        ],
-        const SizedBox(height: 34),
-        actions,
-      ],
-    );
-
-    return SizedBox(
-      height: height,
-      child: Stack(
-        children: [
-          // 舞台背景是柔化过的：主推区自己铺一张清晰的
-          Positioned.fill(
-            child: _HeroBackdrop(
-              connection: _c,
-              preview: privateImageOf(_c, info, wide: true),
-              full: detail?.backdrop,
-            ),
-          ),
-          Positioned(
-            left: pad,
-            top: context.sbPageTop - 40,
-            child: _BackChip(onPressed: widget.up),
-          ),
-          Positioned(
-            left: pad,
-            right: pad,
-            bottom: compact ? 28 : 44,
-            child: column,
-          ),
-        ],
+        pills: _techTags(source),
+        overview: info.overview,
+        directors: [
+          for (final p in people)
+            if (p.type == PrivatePersonType.director) p.name,
+        ].take(2).join(' / '),
+        actors: [
+          for (final p in people)
+            if (p.type == PrivatePersonType.actor) p.name,
+        ].take(4).join(' / '),
+        actions: actions,
       ),
     );
   }
 
-  static const _crewLabel = TextStyle(
-    color: SbColors.text,
-    fontWeight: FontWeight.w600,
-  );
+  /// 主推区的背景图：先铺列表里那张（多半已经下载过，进来就有），高清的下载
+  /// 好后盖在上面；竖版海报放在右半边
+  List<Widget> _heroPictures({required Uri? preview, required Uri? full}) {
+    // 人物多在画面上半部分：往上取一点
+    const alignment = Alignment(0, -.3);
+    return [
+      if (preview != null)
+        PrivateHeroPicture(connection: _c, url: preview, alignment: alignment),
+      if (full != null && full != preview)
+        PrivateHeroPicture(connection: _c, url: full, alignment: alignment),
+    ];
+  }
 
   // ───────────────────────── 选集 ─────────────────────────
 
@@ -952,7 +645,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
   }) {
     final eps = shown;
     final many = (seasons?.length ?? 0) > 1;
-    final title = _SectionTitle(
+    final title = TitleSectionTitle(
       pad: pad,
       title: '选集',
       note: eps == null || eps.isEmpty ? null : '共 ${eps.length} 集',
@@ -979,7 +672,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
           excluding: stale,
           child: IgnorePointer(
             ignoring: stale,
-            child: _Track(
+            child: TitleTrack(
               key: ValueKey(('private-episodes', listKey)),
               controller: _episodeController(
                 listKey,
@@ -1021,8 +714,8 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
 
     if (!many) {
       return [
-        _gap,
-        _row(
+        const SizedBox(height: TitlePageBody.gap),
+        _rows.row(
           _Row.episodes,
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1035,8 +728,8 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     final ids = [for (final s in seasons!) s.id];
     final names = {for (final s in seasons) s.id: s.title};
     return [
-      _gap,
-      _row(
+      const SizedBox(height: TitlePageBody.gap),
+      _rows.row(
         _Row.seasons,
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1066,11 +759,9 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
         entry: () => _seasonNode(season.id),
       ),
       const SizedBox(height: 30),
-      _row(_Row.episodes, list, entry: current),
+      _rows.row(_Row.episodes, list, entry: current),
     ];
   }
-
-  static const _gap = SizedBox(height: 56);
 
   // ───────────────────────── 其他行 ─────────────────────────
 
@@ -1087,12 +778,12 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
             p.type != PrivatePersonType.guest)
           p,
     ];
-    return _section(
+    return _rows.section(
       _Row.people,
       pad: pad,
       title: '演职人员',
       note: '共 ${ordered.length} 人',
-      child: _Track(
+      child: TitleTrack(
         pad: pad,
         height: _PersonCard.height,
         gap: 26,
@@ -1108,12 +799,12 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
 
   Widget? _stillsRow(double pad, List<Uri> stills) {
     if (stills.isEmpty) return null;
-    return _section(
+    return _rows.section(
       _Row.stills,
       pad: pad,
       title: '剧照',
       note: '共 ${stills.length} 张',
-      child: _Track(
+      child: TitleTrack(
         pad: pad,
         height: SbSize.wideH,
         itemCount: stills.length,
@@ -1137,12 +828,12 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
 
   Widget? _similarRow(double pad, List<PrivateItem> similar) {
     if (similar.isEmpty) return null;
-    return _section(
+    return _rows.section(
       _Row.similar,
       pad: pad,
       title: '相似内容',
       note: '共 ${similar.length} 部',
-      child: _Track(
+      child: TitleTrack(
         pad: pad,
         height: SbSize.gridPosterH,
         itemCount: similar.length,
@@ -1183,13 +874,13 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     if (s == null) return null;
     final cards = _mediaCards(s, versions: sources.length);
     if (cards.isEmpty) return null;
-    return _section(
+    return _rows.section(
       _Row.media,
       pad: pad,
       title: '媒体信息',
       note:
           note ?? (sources.length > 1 ? '共 ${sources.length} 个版本，显示第一个' : null),
-      child: _Track(
+      child: TitleTrack(
         pad: pad,
         height: _InfoCard.height,
         gap: 24,
@@ -1198,29 +889,6 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       ),
     );
   }
-
-  /// 一个分区：标题 + 内容，作为一行
-  Widget _section(
-    _Row row, {
-    required double pad,
-    required String title,
-    String? note,
-    required Widget child,
-  }) => Padding(
-    key: ValueKey(('section', row)),
-    padding: const EdgeInsets.only(top: 56),
-    child: _row(
-      row,
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _SectionTitle(pad: pad, title: title, note: note),
-          const SizedBox(height: 26),
-          child,
-        ],
-      ),
-    ),
-  );
 }
 
 // ═══════════════ 格式 ═══════════════
@@ -1373,201 +1041,6 @@ List<Widget> _mediaCards(PrivateMediaSource s, {required int versions}) {
 
 // ═══════════════ 组件 ═══════════════
 
-/// 主推区的背景图：先铺列表里那张（多半已经下载过，进来就有），高清的下载
-/// 好后盖在上面；竖版海报放在右半边。三层遮罩：左边压暗给文字、底部接下面的内容区、顶部给导航。
-class _HeroBackdrop extends StatelessWidget {
-  const _HeroBackdrop({
-    required this.connection,
-    required this.preview,
-    required this.full,
-  });
-  final PrivateConnection connection;
-  final Uri? preview, full;
-
-  /// 人物多在画面上半部分：往上取一点
-  static const _alignment = Alignment(0, -.3);
-
-  @override
-  Widget build(BuildContext context) => IgnorePointer(
-    child: Stack(
-      fit: StackFit.expand,
-      children: [
-        if (preview != null)
-          PrivateHeroPicture(
-            connection: connection,
-            url: preview,
-            alignment: _alignment,
-          ),
-        if (full != null && full != preview)
-          PrivateHeroPicture(
-            connection: connection,
-            url: full,
-            alignment: _alignment,
-          ),
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [
-                Color(0xF0030509),
-                Color(0xB8030509),
-                Color(0x52030509),
-                Color(0x00030509),
-              ],
-              stops: [0, .3, .55, .8],
-            ),
-          ),
-        ),
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Color(0x00030509),
-                Color(0x66030509),
-                Color(0xD9030509),
-                _seam,
-              ],
-              stops: [.3, .55, .84, 1],
-            ),
-          ),
-        ),
-        const DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0x99030509), Color(0x00030509)],
-              stops: [0, .22],
-            ),
-          ),
-        ),
-      ],
-    ),
-  );
-}
-
-/// 横向轨道：左右留 [pad]，焦点到边缘时最小滚动。电视上只跟着焦点滚，电脑和
-/// 手机上还能用触控板 / 手指拖。
-class _Track extends StatelessWidget {
-  const _Track({
-    super.key,
-    required this.pad,
-    required this.height,
-    required this.itemCount,
-    required this.itemBuilder,
-    this.gap = SbSize.cardGap,
-    this.controller,
-  });
-  final double pad, height, gap;
-  final int itemCount;
-  final IndexedWidgetBuilder itemBuilder;
-  final ScrollController? controller;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    height: height,
-    child: ListView.separated(
-      controller: controller,
-      scrollDirection: Axis.horizontal,
-      clipBehavior: Clip.none,
-      padding: EdgeInsets.symmetric(horizontal: pad),
-      physics: PlatformService.isTv
-          ? const NeverScrollableScrollPhysics()
-          : null,
-      itemCount: itemCount,
-      separatorBuilder: (_, _) => SizedBox(width: gap),
-      itemBuilder: (context, i) => SbRevealOnFocus(
-        axis: Axis.horizontal,
-        padStart: pad,
-        padEnd: pad,
-        child: itemBuilder(context, i),
-      ),
-    ),
-  );
-}
-
-class _SectionTitle extends StatelessWidget {
-  const _SectionTitle({required this.pad, required this.title, this.note});
-  final double pad;
-  final String title;
-  final String? note;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: EdgeInsets.symmetric(horizontal: pad),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.baseline,
-      textBaseline: TextBaseline.alphabetic,
-      children: [
-        Text(title, style: SbText.h3),
-        if (note != null) ...[
-          const SizedBox(width: 18),
-          Flexible(
-            child: Text(
-              note!,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: SbText.sub.copyWith(fontSize: 23),
-            ),
-          ),
-        ],
-      ],
-    ),
-  );
-}
-
-/// 评分：「★ 8.8」「影评 84%」
-class _Score extends StatelessWidget {
-  const _Score({this.icon, this.label, required this.text});
-  final IconData? icon;
-  final String? label;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      if (icon != null) ...[
-        Icon(icon, size: 28, color: SbColors.text, shadows: _lift),
-        const SizedBox(width: 6),
-      ],
-      if (label != null) ...[
-        Text(label!, style: SbText.meta.copyWith(fontSize: 23, shadows: _lift)),
-        const SizedBox(width: 8),
-      ],
-      Text(
-        text,
-        style: SbText.label.copyWith(fontSize: 26, height: 1.2, shadows: _lift),
-      ),
-    ],
-  );
-}
-
-/// 细边框小标签（分级、文件规格）
-class _Pill extends StatelessWidget {
-  const _Pill(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(9),
-      color: const Color(0x14FFFFFF),
-      border: Border.all(color: const Color(0x66FFFFFF), width: 1.5),
-    ),
-    child: Text(
-      text,
-      style: SbText.tiny.copyWith(
-        fontSize: 20,
-        color: SbColors.text,
-        height: 1.2,
-      ),
-    ),
-  );
-}
-
 /// 分集：横版剧照卡片（进度、「正在看」），下面是集号 · 时长、集名、简介
 class _EpisodeCard extends StatelessWidget {
   const _EpisodeCard({
@@ -1633,12 +1106,12 @@ class _EpisodeCard extends StatelessWidget {
           // 下面最多 22 + 27.3 + 6 + 31.2 + 6 + 58 = 150.5，[height] 留了余量
           const SizedBox(height: 22),
           if (head.isNotEmpty)
-            _cardText(head, SbText.sub.copyWith(fontSize: 21)),
+            titleCardText(head, SbText.sub.copyWith(fontSize: 21)),
           const SizedBox(height: 6),
-          _cardText(ep.title, SbText.label),
+          titleCardText(ep.title, SbText.label),
           if (overview.isNotEmpty) ...[
             const SizedBox(height: 6),
-            _cardText(
+            titleCardText(
               overview,
               SbText.sub.copyWith(fontSize: 20),
               height: 1.45,
@@ -1725,7 +1198,7 @@ class _PersonCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 18),
-          _cardText(
+          titleCardText(
             person.name,
             SbText.label.copyWith(
               fontSize: 22,
@@ -1734,7 +1207,7 @@ class _PersonCard extends StatelessWidget {
             textAlign: TextAlign.center,
           ),
           const SizedBox(height: 4),
-          _cardText(
+          titleCardText(
             _role,
             SbText.sub.copyWith(fontSize: 19),
             textAlign: TextAlign.center,
@@ -1792,11 +1265,14 @@ class _InfoCard extends StatelessWidget {
               children: [
                 Icon(icon, size: 28, color: ink),
                 const SizedBox(width: 12),
-                _cardText(title, SbText.label.copyWith(color: ink)),
+                titleCardText(title, SbText.label.copyWith(color: ink)),
                 if (note != null) ...[
                   const SizedBox(width: 12),
                   Flexible(
-                    child: _cardText(note!, SbText.sub.copyWith(color: dim)),
+                    child: titleCardText(
+                      note!,
+                      SbText.sub.copyWith(color: dim),
+                    ),
                   ),
                 ],
               ],
@@ -1811,14 +1287,14 @@ class _InfoCard extends StatelessWidget {
                     if (k.isNotEmpty)
                       SizedBox(
                         width: 108,
-                        child: _cardText(
+                        child: titleCardText(
                           k,
                           SbText.sub.copyWith(fontSize: 21, color: dim),
                           height: 1.35,
                         ),
                       ),
                     Expanded(
-                      child: _cardText(
+                      child: titleCardText(
                         value,
                         SbText.sub.copyWith(fontSize: 21, color: ink),
                         height: 1.35,
@@ -1828,7 +1304,7 @@ class _InfoCard extends StatelessWidget {
                 ),
               ),
             if (more > 0)
-              _cardText(
+              titleCardText(
                 '还有 $more 条',
                 SbText.sub.copyWith(fontSize: 19, color: dim),
                 height: 1.35,

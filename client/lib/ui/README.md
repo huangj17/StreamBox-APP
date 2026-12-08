@@ -98,7 +98,7 @@
 ## 卡片（`cards.dart`）
 
 - `SbPosterCard.poster(title:, imageUrl:, subtitle:, onPressed:, onMenu:, onPlay:, caption:)`
-  212×318（网格传 `width: 200, height: 300`，相似内容 150×225）。
+  212×318（网格和详情页的相似内容传 `width: 200, height: 300`）。
 - `SbPosterCard.wide(title:, imageUrl:, progress:, progressLabel:)` 420×236 继续观看。
 - 卡片聚焦：上浮放大 1.1、白描边 + 暗边、扫光；激活时自动记录位置，推入
   `/detail` `/aggregate-detail` `/player` 时海报从卡片放大成整屏（`launch.dart`）。
