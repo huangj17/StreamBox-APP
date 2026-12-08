@@ -163,6 +163,20 @@ class _SbLaunchLayerState extends State<SbLaunchLayer>
   }
 
   void _onLaunch() {
+    // GoRouter 在 Navigator 重建时才推入页面，didPush 正好落在构建阶段；
+    // 本层和 Navigator 是兄弟节点，这时 setState 会触发断言，挪到这一帧结束后。
+    // 新页面第一帧还是透明的，晚一帧开始放大看不出来。
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _start();
+      });
+      return;
+    }
+    _start();
+  }
+
+  void _start() {
     final f = SbLaunch.instance.flying;
     if (f == null || SbLaunch.instance.serial == _serial) return;
     _serial = SbLaunch.instance.serial;
