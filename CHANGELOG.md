@@ -264,6 +264,7 @@
 - 技术栈：Flutter + Riverpod + media_kit / Kotlin + Ktor + Gradle
 - 许可：MIT，仅供技术研究学习，使用者自行确保片源合法合规
 
+[v0.9.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.9.0
 [v0.8.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.8.0
 [v0.7.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.7.1
 [v0.7.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.7.0
