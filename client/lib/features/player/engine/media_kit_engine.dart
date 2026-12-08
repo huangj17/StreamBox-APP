@@ -9,7 +9,7 @@ import 'media_kit_subtitles.dart';
 import 'playback_target.dart';
 import 'video_engine.dart';
 
-/// 桌面端播放引擎：基于 media_kit / libmpv
+/// 基于 media_kit / libmpv 的播放引擎：桌面端全部播放，以及 iOS 的私人服务器播放
 ///
 /// 修复了旧代码 `vo: null` 的 bug（`vo=null` 是"禁用视频输出"而非"软解"）。
 /// 现在 `vo` 固定为 `gpu`，硬解由 libmpv 属性 `hwdec` 控制。

@@ -1,5 +1,5 @@
 """Run from client/: python3 integration_test/private_relay_runner.py emulator-5554
-For mobile touch + AVPlayer: python3 integration_test/private_relay_runner.py --ios <booted-simulator-UDID>
+For mobile touch + libmpv: python3 integration_test/private_relay_runner.py --ios <booted-simulator-UDID>
 For desktop libmpv: python3 integration_test/private_relay_runner.py macos
 
 Requires Flutter, FFmpeg (libx264), and a macOS desktop, Android TV AVD with adb

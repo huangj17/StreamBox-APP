@@ -1,10 +1,10 @@
 """Run from client/: python3 integration_test/private_subtitles_runner.py emulator-5554 [--shots DIR]
-For iOS (AVPlayer): python3 integration_test/private_subtitles_runner.py --ios <booted-simulator-UDID>
+For iOS (libmpv): python3 integration_test/private_subtitles_runner.py --ios <booted-simulator-UDID>
 
 Android: a 90 s MKV with four embedded text subtitle tracks (Chinese SRT marked
 default, Chinese ASS, English ASS with a track title, Japanese SRT) on an Android
 TV device or AVD. iOS: the same Chinese / English / Japanese lines as MP4 timed
-text (mov_text), since AVPlayer cannot open MKV. The media is served over a local
+text (mov_text), played by libmpv. The media is served over a local
 Range-capable HTTP fixture with a bearer token and private_subtitles_test.dart
 plays it in the real private player. With --shots the screen is captured
 whenever the test asks.

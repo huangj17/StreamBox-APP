@@ -1,5 +1,5 @@
 // Run with private_subtitles_runner.py; it generates the media and owns the fixture.
-// Android TV plays an MKV through ExoPlayer, iOS an MP4 (AVPlayer cannot open MKV).
+// Android TV plays an MKV through ExoPlayer, iOS an MP4 with timed text through libmpv.
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
@@ -60,16 +62,21 @@ Future<void> _until(
   expect(condition(), isTrue, reason: reason);
 }
 
-/// 画面上字幕层里现在的文字（描边、填色两层只取一份）
+/// 画面上字幕层里现在的文字（描边、填色两层只取一份）。Android 是
+/// ExoPlayer 的 [SubtitleCueView]，iOS 私人播放走 libmpv，是 media_kit 的
+/// [SubtitleView]（没有字幕时也画一个空文本）。
 Set<String> _shown(WidgetTester tester) => {
-  for (final e
-      in find
-          .descendant(
-            of: find.byType(SubtitleCueView),
-            matching: find.byType(RichText),
-          )
-          .evaluate())
-    (e.widget as RichText).text.toPlainText(),
+  for (final layer in [
+    find.byType(SubtitleCueView),
+    find.byType(SubtitleView),
+  ])
+    for (final e
+        in find
+            .descendant(of: layer, matching: find.byType(RichText))
+            .evaluate())
+      if ((e.widget as RichText).text.toPlainText() case final text
+          when text.trim().isNotEmpty)
+        text,
 };
 
 Future<void> _wait(WidgetTester tester, Duration d) async {
@@ -149,6 +156,8 @@ void main() {
 
   testWidgets('内嵌字幕在播放设置里列出、切换并画在画面上', (t) async {
     final android = Platform.isAndroid;
+    // The test entry point bypasses main(); iOS private playback uses libmpv.
+    if (!android) MediaKit.ensureInitialized();
     final account = PrivateConnection(
       id: 'test',
       name: 'TV',
@@ -181,7 +190,7 @@ void main() {
       await _expectShown(t, '中文字幕', 'auto (default-flagged Chinese)');
       await _screenshot(t, 'auto_zh');
     } else {
-      // AVPlayer 的自动选择跟系统辅助功能设置走，这里不假定它选哪条
+      // libmpv 的自动选择看轨道的默认标记和语言，这里不假定它选哪条
       await _wait(t, const Duration(seconds: 4));
     }
 

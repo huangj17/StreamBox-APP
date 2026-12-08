@@ -122,7 +122,7 @@ String? audioDetail(String? codec, int? channels) {
 /// 播放引擎抽象
 ///
 /// 双实现：
-/// - [MediaKitEngine] 桌面（libmpv）
+/// - [MediaKitEngine] 桌面（libmpv）；iOS 的私人服务器播放也用它
 /// - [NativeEngine]   Android / iOS（video_player / ExoPlayer / AVPlayer）
 abstract class VideoEngine {
   // ── 状态流（全部 Dart 原生类型，不暴露底层） ──

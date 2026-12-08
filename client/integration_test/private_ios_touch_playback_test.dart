@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:streambox/core/router/app_router.dart';
 import 'package:streambox/data/local/player_settings_storage.dart';
 import 'package:streambox/data/private_media/models.dart';
@@ -16,7 +18,6 @@ import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
 import 'package:streambox/ui/controls.dart';
-import 'package:video_player/video_player.dart';
 
 import '../test/support/sb_harness.dart';
 
@@ -50,8 +51,10 @@ Future<void> _tap(WidgetTester t, Finder f) async {
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   testWidgets(
-    'iPhone touch: WebDAV login, AVPlayer authenticated relay/Range, controls and saved history',
+    'iPhone touch: WebDAV login, libmpv authenticated relay/Range, controls and saved history',
     (t) async {
+      // The test entry point bypasses main().
+      MediaKit.ensureInitialized();
       final base = Uri.parse(_fixture);
       final http = HttpClient()..findProxy = (_) => 'DIRECT';
       addTearDown(() => http.close(force: true));
@@ -126,7 +129,7 @@ void main() {
       await _until(t, () => store.activeId == c.id, 'private source selected');
       router.go('/');
       await _tap(t, find.text(_title));
-      // Resume in the last third of a throttled movie so AVPlayer cannot
+      // Resume in the last third of a throttled movie so libmpv cannot
       // satisfy the seek using just its initial buffer.
       await store.checkpoint(
         c.id,
@@ -139,46 +142,51 @@ void main() {
         ),
       );
       await _tap(t, find.text('播放'));
-      final view = find.byType(VideoPlayer);
-      await _until(t, () => view.evaluate().isNotEmpty, 'native video surface');
-      final ctl = t.widget<VideoPlayer>(view).controller;
-      final relay = Uri.parse(ctl.dataSource);
+      final view = find.byType(Video);
+      await _until(t, () => view.evaluate().isNotEmpty, 'media_kit Video attached');
+      final controller = t.widget<Video>(view).controller;
+      final player = controller.player;
+      await _until(
+        t,
+        () => player.state.playing && player.state.position.inSeconds >= 93,
+        'libmpv playing after saved seek',
+      );
+      final source = player.state.playlist.medias.single;
+      final relay = Uri.parse(source.uri);
       expect(PrivateRelay.owns(relay), isTrue);
       expect(relay.host, InternetAddress.loopbackIPv4.address);
       expect(
-        ctl.httpHeaders,
+        source.httpHeaders ?? const {},
         isEmpty,
-        reason: 'AVPlayer must not receive NAS credentials',
+        reason: 'libmpv must not receive NAS credentials',
       );
-      await _until(
-        t,
-        () => ctl.value.isPlaying && ctl.value.position.inSeconds >= 93,
-        'AVPlayer playing after saved seek',
+      await controller.waitUntilFirstFrameRendered.timeout(
+        const Duration(seconds: 5),
       );
-      expect(ctl.value.size, const Size(320, 180));
-      expect(ctl.value.duration.inSeconds, 128);
+      expect(controller.rect.value!.size, const Size(320, 180));
+      expect(player.state.duration.inSeconds, 128);
 
       await t.tapAt(t.getCenter(find.byType(PrivatePlayerScreen)));
       await _tap(t, find.byIcon(Icons.pause_rounded));
-      await _until(t, () => !ctl.value.isPlaying, 'native pause');
-      final paused = (await ctl.position)!;
+      await _until(t, () => !player.state.playing, 'libmpv pause');
+      final paused = player.state.position;
       await t.pump(const Duration(milliseconds: 600));
       expect(
-        ((await ctl.position)! - paused).inMilliseconds.abs(),
+        (player.state.position - paused).inMilliseconds.abs(),
         lessThan(150),
       );
       await _tap(t, find.byIcon(Icons.forward_10_rounded));
       await _until(
         t,
-        () => ctl.value.position > paused + const Duration(seconds: 8),
+        () => player.state.position > paused + const Duration(seconds: 8),
         'touch seek',
       );
       await _tap(t, find.byIcon(Icons.play_arrow_rounded));
       await _until(
         t,
         () =>
-            ctl.value.isPlaying &&
-            ctl.value.position > paused + const Duration(seconds: 10),
+            player.state.playing &&
+            player.state.position > paused + const Duration(seconds: 10),
         'resume clock',
       );
 

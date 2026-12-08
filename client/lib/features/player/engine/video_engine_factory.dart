@@ -13,6 +13,8 @@ final videoEngineFactoryProvider = Provider((_) => createVideoEngine);
 ///
 /// - 桌面（macOS / Windows / Linux）：[MediaKitEngine]（libmpv）
 /// - Android / iOS（含 Android TV）：[NativeEngine]（ExoPlayer / AVPlayer 硬解）
+///
+/// 私人服务器播放另见 [createPrivateVideoEngine]：iOS 也走 libmpv。
 VideoEngine createVideoEngine({required bool hardwareDecode}) {
   if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
     return MediaKitEngine(hardwareDecode: hardwareDecode);
@@ -26,7 +28,13 @@ VideoEngine createPrivateVideoEngine({
   required Uri sessionUri,
 }) {
   final target = PlaybackTarget.privateSession(sessionUri);
-  if (Platform.isMacOS || Platform.isWindows || Platform.isLinux) {
+  // 私人服务器只要原文件直放，常见 MKV、DTS / TrueHD 音轨；本地中转地址也没有
+  // 扩展名，网盘直链又常回 application/octet-stream。AVPlayer 认不了这些，
+  // iOS 和桌面一样交给 libmpv。Android 仍走 ExoPlayer。
+  if (Platform.isMacOS ||
+      Platform.isWindows ||
+      Platform.isLinux ||
+      Platform.isIOS) {
     return MediaKitEngine(hardwareDecode: hardwareDecode, target: target);
   }
   return NativeEngine(target: target);

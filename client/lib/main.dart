@@ -36,8 +36,9 @@ void main() async {
       defaultTargetPlatform == TargetPlatform.windows ||
       defaultTargetPlatform == TargetPlatform.linux;
 
-  // media_kit 仅在桌面端使用（移动 / TV 走 video_player）
-  if (isDesktop) {
+  // media_kit：桌面端全部播放，以及 iOS 的私人服务器播放（其余移动 / TV 走
+  // video_player）
+  if (isDesktop || defaultTargetPlatform == TargetPlatform.iOS) {
     MediaKit.ensureInitialized();
   }
 
