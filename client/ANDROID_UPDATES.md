@@ -24,7 +24,7 @@ Android TV 和 Android 手机在启动时后台检查版本，只更新「设置
 2. 沿用仓库现有的 Android Release keystore 和签名 secrets，保持应用 ID
    `com.streambox.streambox` 和证书不变。Debug 签名安装不能被 Release 签名直接覆盖。
 3. 推送版本标签，Release workflow 构建并验证签名，从实际 APK 读取包名、版本和最低 Android 版本，
-   计算大小及 SHA-256，将 Release 说明写入 `update.json`。
+   计算大小及 SHA-256，将 Release 说明（取自 `CHANGELOG.md` 对应版本段落）写入 `update.json`。
 4. 工作流先上传 `StreamBox-v0.4.1-android.apk`，再上传 `update.json`。
    默认客户端读取最新正式 Release 的清单；清单中的 APK 地址始终指向明确的版本标签。
 

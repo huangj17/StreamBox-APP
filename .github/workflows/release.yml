@@ -19,8 +19,45 @@ defaults:
     working-directory: client
 
 jobs:
+  # 只由这个 job 建 Release，说明取自 CHANGELOG；各平台 job 等它完成后只上传产物。
+  # 否则先构建完的桌面 job 会抢先建出一个说明为空的 Release，update.json 也跟着为空。
+  release:
+    name: Create release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            client/tool/extract_release_notes.py
+          sparse-checkout-cone-mode: false
+      - name: Create release with CHANGELOG notes
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          if python3 client/tool/extract_release_notes.py --changelog CHANGELOG.md --tag "$TAG" --output "$NOTES"; then
+            CREATE_FLAGS=(--notes-file "$NOTES")
+          else
+            echo "::warning::CHANGELOG.md has no notes for $TAG; falling back to GitHub's generated notes"
+            CREATE_FLAGS=(--generate-notes)
+          fi
+          if [[ "$TAG" == *-* ]]; then CREATE_FLAGS+=(--prerelease); fi
+          if BODY="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null)"; then
+            # Manual rebuilds keep existing notes; only an empty body is filled in.
+            if [ -z "${BODY//[[:space:]]/}" ] && [ -s "$NOTES" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$NOTES"
+            fi
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" "${CREATE_FLAGS[@]}"
+          fi
+
   android:
     name: Android APK
+    needs: release
     runs-on: ubuntu-latest
     outputs:
       apk_uploaded: ${{ steps.publish.outputs.apk_uploaded }}
@@ -150,13 +187,7 @@ jobs:
           ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
         run: |
           set -euo pipefail
-          # Create the release before publishing; desktop jobs may run in parallel.
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            EXTRA_FLAGS=()
-            if [[ "$TAG" == *-* ]]; then EXTRA_FLAGS+=(--prerelease); fi
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${EXTRA_FLAGS[@]}" \
-              || gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
-          fi
+          # The release job created the release with its notes before this job started.
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/streambox-release-notes.txt"
           BUILD_TOOLS_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
           MANIFEST_SCRIPT=client/tool/generate_update_manifest.py
@@ -194,6 +225,7 @@ jobs:
 
   macos:
     name: macOS App
+    needs: release
     runs-on: macos-latest
     if: github.event_name == 'push'
     steps:
@@ -210,12 +242,15 @@ jobs:
         run: |
           cd client/build/macos/Build/Products/Release
           zip -r "$GITHUB_WORKSPACE/StreamBox-${{ github.ref_name }}-macos.zip" *.app
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: StreamBox-${{ github.ref_name }}-macos.zip
+      - name: Upload to release
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "StreamBox-$GITHUB_REF_NAME-macos.zip" --repo "$GITHUB_REPOSITORY" --clobber
 
   windows:
     name: Windows
+    needs: release
     runs-on: windows-latest
     if: github.event_name == 'push'
     steps:
@@ -231,6 +266,9 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: Compress-Archive -Path client/build/windows/x64/runner/Release/* -DestinationPath StreamBox-${{ github.ref_name }}-windows.zip
         shell: pwsh
-      - uses: softprops/action-gh-release@v3
-        with:
-          files: StreamBox-${{ github.ref_name }}-windows.zip
+      - name: Upload to release
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "StreamBox-$GITHUB_REF_NAME-windows.zip" --repo "$GITHUB_REPOSITORY" --clobber
