@@ -634,6 +634,40 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('TV: 有语音识别时键盘多一个「语音输入」键，选中后说出片名直接搜索', (tester) async {
+    final voice = _Voice('庆余年');
+    await pumpSearch(tester, voice: voice);
+    expect(find.text('语音输入'), findsOneWidget);
+    await toPhoneKey(tester);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'search-key-voice');
+    // 上面是「删除」，左边是「手机输入」，再往右进入右侧
+    await key(tester, LogicalKeyboardKey.arrowUp);
+    expect(focus(), 'search-key-delete');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), 'search-key-phone');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), isNot(startsWith('search-key-')));
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focus(), startsWith('search-key-'));
+    for (var i = 0; i < 9 && focus() != 'search-key-phone'; i++) {
+      await key(tester, LogicalKeyboardKey.arrowDown);
+    }
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'search-key-voice');
+    await key(tester, LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(voice.listens, 1);
+    expect(search.queries, ['庆余年']);
+    expect(fieldText(), '庆余年');
+    expect(focus(), 'search-kw');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('TV: 一级页面按语音键：去搜索页并开始语音识别', (tester) async {
     final voice = _Voice('西虹市首富');
     await pumpSearch(tester, voice: voice, path: '/');
@@ -650,6 +684,7 @@ void main() {
   testWidgets('没有语音识别：提示键盘输入，按语音键给出说明', (tester) async {
     await pumpSearch(tester);
     expect(find.text('电脑键盘和遥控器数字键也能直接输入'), findsOneWidget);
+    expect(find.text('语音输入'), findsNothing);
     await key(tester, LogicalKeyboardKey.browserSearch);
     expect(find.text('这台设备没有语音识别，可以用中文输入或手机输入'), findsOneWidget);
     expect(search.queries, isEmpty);

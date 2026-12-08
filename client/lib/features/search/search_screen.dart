@@ -78,25 +78,34 @@ class SearchScreen extends ConsumerStatefulWidget {
 }
 
 /// 屏幕键盘上的键：36 个字母数字（6 列 × 6 行），下面是「清空 / 删除」和
-/// 「中文输入」两行。
+/// 「中文输入 / 手机输入 / 语音输入」两行。语音输入只在有系统语音识别时显示，
+/// 给语音键被系统助手占用、按了进不了 App 的遥控器用。
 abstract final class _Keys {
   static const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
   static const clear = 36;
   static const delete = 37;
   static const ime = 38;
   static const phone = 39;
-  static const count = 40;
+  static const voice = 40;
+  static const count = 41;
 
-  static String debug(int i) =>
-      i < 36 ? letters[i] : const ['clear', 'delete', 'ime', 'phone'][i - 36];
+  static String debug(int i) => i < 36
+      ? letters[i]
+      : const ['clear', 'delete', 'ime', 'phone', 'voice'][i - 36];
 
   /// 方向键在键盘里的去处：>= 0 为键的下标；[bump] 回弹；[exitUp] 交给
-  /// 导航；[exitRight] 进入右侧。任意两个键之间最多 10 步。
+  /// 导航；[exitRight] 进入右侧。任意两个键之间最多 10 步。[hasVoice]：
+  /// 最后一行有没有「语音输入」。
   static const bump = -1;
   static const exitUp = -2;
   static const exitRight = -3;
 
-  static int move(int i, TraversalDirection d, {required int col}) {
+  static int move(
+    int i,
+    TraversalDirection d, {
+    required int col,
+    required bool hasVoice,
+  }) {
     if (i < 36) {
       final r = i ~/ 6, c = i % 6;
       return switch (d) {
@@ -130,8 +139,16 @@ abstract final class _Keys {
         TraversalDirection.down => bump,
       };
     }
+    if (i == phone) {
+      return switch (d) {
+        TraversalDirection.left => ime,
+        TraversalDirection.right => hasVoice ? voice : exitRight,
+        TraversalDirection.up => delete,
+        TraversalDirection.down => bump,
+      };
+    }
     return switch (d) {
-      TraversalDirection.left => ime,
+      TraversalDirection.left => phone,
       TraversalDirection.right => exitRight,
       TraversalDirection.up => delete,
       TraversalDirection.down => bump,
@@ -643,7 +660,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     }
     final d = SbKeys.direction(e.logicalKey);
     if (d == null) return KeyEventResult.ignored;
-    final to = _Keys.move(i, d, col: _kbdCol);
+    final to = _Keys.move(
+      i,
+      d,
+      col: _kbdCol,
+      hasVoice: ref.read(voiceAvailableProvider).valueOrNull ?? false,
+    );
     final node = _keyNodes[i];
     if (to >= 0) {
       _keyNodes[to].requestFocus();
@@ -1231,6 +1253,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   Widget _buildTv(Widget body) {
     final hidden = _kw == null ? math.min(_flying, _q.length) : 0;
+    final voice = ref.watch(voiceAvailableProvider).valueOrNull ?? false;
     return Stack(
       key: _stackKey,
       fit: StackFit.expand,
@@ -1255,6 +1278,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 const SizedBox(height: 22),
                 _SearchKeyboard(
                   nodes: _keyNodes,
+                  voice: voice,
                   onKey: (i) {
                     if (i < 36) {
                       _type(_Keys.letters[i]);
@@ -1264,8 +1288,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       _delete();
                     } else if (i == _Keys.ime) {
                       _openIme(from: _keyNodes[i].context);
-                    } else {
+                    } else if (i == _Keys.phone) {
                       _openPhone(from: _keyNodes[i].context);
+                    } else {
+                      unawaited(_listenVoice());
                     }
                   },
                   onMove: _keyMove,
@@ -1274,9 +1300,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       widget.initialKeyword?.trim().isNotEmpty != true,
                 ),
                 const SizedBox(height: 22),
-                _KeyboardTip(
-                  voice: ref.watch(voiceAvailableProvider).valueOrNull ?? false,
-                ),
+                _KeyboardTip(voice: voice),
                 if (_scopeNote case final note?) ...[
                   const SizedBox(height: 14),
                   _ScopeNote(note),

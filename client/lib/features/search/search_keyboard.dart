@@ -148,10 +148,12 @@ class _CaretState extends State<_Caret> {
 }
 
 /// 屏幕键盘（`.kbd`）：一块玻璃里 6 列的键。字母和数字 6 行，下面是
-/// 「清空 / 删除」和「中文输入 / 手机输入」。方向键在键盘里按格子走（[_Keys.move]）。
+/// 「清空 / 删除」和「中文输入 / 手机输入」，有系统语音识别时最后一行再加
+/// 「语音输入」。方向键在键盘里按格子走（[_Keys.move]）。
 class _SearchKeyboard extends StatelessWidget {
   const _SearchKeyboard({
     required this.nodes,
+    required this.voice,
     required this.onKey,
     required this.onMove,
     required this.onFocus,
@@ -159,6 +161,9 @@ class _SearchKeyboard extends StatelessWidget {
   });
 
   final List<FocusNode> nodes;
+
+  /// 显示「语音输入」键
+  final bool voice;
   final ValueChanged<int> onKey;
   final KeyEventResult Function(int index, KeyEvent event) onMove;
   final void Function(int index, bool focused) onFocus;
@@ -198,6 +203,8 @@ class _SearchKeyboard extends StatelessWidget {
       _row([
         _key(_Keys.ime, label: '中文输入', icon: Icons.keyboard_alt_outlined),
         _key(_Keys.phone, label: '手机输入', icon: Icons.phone_iphone_rounded),
+        if (voice)
+          _key(_Keys.voice, label: '语音输入', icon: Icons.mic_none_rounded),
       ]),
     ];
     return Glass(
