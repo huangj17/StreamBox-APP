@@ -229,11 +229,14 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
                 ),
             ],
           ),
+        // 第三方配置更新失败时只留报错；但本机跑不了它的插件时仍要说明，
+        // 不然只看到「0 个片源」和一条报错，看不出真正原因
         if (visible.isEmpty &&
             (builtIn ||
                 loading ||
                 group.error == null ||
-                group.warehouses.isNotEmpty))
+                group.warehouses.isNotEmpty ||
+                androidOnly))
           Container(
             padding: EdgeInsets.symmetric(
               horizontal: 32,

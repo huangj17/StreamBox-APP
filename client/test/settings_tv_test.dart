@@ -641,32 +641,39 @@ void main() {
   });
 
   testWidgets('desktop: 仅含 Android 片源的配置显示平台说明，保留更新操作', (tester) async {
-    library.replace(
-      SourceLibrary(
-        groups: {
-          _collection: SourceGroup(
-            url: _collection,
-            title: '第三方片源',
-            config: SourceConfig.fromJson({
-              'spider': 'https://plugin.example/plugin.jar',
-              'sites': [
-                {
-                  'key': 'jar',
-                  'name': 'Android 片源',
-                  'api': 'csp_Test',
-                  'type': 3,
-                },
-              ],
-            }, configUrl: _collection),
-          ),
-        },
-      ),
+    SourceLibrary withError(String? error) => SourceLibrary(
+      groups: {
+        _collection: SourceGroup(
+          url: _collection,
+          title: '第三方片源',
+          config: SourceConfig.fromJson({
+            'spider': 'https://plugin.example/plugin.jar',
+            'sites': [
+              {
+                'key': 'jar',
+                'name': 'Android 片源',
+                'api': 'csp_Test',
+                'type': 3,
+              },
+            ],
+          }, configUrl: _collection),
+          error: error,
+        ),
+      },
     );
+    library.replace(withError(null));
     await pumpPage(tester, settings: false);
     expect(find.text('第三方片源'), findsOneWidget);
     expect(find.text('此配置的片源仅支持 Android 手机和 Android TV'), findsOneWidget);
     expect(find.text('0 个片源'), findsOneWidget);
     expect(find.byKey(const ValueKey('source-refresh')), findsOneWidget);
+
+    // 更新失败时报错和平台说明都在：只看报错会以为片源是因为网络才没了
+    const failed = '更新失败，保留已保存的片源：无法解析域名 config.example，请检查网络后重试';
+    library.replace(withError(failed));
+    await tester.pumpAndSettle();
+    expect(find.text(failed), findsOneWidget);
+    expect(find.text('此配置的片源仅支持 Android 手机和 Android TV'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
