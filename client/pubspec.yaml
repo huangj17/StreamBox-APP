@@ -1,7 +1,7 @@
 name: streambox
 description: "Netflix-style streaming app for Android TV & Windows"
 publish_to: 'none'
-version: 0.9.0+10
+version: 0.9.1+11
 
 environment:
   sdk: ^3.11.4
