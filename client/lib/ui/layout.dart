@@ -202,11 +202,19 @@ class SbStateView extends StatelessWidget {
     this.actions = const [],
     this.tone,
     this.alignment = Alignment.center,
+    this.leading,
+    this.detail,
   });
 
   final IconData icon;
   final String title;
   final String? text;
+
+  /// 换掉图标圆（比如 `SbProgressRing`），大小按图标圆的 96
+  final Widget? leading;
+
+  /// 说明下面的一行小字（比如加载到了哪一步）
+  final String? detail;
 
   /// 第一个按钮自动获得焦点
   final List<SbStateAction> actions;
@@ -226,20 +234,25 @@ class SbStateView extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 96,
-              height: 96,
-              decoration: const BoxDecoration(
-                shape: BoxShape.circle,
-                color: Color(0x14FFFFFF),
-              ),
-              child: Icon(icon, size: 44, color: tone ?? SbColors.text2),
-            ),
+            leading ??
+                Container(
+                  width: 96,
+                  height: 96,
+                  decoration: const BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: Color(0x14FFFFFF),
+                  ),
+                  child: Icon(icon, size: 44, color: tone ?? SbColors.text2),
+                ),
             const SizedBox(height: 26),
             Text(title, style: SbText.h2, textAlign: TextAlign.center),
             if (text != null) ...[
               const SizedBox(height: 12),
               Text(text!, style: SbText.body, textAlign: TextAlign.center),
+            ],
+            if (detail != null) ...[
+              const SizedBox(height: 8),
+              Text(detail!, style: SbText.sub, textAlign: TextAlign.center),
             ],
             if (actions.isNotEmpty) ...[
               const SizedBox(height: 34),

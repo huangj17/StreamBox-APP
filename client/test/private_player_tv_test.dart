@@ -1113,6 +1113,38 @@ void main() {
     expect(h.store.checkpoints, isEmpty);
   });
 
+  testWidgets('打开时按步骤显示百分比，只进不退，开播后收起', (t) async {
+    final resolving = Completer<PrivateStream>();
+    final h = _Harness()
+      ..preparingRelay = Completer<void>()
+      ..setupEngine = ((e) => e.sendMetadata = false);
+    h.adapter.resolveOverride = () => resolving.future;
+    await h.open(t, advanceClock: false);
+    expect(find.text('正在打开私人影片'), findsOneWidget);
+    expect(find.text('正在读取播放信息'), findsOneWidget);
+    expect(find.text('30%'), findsOneWidget);
+
+    resolving.complete(PrivateStream(_media, position: _s(72)));
+    await t.pumpAndSettle();
+    expect(find.text('正在连接服务器'), findsOneWidget);
+    expect(find.text('40%'), findsOneWidget);
+
+    h.preparingRelay!.complete();
+    await t.pumpAndSettle();
+    expect(find.text('正在读取影片'), findsOneWidget);
+    expect(find.text('80%'), findsOneWidget);
+
+    h.engines.single.durations.add(_movie.duration);
+    await t.pumpAndSettle();
+    expect(find.text('即将开始播放'), findsOneWidget);
+    expect(find.text('96%'), findsOneWidget);
+
+    await h.advance(t);
+    expect(find.text('正在打开私人影片'), findsNothing);
+    expect(find.textContaining('%'), findsNothing);
+    await _key(t, LogicalKeyboardKey.escape);
+  });
+
   testWidgets('后台中止未完成的 resolve；前台重新解析，不启动旧会话', (t) async {
     final h = _Harness();
     final lateStream = Completer<PrivateStream>();

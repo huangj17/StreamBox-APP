@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -646,6 +647,70 @@ class SbProgressBar extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// 带百分比的进度环，和 [SbStateView] 的图标圆一样大，可以直接换掉它。
+class SbProgressRing extends StatelessWidget {
+  const SbProgressRing({super.key, required this.value, this.size = 96});
+
+  /// 0…1
+  final double value;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final v = value.clamp(0.0, 1.0);
+    return SizedBox.square(
+      dimension: size,
+      child: CustomPaint(
+        painter: _RingPainter(v),
+        child: Center(
+          child: Text(
+            '${(v * 100).round()}%',
+            style: SbText.label.copyWith(fontSize: size * .25),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RingPainter extends CustomPainter {
+  const _RingPainter(this.value);
+  final double value;
+
+  static const _stroke = 5.0;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = size.center(Offset.zero);
+    final radius = size.shortestSide / 2;
+    canvas.drawCircle(center, radius, Paint()..color = const Color(0x14FFFFFF));
+    final ring = Rect.fromCircle(center: center, radius: radius - _stroke / 2);
+    final line = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = _stroke
+      ..strokeCap = StrokeCap.round;
+    canvas.drawArc(
+      ring,
+      0,
+      2 * math.pi,
+      false,
+      line..color = const Color(0x24FFFFFF),
+    );
+    if (value > 0) {
+      canvas.drawArc(
+        ring,
+        -math.pi / 2,
+        2 * math.pi * value,
+        false,
+        line..color = Colors.white,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(_RingPainter old) => old.value != value;
 }
 
 /// 聚焦时扫过的一道光（1.1 秒，只扫一次）。光带滑向左边缘时渐隐；扫到一半

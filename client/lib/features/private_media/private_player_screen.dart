@@ -12,6 +12,7 @@ import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
 import '../../data/private_media/relay.dart';
 import '../../data/private_media/runtime.dart';
+import '../../ui/appearance.dart';
 import '../../ui/cards.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -220,6 +221,9 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   bool _ended = false, _replayFromStart = false;
   String? _error;
 
+  /// 打开到了哪一步（加载界面的百分比跟着它走）
+  _OpenStage _stage = _OpenStage.preparing;
+
   /// 正在播放的这一集（播放器里换集时和 widget.item 不同）
   late PrivateItem _item = widget.item;
 
@@ -317,6 +321,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     setState(() {
       _error = null;
       _ended = _buffering = _controls = false;
+      _stage = _OpenStage.preparing;
     });
     _danmakuClock.update(position: Duration.zero, playing: false);
     // 先看服务器自己有没有（弹幕插件、同名 .xml），没有再问弹幕服务器
@@ -342,6 +347,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       final sync = ref.read(privatePlaybackSyncProvider);
       await sync.settled(connection.id);
       if (!current()) return; // Left / retried while the previous stop drained.
+      setState(() => _stage = _OpenStage.resolving);
       final stream = await adapter.resolve(item);
       if (!current()) return;
       final revision = ref.read(
@@ -371,6 +377,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
             item;
         if (s.duration <= Duration.zero) s.duration = local.duration;
       }
+      setState(() => _stage = _OpenStage.connecting);
       final relay = await ref.read(privatePlayerRelayProvider)(
         adapter.requestRoot,
         stream.url,
@@ -382,6 +389,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       }
       s.relay = relay;
       decoding = true;
+      setState(() => _stage = _OpenStage.loading);
       final engine = ref.read(privatePlayerEngineFactoryProvider)(
         hardwareDecode: ref.read(playerSettingsStorageProvider).hardwareDecode,
         sessionUri: relay.uri,
@@ -488,6 +496,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       // Stored metadata is not evidence that the actual decoder can seek yet.
       await s.mediaReady.future;
       if (!current()) return;
+      setState(() => _stage = _OpenStage.starting);
       // The decoder's own duration can bound the resume point differently.
       final target = resumeAt();
       if (target != start) {
@@ -841,6 +850,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   Widget build(BuildContext context) {
     final s = _session;
     final side = context.design.compact ? 32.0 : SbSize.safeX;
+    final opening = _error == null && !_ended && !_exiting;
     return SbSpacePlays(
       child: PopScope(
         canPop: false,
@@ -875,6 +885,13 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                         ),
                         child: SbStateView(
                           key: ValueKey((_error != null, _ended, _exiting)),
+                          leading: opening
+                              ? _OpenProgress(
+                                  key: ValueKey(_generation),
+                                  stage: _stage,
+                                )
+                              : null,
+                          detail: opening ? _stage.label : null,
                           icon: _ended
                               ? Icons.check_circle_outline_rounded
                               : _error != null

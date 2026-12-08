@@ -464,3 +464,76 @@ extension _PrivatePanels on _PrivatePlayerScreenState {
     );
   }
 }
+
+/// 打开一个片子走到了哪一步。服务器不会告诉我们要读多少才能出画面，所以
+/// 百分比按步骤算：每一步在自己那一段里先快后慢地往上走，走不完就停在
+/// 这一段的顶上等，进了下一步再接着走，只进不退。
+enum _OpenStage {
+  preparing(.06, 600, '正在准备'),
+  resolving(.30, 2500, '正在读取播放信息'),
+  connecting(.40, 1000, '正在连接服务器'),
+  loading(.80, 5000, '正在读取影片'),
+  starting(.96, 3000, '即将开始播放');
+
+  const _OpenStage(this.ceiling, this.millis, this.label);
+
+  /// 这一步走完时停在哪
+  final double ceiling;
+
+  /// 走到 [ceiling] 大概要多久
+  final int millis;
+  final String label;
+}
+
+/// 打开时代替图标圆的百分比进度环。换集、重试会换一个 key，从 0 开始。
+class _OpenProgress extends StatefulWidget {
+  const _OpenProgress({super.key, required this.stage});
+  final _OpenStage stage;
+
+  @override
+  State<_OpenProgress> createState() => _OpenProgressState();
+}
+
+class _OpenProgressState extends State<_OpenProgress>
+    with SingleTickerProviderStateMixin {
+  late final _c = AnimationController(vsync: this);
+  bool _started = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    _walk();
+  }
+
+  @override
+  void didUpdateWidget(_OpenProgress old) {
+    super.didUpdateWidget(old);
+    if (old.stage != widget.stage) _walk();
+  }
+
+  void _walk() {
+    final stage = widget.stage;
+    if (_c.value >= stage.ceiling) return;
+    unawaited(
+      _c.animateTo(
+        stage.ceiling,
+        duration: context.sbDur(Duration(milliseconds: stage.millis)),
+        curve: Curves.easeOutCubic,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: _c,
+    builder: (_, _) => SbProgressRing(value: _c.value),
+  );
+}
