@@ -181,12 +181,22 @@ class StageBlurScope extends InheritedNotifier<StageBlur> {
 }
 
 /// 整屏背景图层：背景图 + 三条遮罩渐变。放在 Navigator 下面，页面背景透明。
+///
+/// 竖屏（手机）时清晰的背景图只画在顶部一块横幅里（[bannerHeight]），底边
+/// 渐隐到底色：横版剧照铺满整个竖屏要放大近四倍。模糊的背景仍铺满整屏。
 class StageBackdrop extends ConsumerStatefulWidget {
   const StageBackdrop({
     super.key,
     required this.blur,
     this.privateOnly = false,
   });
+
+  /// 竖屏时顶部横幅的高度；横屏时为 null（铺满整屏）。页面可以按它把主推
+  /// 内容放在横幅底部。
+  static double? bannerHeight(Size size) {
+    if (size.height <= size.width) return null;
+    return math.min(size.width * 1.25, size.height * .62);
+  }
 
   /// 正在使用私人服务器：只显示自带图片（[BackdropSpec.image]，用连接自己的
   /// 凭据取的图），图片地址和按片名查封面都不用，没有图时只画颜色渐变。
@@ -632,6 +642,27 @@ class _LayerView extends StatelessWidget {
       parent: layer.controller,
       curve: Curves.easeOutQuad,
     );
+    return AnimatedBuilder(
+      animation: fade,
+      builder: (_, child) => Opacity(
+        opacity: fade.value,
+        child: Transform.scale(scale: 1.07 - 0.07 * fade.value, child: child),
+      ),
+      // inset: -2%
+      child: LayoutBuilder(
+        builder: (context, c) => OverflowBox(
+          minWidth: c.maxWidth * 1.04,
+          maxWidth: c.maxWidth * 1.04,
+          minHeight: c.maxHeight * 1.04,
+          maxHeight: c.maxHeight * 1.04,
+          child: _content(context, StageBackdrop.bannerHeight(c.biggest)),
+        ),
+      ),
+    );
+  }
+
+  /// [banner]：竖屏时清晰图所在横幅的高度（不含 -2% 外扩）
+  Widget _content(BuildContext context, double? banner) {
     Widget content;
     final img = layer.image;
     if (img == null) {
@@ -643,7 +674,20 @@ class _LayerView extends StatelessWidget {
         _ => null,
       };
       final wantBlur = mode == BackdropMode.soft || mode == BackdropMode.dim;
-      Widget crisp = layer.portrait
+      Widget crisp = banner != null
+          ? SbBanner(
+              // 外扩的 2% 在顶部，横幅底边仍落在原来的位置
+              height: banner * 1.02,
+              child: RawImage(
+                image: img,
+                fit: BoxFit.cover,
+                alignment: layer.portrait
+                    ? Alignment.topCenter
+                    : layer.spec.alignment,
+                filterQuality: FilterQuality.medium,
+              ),
+            )
+          : layer.portrait
           ? _PosterLayout(
               image: img,
               background: layer.posterBg,
@@ -689,27 +733,38 @@ class _LayerView extends StatelessWidget {
         ],
       );
     }
-    return AnimatedBuilder(
-      animation: fade,
-      builder: (_, child) => Opacity(
-        opacity: fade.value,
-        child: Transform.scale(scale: 1.07 - 0.07 * fade.value, child: child),
-      ),
-      // inset: -2%
-      child: LayoutBuilder(
-        builder: (context, c) => OverflowBox(
-          minWidth: c.maxWidth * 1.04,
-          maxWidth: c.maxWidth * 1.04,
-          minHeight: c.maxHeight * 1.04,
-          maxHeight: c.maxHeight * 1.04,
-          child: content,
-        ),
-      ),
-    );
+    return content;
   }
 }
 
-/// 竖版海报：整屏铺模糊压暗的海报，清晰海报靠右，左边缘羽化。
+/// 竖屏的清晰背景图：顶部一块横幅，底边渐隐到底色。高度见
+/// [StageBackdrop.bannerHeight]；舞台背景和私人服务器详情页的背景图共用。
+class SbBanner extends StatelessWidget {
+  const SbBanner({super.key, required this.height, required this.child});
+  final double height;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.topCenter,
+    child: SizedBox(
+      width: double.infinity,
+      height: height,
+      child: ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (r) => const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF000000), Color(0x00000000)],
+          stops: [.62, 1],
+        ).createShader(r),
+        child: child,
+      ),
+    ),
+  );
+}
+
+/// 竖版海报：整屏铺模糊压暗的海报，清晰海报见 [SbPortraitPoster]。
 class _PosterLayout extends StatelessWidget {
   const _PosterLayout({
     required this.image,
@@ -733,29 +788,50 @@ class _PosterLayout extends StatelessWidget {
             fit: BoxFit.cover,
             filterQuality: FilterQuality.medium,
           ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: FractionallySizedBox(
-            widthFactor: .5,
-            heightFactor: 1,
-            child: ShaderMask(
-              blendMode: BlendMode.dstIn,
-              shaderCallback: (r) => const LinearGradient(
-                colors: [Color(0x00000000), Color(0xFF000000)],
-                stops: [0, .45],
-              ).createShader(r),
-              child: RawImage(
-                image: image,
-                fit: BoxFit.cover,
-                alignment: alignment,
-                filterQuality: FilterQuality.medium,
-              ),
-            ),
+        SbPortraitPoster(
+          alignment: alignment,
+          image: (fit, alignment) => RawImage(
+            image: image,
+            fit: fit,
+            alignment: alignment,
+            filterQuality: FilterQuality.medium,
           ),
         ),
       ],
     );
   }
+}
+
+/// 横屏时竖版海报的清晰层：放在右半边、左边缘羽化（竖屏见 [SbBanner]）。
+/// [image] 按给定的 fit / alignment 画出图片。
+class SbPortraitPoster extends StatelessWidget {
+  const SbPortraitPoster({
+    super.key,
+    required this.image,
+    this.alignment = Alignment.center,
+  });
+
+  final Widget Function(BoxFit fit, Alignment alignment) image;
+
+  /// 海报的裁切位置
+  final Alignment alignment;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.centerRight,
+    child: FractionallySizedBox(
+      widthFactor: .5,
+      heightFactor: 1,
+      child: ShaderMask(
+        blendMode: BlendMode.dstIn,
+        shaderCallback: (r) => const LinearGradient(
+          colors: [Color(0x00000000), Color(0xFF000000)],
+          stops: [0, .45],
+        ).createShader(r),
+        child: image(BoxFit.cover, alignment),
+      ),
+    ),
+  );
 }
 
 /// 没有图片时：用片名算出的颜色画一张柔和的渐变

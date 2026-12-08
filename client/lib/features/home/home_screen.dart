@@ -1392,12 +1392,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         Widget reveal(Widget child) =>
             SbRevealOnFocus(padStart: 170, padEnd: 60, child: child);
         if (i == 0) {
-          return reveal(
-            Padding(
-              padding: const EdgeInsets.fromLTRB(48, 0, 48, 36),
-              child: feature,
-            ),
+          Widget hero = Padding(
+            padding: const EdgeInsets.fromLTRB(48, 0, 48, 36),
+            child: feature,
           );
+          // 竖屏：背景图只是顶部一块横幅，主推放在横幅底部，内容行接在下面
+          final banner = StageBackdrop.bannerHeight(context.design.size);
+          if (banner != null) {
+            hero = ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: math.max(0, banner - context.sbPageTop),
+              ),
+              child: Align(alignment: Alignment.bottomLeft, child: hero),
+            );
+          }
+          return reveal(hero);
         }
         final s = shelves[i - 1];
         final c = s.category;

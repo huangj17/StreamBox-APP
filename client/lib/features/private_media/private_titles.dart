@@ -11,6 +11,7 @@ import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
 import '../../data/private_media/runtime.dart';
 import '../../ui/backdrop.dart';
+import '../../ui/design_canvas.dart';
 import '../../ui/tokens.dart';
 import '../../widgets/letter_poster.dart';
 
@@ -276,7 +277,8 @@ class PrivatePicture extends ConsumerWidget {
 }
 
 /// 详情页主推区的背景图：横图铺满；竖图（WebDAV 没有横版背景时退回的海报、
-/// 只有海报的片子）放在右半边，左边缘羽化，和舞台背景的竖版海报一样。
+/// 只有海报的片子）和舞台背景的竖版海报一样交给 [SbPortraitPoster]。竖屏
+/// （手机）时和舞台背景一样只画顶部一块横幅（[SbBanner]）。
 /// 取不到时什么也不画（后面是舞台背景）。
 class PrivateHeroPicture extends ConsumerStatefulWidget {
   const PrivateHeroPicture({
@@ -346,36 +348,25 @@ class _PrivateHeroPictureState extends ConsumerState<PrivateHeroPicture> {
     _watch(bytes);
     _building = false;
     final image = _image!;
+    Widget picture(BoxFit fit, Alignment alignment) => Image(
+      image: image,
+      fit: fit,
+      alignment: alignment,
+      gaplessPlayback: true,
+      filterQuality: FilterQuality.medium,
+    );
+    final banner = StageBackdrop.bannerHeight(context.design.size);
     return switch (_portrait) {
       null => const SizedBox.shrink(),
-      false => Image(
-        image: image,
-        fit: BoxFit.cover,
-        alignment: widget.alignment,
-        gaplessPlayback: true,
-        filterQuality: FilterQuality.medium,
-      ),
-      true => Align(
-        alignment: Alignment.centerRight,
-        child: FractionallySizedBox(
-          widthFactor: .5,
-          heightFactor: 1,
-          child: ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (r) => const LinearGradient(
-              colors: [Color(0x00000000), Color(0xFF000000)],
-              stops: [0, .45],
-            ).createShader(r),
-            child: Image(
-              image: image,
-              fit: BoxFit.cover,
-              alignment: Alignment.topCenter,
-              gaplessPlayback: true,
-              filterQuality: FilterQuality.medium,
-            ),
-          ),
+      final bool portrait when banner != null => SbBanner(
+        height: banner,
+        child: picture(
+          BoxFit.cover,
+          portrait ? Alignment.topCenter : widget.alignment,
         ),
       ),
+      false => picture(BoxFit.cover, widget.alignment),
+      true => SbPortraitPoster(alignment: Alignment.topCenter, image: picture),
     };
   }
 }

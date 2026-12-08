@@ -5,6 +5,7 @@ import '../../../data/models/watch_history.dart';
 import '../../../ui/appearance.dart';
 import '../../../ui/cards.dart';
 import '../../../ui/controls.dart';
+import '../../../ui/design_canvas.dart';
 import '../../../ui/layout.dart';
 import '../../../ui/tokens.dart';
 import '../../shared/title_actions.dart';
@@ -134,6 +135,7 @@ class _HomeFeatureState extends State<HomeFeature>
             history: widget.history,
             kicker: widget.kicker,
             compact: compact,
+            stretch: _stretch,
           );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -218,37 +220,48 @@ class _HomeFeatureState extends State<HomeFeature>
     );
   }
 
+  /// 手机竖屏：信息区用满屏宽（进度条拉满一行、两个按钮平分一行）
+  bool get _stretch => widget.compact && context.design.portrait;
+
   Widget _actions(VideoItem v) {
     final compact = widget.compact;
+    final stretch = _stretch;
     final h = compact ? 56.0 : SbSize.button;
+    Widget grow(Widget button) => stretch ? Expanded(child: button) : button;
     return Row(
-      mainAxisSize: MainAxisSize.min,
+      mainAxisSize: stretch ? MainAxisSize.max : MainAxisSize.min,
       children: [
-        Builder(
-          builder: (ctx) => SbButton(
-            label: widget.history != null ? '继续播放' : '播放',
-            icon: Icons.play_arrow_rounded,
-            primary: true,
-            height: h,
-            focusNode: widget.playNode,
-            autofocus: widget.autofocus,
-            debugLabel: 'home-play',
-            ensureVisible: false,
-            onPressed: widget.onPlay,
-            onMenu: () => widget.onMenu(ctx),
+        grow(
+          Builder(
+            builder: (ctx) => SbButton(
+              label: widget.history != null ? '继续播放' : '播放',
+              icon: Icons.play_arrow_rounded,
+              primary: true,
+              height: h,
+              expand: stretch,
+              focusNode: widget.playNode,
+              autofocus: widget.autofocus,
+              debugLabel: 'home-play',
+              ensureVisible: false,
+              onPressed: widget.onPlay,
+              onMenu: () => widget.onMenu(ctx),
+            ),
           ),
         ),
         SizedBox(width: compact ? 16 : 20),
-        Builder(
-          builder: (ctx) => SbButton(
-            label: '详情',
-            icon: Icons.info_outline_rounded,
-            height: h,
-            focusNode: widget.infoNode,
-            debugLabel: 'home-info',
-            ensureVisible: false,
-            onPressed: widget.onInfo,
-            onMenu: () => widget.onMenu(ctx),
+        grow(
+          Builder(
+            builder: (ctx) => SbButton(
+              label: '详情',
+              icon: Icons.info_outline_rounded,
+              height: h,
+              expand: stretch,
+              focusNode: widget.infoNode,
+              debugLabel: 'home-info',
+              ensureVisible: false,
+              onPressed: widget.onInfo,
+              onMenu: () => widget.onMenu(ctx),
+            ),
           ),
         ),
         SizedBox(width: compact ? 16 : 20),
@@ -323,12 +336,16 @@ class _FeatureInfo extends StatelessWidget {
     required this.history,
     required this.kicker,
     required this.compact,
+    required this.stretch,
   });
 
   final VideoItem video;
   final WatchHistory? history;
   final List<String> kicker;
   final bool compact;
+
+  /// 手机竖屏：进度条拉满一行，简介多一行
+  final bool stretch;
 
   static final _titleStyle = SbText.display.copyWith(
     shadows: const [
@@ -341,6 +358,7 @@ class _FeatureInfo extends StatelessWidget {
     final desc = _plain(video.description);
     final movie = (video.mediaType ?? '').contains('电影');
     final meta = _meta();
+    final progress = stretch ? _fullProgress() : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -381,14 +399,15 @@ class _FeatureInfo extends StatelessWidget {
               : _titleStyle,
           minSize: compact ? 48 : 76,
         ),
-        if (meta.isNotEmpty) ...[
+        if (progress != null || meta.isNotEmpty) ...[
           SizedBox(height: compact ? 16 : 22),
-          Wrap(
-            spacing: 22,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: meta,
-          ),
+          progress ??
+              Wrap(
+                spacing: 22,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: meta,
+              ),
         ],
         if (desc.isNotEmpty) ...[
           SizedBox(height: compact ? 16 : 22),
@@ -396,7 +415,7 @@ class _FeatureInfo extends StatelessWidget {
             constraints: const BoxConstraints(maxWidth: 720),
             child: Text(
               desc,
-              maxLines: 2,
+              maxLines: stretch ? 3 : 2,
               overflow: TextOverflow.ellipsis,
               style: SbText.body.copyWith(
                 height: 1.62,
@@ -405,6 +424,28 @@ class _FeatureInfo extends StatelessWidget {
             ),
           ),
         ],
+      ],
+    );
+  }
+
+  /// 只有观看记录的条目：「第几集 剩几分钟」后面的进度条拉满这一行
+  Widget? _fullProgress() {
+    final h = history;
+    if (h == null || h.durationMs <= 0) return null;
+    if (video.year != null || video.score != null) return null;
+    return Row(
+      children: [
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Text(
+            progressLabel(h),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: SbText.meta,
+          ),
+        ),
+        const SizedBox(width: 22),
+        Expanded(child: SbProgressBar(value: h.progress, height: 5)),
       ],
     );
   }

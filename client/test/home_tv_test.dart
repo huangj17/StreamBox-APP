@@ -24,7 +24,10 @@ import 'package:streambox/features/home/home_screen.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/home/widgets/home_shelf.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
+import 'package:streambox/ui/backdrop.dart';
 import 'package:streambox/ui/cards.dart';
+import 'package:streambox/ui/controls.dart';
+import 'package:streambox/ui/design_canvas.dart';
 import 'package:streambox/ui/nav.dart';
 import 'package:streambox/ui/overlays.dart';
 import 'package:streambox/ui/root.dart';
@@ -753,6 +756,26 @@ void main() {
     expect(find.text('继续播放'), findsOneWidget);
     expect(find.text('继续观看'), findsWidgets);
     expect(find.text('电影'), findsOneWidget);
+    // 竖屏手机：主推区用满屏宽，两个按钮平分一行，收藏贴着右边距
+    Rect rectOf(String label) => tester.getRect(
+      find.byWidgetPredicate(
+        (w) =>
+            (w is SbButton && w.debugLabel == label) ||
+            (w is SbRoundButton && w.debugLabel == label),
+      ),
+    );
+    final play = rectOf('home-play'), info = rectOf('home-info');
+    final fav = rectOf('home-fav');
+    expect(play.width, moreOrLessEquals(info.width, epsilon: 1));
+    expect(390 - fav.right, moreOrLessEquals(play.left, epsilon: 1));
+    // 背景图只是顶部一块横幅：主推按钮落在横幅底部，内容行接在横幅下面
+    const screen = Size(390, 844);
+    final scale = DesignCanvas.scaleFor(screen, mobile: true);
+    final banner = StageBackdrop.bannerHeight(screen / scale)! * scale;
+    expect(play.bottom, lessThanOrEqualTo(banner));
+    expect(play.bottom, greaterThan(banner - 40));
+    final shelf = tester.getRect(find.byType(HomeShelf).first);
+    expect(shelf.top, greaterThanOrEqualTo(banner - 1));
     final list = find.descendant(
       of: find.byType(HomeScreen),
       matching: find.byType(Scrollable),
