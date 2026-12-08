@@ -491,6 +491,36 @@ void main() {
   );
 
   test(
+    'A catalog that never synced retries on resume, then throttles again',
+    () async {
+      final storage = FakeLiveStorage()
+        ..items = []
+        ..selection = null;
+      var count = 0;
+      var fail = true;
+      final repository = FakeLiveRepository()
+        ..catalogResponse = () {
+          count++;
+          return fail
+              ? Future.error(const SocketException('network restricted'))
+              : Future.value(LiveSourceCatalog.fromJson([]));
+        };
+      final notifier = LiveNotifier(storage, repository);
+      addTearDown(notifier.dispose);
+      await notifier.syncCatalog();
+      expect(count, 1);
+      expect(notifier.state.catalogError, isNotNull);
+      // 联网权限给了之后回到前台：不用等半小时
+      fail = false;
+      await notifier.syncCatalog();
+      expect(count, 2);
+      expect(notifier.state.catalogSyncedAt, isNotNull);
+      await notifier.syncCatalog();
+      expect(count, 2);
+    },
+  );
+
+  test(
     'Dispose cancels a pending catalog request and ignores its late result',
     () async {
       final storage = FakeLiveStorage()..items = [];

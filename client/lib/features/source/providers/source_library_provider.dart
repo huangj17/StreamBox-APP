@@ -405,10 +405,14 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
 
   /// Resume is throttled by attempts (including failures), so switching windows
   /// or an unavailable server cannot create a tight request loop.
+  ///
+  /// 从没同步成功过（比如刚装好、系统的联网权限弹窗还没点）时不节流：没有片源
+  /// 可用，等半小时没有意义；回到前台由用户操作触发，进行中的请求会合并。
   Future<void> refreshOfficialIfStale() async {
     if (!_restored || _disposed || !_foreground) return;
     final last = _lastOfficialAttempt;
-    if (last != null &&
+    if (storage.getOfficialSnapshot() != null &&
+        last != null &&
         _now().difference(last) < OfficialSources.refreshInterval) {
       return;
     }

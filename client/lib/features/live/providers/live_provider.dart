@@ -133,7 +133,11 @@ class LiveNotifier extends StateNotifier<LiveState> {
     if (!mounted) return Future.value();
     if (_catalogJob != null) return _catalogJob!;
     final last = _lastCatalogAttempt ?? state.catalogSyncedAt;
+    // 从没同步成功、上次又失败了（比如联网权限弹窗还没点）：回到前台就重试
+    final neverSynced =
+        state.catalogSyncedAt == null && state.catalogError != null;
     if (!force &&
+        !neverSynced &&
         last != null &&
         DateTime.now().difference(last) < LiveSources.refreshInterval) {
       return Future.value();

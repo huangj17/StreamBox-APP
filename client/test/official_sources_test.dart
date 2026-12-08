@@ -701,6 +701,25 @@ void main() {
     expect(adapter.requests, hasLength(4));
   });
 
+  test('从没同步成功过时回到前台立即重试，成功后恢复节流', () async {
+    // 刚装好：联网权限还没给，启动同步失败，也没有缓存
+    adapter.status = 503;
+    await start();
+    expect(storage.getOfficialSnapshot(), isNull);
+    expect(library.state.groups[_url]!.needsInitialSync, isTrue);
+    expect(adapter.requests, hasLength(1));
+    await library.refreshOfficialIfStale();
+    expect(adapter.requests, hasLength(2));
+    // 允许联网后回到前台，不用等半小时
+    adapter.status = 200;
+    await library.refreshOfficialIfStale();
+    expect(adapter.requests, hasLength(3));
+    expect(storage.getOfficialSnapshot(), isNotNull);
+    expect(library.state.groups[_url]!.needsInitialSync, isFalse);
+    await library.refreshOfficialIfStale();
+    expect(adapter.requests, hasLength(3));
+  });
+
   test('官方分组不可移除；dispose 后迟到的结果不写入缓存', () async {
     await start();
     await library.remove(_url);
