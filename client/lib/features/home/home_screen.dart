@@ -923,9 +923,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   // ── 空 / 出错 ──
 
   Widget _stateFrame(Widget child) => Padding(
-    padding: const EdgeInsets.fromLTRB(
+    padding: EdgeInsets.fromLTRB(
       SbSize.gutter,
-      SbSize.pageTop,
+      context.sbPageTop,
       SbSize.gutter,
       SbSize.safeY,
     ),
@@ -1361,7 +1361,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     if (compact) {
       return ListView(
         physics: const NeverScrollableScrollPhysics(),
-        padding: const EdgeInsets.only(top: SbSize.pageTop),
+        padding: EdgeInsets.only(top: context.sbPageTop),
         children: [
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 48),
@@ -1385,7 +1385,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     // 整页竖向滚动，分类在滚到附近时才加载。
     return ListView.builder(
       controller: _compactScroll,
-      padding: const EdgeInsets.only(top: SbSize.pageTop, bottom: 60),
+      padding: EdgeInsets.only(top: context.sbPageTop, bottom: 60),
       itemCount: 1 + shelves.length,
       itemBuilder: (context, i) {
         Widget reveal(Widget child) =>

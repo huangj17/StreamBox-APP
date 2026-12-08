@@ -22,6 +22,8 @@ import 'package:streambox/features/library/library_screen.dart';
 import 'package:streambox/features/mine/mine_screen.dart';
 import 'package:streambox/ui/appearance.dart';
 import 'package:streambox/ui/cards.dart';
+import 'package:streambox/ui/layout.dart';
+import 'package:streambox/ui/nav.dart';
 import 'package:streambox/ui/overlays.dart';
 import 'package:streambox/ui/root.dart';
 import 'package:streambox/ui/shell.dart';
@@ -902,5 +904,35 @@ void main() {
     expect(offset(), 0);
     expect(find.byType(SbShell), findsOneWidget);
     expect(SbRoot.modeFor('/library').name, 'soft');
+  });
+
+  testWidgets('手机竖屏：导航和标题在状态栏下面，海报网格三列', (tester) async {
+    // 412×915 的手机，状态栏（含挖孔）48
+    tester.view.physicalSize = const Size(1236, 2745);
+    tester.view.devicePixelRatio = 3;
+    tester.view.padding = const FakeViewPadding(top: 144);
+    addTearDown(tester.view.reset);
+    SbToast.current.value = null;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: testOverrides(),
+        child: sbTestApp(router: testRouter(), mobile: true),
+      ),
+    );
+    await settle(tester);
+
+    final nav = tester.getRect(find.byType(SbNav));
+    expect(nav.top, greaterThanOrEqualTo(48));
+    expect(
+      tester.getRect(find.byType(SbPageHeader)).top,
+      greaterThan(nav.bottom),
+    );
+
+    final cards = find.byType(SbPosterCard).evaluate().toList();
+    final firstTop = tester.getRect(find.byWidget(cards.first.widget)).top;
+    final firstRow = cards.where(
+      (e) => (tester.getRect(find.byWidget(e.widget)).top - firstTop).abs() < 1,
+    );
+    expect(firstRow.length, 3);
   });
 }

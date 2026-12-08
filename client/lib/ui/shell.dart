@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+import 'design_canvas.dart';
 import 'focus.dart';
 import 'nav.dart';
 import 'overlays.dart';
 import 'page_keys.dart';
+import 'tokens.dart';
 
 /// 一级页面外壳：顶部水滴导航 + 当前分区页面。
 ///
@@ -134,7 +136,7 @@ class _SbShellState extends State<SbShell> {
               child: FocusScope(node: _pages, child: widget.child),
             ),
             Positioned(
-              top: 54,
+              top: SbSize.navTop + context.sbTopShift,
               left: 0,
               right: 0,
               child: Center(

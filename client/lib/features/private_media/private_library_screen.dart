@@ -550,7 +550,7 @@ class _PrivateLibraryScreenState extends ConsumerState<PrivateLibraryScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const SizedBox(height: SbSize.pageTop),
+          SizedBox(height: context.sbPageTop),
           Padding(
             padding: EdgeInsets.symmetric(horizontal: gutter),
             child: header,

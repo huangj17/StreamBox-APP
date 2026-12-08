@@ -131,6 +131,9 @@
 - 返回键：页面内 → 回到顶部（焦点到导航）→ 回首页 → 再按一次退出。
 - 一级页面可用 `SbShellScope.maybeOf(context)` 拿 `toTop`（回到顶部时触发，
   页面把滚动位置复位）。页面内容从 `top: 150` 开始（导航在 54–130）。
+  手机上导航和页面内容整体下移到状态栏下面：一级页面的内容起点用
+  `context.sbPageTop`（不要直接写 `SbSize.pageTop`），推入的页面顶部留白至少
+  `context.sbStatusBar + 24`（`design_canvas.dart`）。电视、电脑上两者不变。
 - `SbShellScope.maybeOf(context)?.setEntry(focusNode)`：焦点在导航上按下键时落在
   这个节点上（搜索页 = 键盘的 A，设置页 = 当前分区，首页 = 主推区「播放」）；
   不登记就按位置找最近的。页面 dispose 时 `setEntry(null)`。

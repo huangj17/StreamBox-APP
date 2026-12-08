@@ -20,7 +20,8 @@ import '../shared/title_actions.dart';
 import 'library_data.dart';
 
 /// 海报网格的排布（`.grid`：7 列 200×300，列距 40，行距 82，
-/// padding 40 120 160）。电脑窗口更宽时列数增加；手机上卡片撑满宽度。
+/// padding 40 120 160）。电脑窗口更宽时列数增加；手机上按 180 宽排列数
+/// （竖屏三列，列距 20、行距 30），卡片撑满宽度。
 @immutable
 class LibraryGridMetrics {
   const LibraryGridMetrics._({
@@ -36,9 +37,11 @@ class LibraryGridMetrics {
   factory LibraryGridMetrics.of(BuildContext context, double width) {
     final compact = context.design.compact;
     final gutter = compact ? 48.0 : SbSize.gutter;
-    final gapX = compact ? 28.0 : 40.0;
-    final gapY = compact ? 44.0 : 82.0;
-    const w = SbSize.gridPosterW;
+    final gapX = compact ? 20.0 : 40.0;
+    final gapY = compact ? 30.0 : 82.0;
+    // 手机竖屏画布约 720 宽：按 180 算能排三列（卡片约 195×292），
+    // 两列时海报太大、一屏只有两行多
+    final w = compact ? 180.0 : SbSize.gridPosterW;
     final avail = width - gutter * 2;
     final cols = ((avail + gapX) / (w + gapX)).floor().clamp(2, 14);
     if (compact) {

@@ -116,4 +116,14 @@ class DesignMetrics extends InheritedWidget {
 
 extension DesignMetricsContext on BuildContext {
   DesignMetrics get design => DesignMetrics.of(this);
+
+  /// 手机状态栏（含挖孔）占掉的顶部高度，设计像素；电视、电脑上是 0。
+  double get sbStatusBar => MediaQuery.paddingOf(this).top;
+
+  /// 一级页面的导航水滴、Toast 和内容整体下移多少：手机上导航水滴贴在状态栏
+  /// 下面 14 处，不压住状态栏和挖孔；电视、电脑上是 0。
+  double get sbTopShift => math.max(0, sbStatusBar + 14 - SbSize.navTop);
+
+  /// 一级页面内容的起点（导航水滴下面），即 [SbSize.pageTop] 加上 [sbTopShift]。
+  double get sbPageTop => SbSize.pageTop + sbTopShift;
 }

@@ -746,7 +746,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
         ),
         Positioned(
           left: side,
-          top: SbSize.pageTop,
+          top: context.sbPageTop,
           bottom: compact ? 40 : 60,
           width: compact ? null : 590,
           right: compact ? side : null,
@@ -802,7 +802,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
           ),
         Positioned(
           right: side,
-          top: SbSize.pageTop,
+          top: context.sbPageTop,
           child: LiveNumberBadge(
             input: _numbers,
             nameOf: (n) => n >= 1 && n <= catalog.stations.length
@@ -871,7 +871,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
         state.catalogError ?? (url == null ? null : state.errors[url]);
     final side = context.design.compact ? 40.0 : SbSize.gutter;
     return Padding(
-      padding: EdgeInsets.fromLTRB(side, SbSize.pageTop, side, 60),
+      padding: EdgeInsets.fromLTRB(side, context.sbPageTop, side, 60),
       child: SbStateView(
         icon: loading ? Icons.live_tv_rounded : Icons.tv_off_rounded,
         tone: !loading && error != null ? SbColors.bad : null,

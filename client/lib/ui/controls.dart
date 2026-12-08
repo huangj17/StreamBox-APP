@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../widgets/tv_focus.dart';
 import 'appearance.dart';
+import 'design_canvas.dart';
 import 'focus.dart';
 import 'glass.dart';
 import 'tokens.dart';
@@ -30,7 +31,13 @@ class SbFocusScale extends StatelessWidget {
   );
 }
 
-/// 玻璃按钮（`.btn`）：72 高的胶囊，聚焦时变成亮白玻璃配深色字并放大 1.07。
+/// 撑满一行的按钮（详情页面板里的播放、收藏）聚焦时放大多少。手机上不放大：
+/// 触屏不靠放大找焦点，放大了会比同一列的其他按钮宽一圈。
+double sbWideFocusScale(BuildContext context) =>
+    context.design.mobile ? 1 : 1.07;
+
+/// 玻璃按钮（`.btn`）：72 高的胶囊，聚焦时变成亮白玻璃配深色字并放大 1.07
+/// （撑满一行的按钮在手机上不放大，见 [sbWideFocusScale]）。
 class SbButton extends StatelessWidget {
   const SbButton({
     super.key,
@@ -134,7 +141,7 @@ class SbButton extends StatelessWidget {
         );
         return SbFocusScale(
           focused: focused,
-          scale: 1.07,
+          scale: expand ? sbWideFocusScale(context) : 1.07,
           child: Glass(
             height: height,
             radius: height / 2,

@@ -1237,7 +1237,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       children: [
         Positioned(
           left: SbSize.safeX,
-          top: SbSize.pageTop,
+          top: context.sbPageTop,
           width: 600,
           child: SbFocusRegion(
             name: 'search-kbd',
@@ -1313,7 +1313,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   Widget _buildCompact(Widget body) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(40, SbSize.pageTop, 40, 0),
+      padding: EdgeInsets.fromLTRB(40, context.sbPageTop, 40, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

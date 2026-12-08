@@ -9,6 +9,7 @@ import '../widgets/resolvable_cover.dart';
 import 'appearance.dart';
 import 'backdrop.dart' show sbColorMatrix;
 import 'controls.dart';
+import 'design_canvas.dart';
 import 'focus.dart' show SbFrameSafeNotifier;
 import 'glass.dart';
 import 'launch.dart';
@@ -771,7 +772,7 @@ class _SbToastHostState extends State<SbToastHost>
     return ValueListenableBuilder<bool>(
       valueListenable: SbToast.navShown,
       builder: (context, nav, _) => Positioned(
-        top: 54,
+        top: SbSize.navTop + context.sbTopShift,
         left: nav ? null : 0,
         right: nav ? 96 : 0,
         child: IgnorePointer(

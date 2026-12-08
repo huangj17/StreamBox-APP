@@ -21,6 +21,8 @@ import 'package:streambox/features/detail/providers/detail_provider.dart';
 import 'package:streambox/features/detail/providers/similar_provider.dart';
 import 'package:streambox/features/detail/widgets/detail_widgets.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/ui/controls.dart';
+import 'package:streambox/ui/glass.dart';
 import 'package:streambox/ui/root.dart';
 
 import 'support/sb_harness.dart';
@@ -637,6 +639,71 @@ void main() {
     await settle(tester);
     expect(played!['initialEpisodeIndex'], 2);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('手机：播放不预先点亮，页面从状态栏下面开始，播放和收藏一样宽', (tester) async {
+    // 390×844 的手机，状态栏（含挖孔）47
+    tester.view.physicalSize = const Size(1170, 2532);
+    tester.view.devicePixelRatio = 3;
+    tester.view.padding = const FakeViewPadding(top: 141);
+    addTearDown(tester.view.reset);
+    final router = GoRouter(
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => DetailScreen(
+            site: site,
+            videoId: 'v1',
+            preloadedDetail: series(count: 3),
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...sbTestOverrides(),
+          favoriteStorageProvider.overrideWithValue(FakeFavorites()),
+          historyStorageProvider.overrideWithValue(_History()),
+          sitesProvider.overrideWith((ref) => [site]),
+          similarTitlesProvider.overrideWith((ref, _) async => titles(4)),
+        ],
+        child: MaterialApp.router(
+          theme: AppTheme.dark,
+          routerConfig: router,
+          builder: (context, child) =>
+              SbRoot(startHint: false, mobile: true, child: child!),
+        ),
+      ),
+    );
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      isNot('detail-play'),
+    );
+    expect(
+      tester.getRect(find.byType(DetailInfoColumn)).top,
+      greaterThanOrEqualTo(47),
+    );
+
+    Rect glassOf(Finder button) => tester.getRect(
+      find.descendant(of: button, matching: find.byType(Glass)).first,
+    );
+    final play = find.byWidgetPredicate((w) => w is SbButton && w.primary);
+    final fav = find.byType(DetailFavButton);
+    expect(glassOf(play).width, moreOrLessEquals(glassOf(fav).width));
+
+    // 接了键盘等用方向键时照样点亮，但不放大
+    FocusManager.instance.rootScope.descendants
+        .firstWhere((n) => n.debugLabel == 'detail-play')
+        .requestFocus();
+    await tester.pump(const Duration(seconds: 1));
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'detail-play');
+    expect(glassOf(play).width, moreOrLessEquals(glassOf(fav).width));
     await tester.pumpWidget(const SizedBox());
   });
 }

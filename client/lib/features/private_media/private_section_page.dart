@@ -174,7 +174,7 @@ class _CatalogPageState extends ConsumerState<_CatalogPage> {
       ],
     );
     return Padding(
-      padding: EdgeInsets.fromLTRB(gutter, SbSize.pageTop, gutter, 0),
+      padding: EdgeInsets.fromLTRB(gutter, context.sbPageTop, gutter, 0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

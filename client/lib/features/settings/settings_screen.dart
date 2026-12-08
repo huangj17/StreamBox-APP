@@ -409,7 +409,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     return Stack(
       children: [
         Positioned(
-          top: SbSize.pageTop,
+          top: context.sbPageTop,
           bottom: 60,
           left: (size.width - width) / 2,
           width: width,
@@ -537,7 +537,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     final open = _open;
     if (open == null) {
       return SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(40, SbSize.pageTop, 40, 80),
+        padding: EdgeInsets.fromLTRB(40, context.sbPageTop, 40, 80),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -565,7 +565,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(40, SbSize.pageTop, 40, 0),
+          padding: EdgeInsets.fromLTRB(40, context.sbPageTop, 40, 0),
           child: Row(
             children: [
               SbRoundButton(

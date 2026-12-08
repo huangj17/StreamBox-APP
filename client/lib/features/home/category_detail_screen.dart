@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -93,7 +95,7 @@ class _CategoryDetailScreenState extends ConsumerState<CategoryDetailScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const SizedBox(height: 96),
+            SizedBox(height: math.max(96, context.sbStatusBar + 24)),
             Padding(
               padding: EdgeInsets.symmetric(horizontal: gutter),
               child: SizedBox(

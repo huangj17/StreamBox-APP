@@ -1270,7 +1270,13 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     Widget body;
     if (compact) {
       body = SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(48, 60, 48, 80),
+        // 手机上从状态栏下面开始，不压住挖孔
+        padding: EdgeInsets.fromLTRB(
+          48,
+          math.max(60, context.sbStatusBar + 24),
+          48,
+          80,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1349,7 +1355,8 @@ class _DetailContentState extends ConsumerState<_DetailContent>
 
     final play = SbButton(
       focusNode: _playNode,
-      autofocus: true,
+      // 手机上没有遥控器：不预先点亮（也不会因此把页面滚到播放按钮）
+      autofocus: !context.design.mobile,
       primary: true,
       expand: true,
       over: GlassOver.content,

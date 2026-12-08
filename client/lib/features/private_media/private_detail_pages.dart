@@ -146,7 +146,7 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const SizedBox(height: SbSize.pageTop),
+        SizedBox(height: context.sbPageTop),
         Padding(
           padding: EdgeInsets.symmetric(horizontal: gutter),
           child: SizedBox(

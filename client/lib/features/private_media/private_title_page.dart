@@ -348,7 +348,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       return;
     }
     final ctx = _groups[row]!.context;
-    if (ctx != null) sbReveal(ctx, padStart: SbSize.pageTop, padEnd: 60);
+    if (ctx != null) sbReveal(ctx, padStart: context.sbPageTop, padEnd: 60);
   }
 
   /// 一行：登记顺序和默认落点，焦点进来时滚动到可见
@@ -918,7 +918,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
           ),
           Positioned(
             left: pad,
-            top: SbSize.pageTop - 40,
+            top: context.sbPageTop - 40,
             child: _BackChip(onPressed: widget.up),
           ),
           Positioned(

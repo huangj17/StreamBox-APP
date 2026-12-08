@@ -1,8 +1,11 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../../ui/appearance.dart';
 import '../../../ui/cards.dart';
 import '../../../ui/controls.dart';
+import '../../../ui/design_canvas.dart';
 import '../../../ui/glass.dart';
 import '../../../ui/layout.dart';
 import '../../../ui/tokens.dart';
@@ -575,7 +578,7 @@ class _DetailFavButtonState extends State<DetailFavButton> {
         final fg = focused ? SbColors.ink : SbColors.text;
         return SbFocusScale(
           focused: focused,
-          scale: 1.07,
+          scale: sbWideFocusScale(context),
           child: Glass(
             height: SbSize.button,
             radius: SbSize.button / 2,
@@ -835,7 +838,12 @@ class DetailSkeleton extends StatelessWidget {
     if (compact) {
       return SingleChildScrollView(
         physics: const NeverScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(48, 60, 48, 60),
+        padding: EdgeInsets.fromLTRB(
+          48,
+          math.max(60, context.sbStatusBar + 24),
+          48,
+          60,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
