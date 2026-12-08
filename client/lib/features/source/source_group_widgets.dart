@@ -304,7 +304,7 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
   }
 }
 
-/// 站点行（`.set-row`）：彩色字母图标、站点名、健康状态，右侧是启用开关。
+/// 站点行（`.set-row`）：彩色字母图标、站点名、健康状态和测速，右侧是启用开关。
 /// OK 直接启用 / 停用（原型 `srcToggle`）；菜单键或长按 OK 打开管理面板
 /// （设为首页、启用 / 停用、重新检测）。
 class _SiteRow extends ConsumerStatefulWidget {
@@ -429,6 +429,7 @@ class _SiteRowState extends ConsumerState<_SiteRow> {
         ? const _StatusLabel('Android 本机插件')
         : SourceHealthBadge(
             widget.health ?? SourceHealth.unverified(message: '尚未检测'),
+            speed: true,
           );
     return SbSettingRow(
       focusNode: _focus,
@@ -563,7 +564,9 @@ class _SiteActionsSheetState extends ConsumerState<_SiteActionsSheet> {
               ? '由应用内置插件运行，所有设备可用'
               : site.isJar
               ? '由当前 Android 设备运行，选择内容时加载插件'
-              : health?.message ?? '尚未检测，可以先检测片源是否可用',
+              : health == null
+              ? '尚未检测，可以先检测片源是否可用'
+              : [health.message, ?sourceSpeedText(health)].join(' · '),
         ),
         SbOptionList(
           children: [

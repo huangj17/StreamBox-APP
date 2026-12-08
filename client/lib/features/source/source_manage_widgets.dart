@@ -35,7 +35,11 @@ class _StatusLabel extends StatelessWidget {
 /// 片源健康状态：可用（绿点）/ 等待检测、检测中（黄点）/ 不可用（红点）/ 待验证（灰点）
 class SourceHealthBadge extends StatelessWidget {
   final SourceHealth health;
-  const SourceHealthBadge(this.health, {super.key});
+
+  /// 在状态后面接上测速结果（「可用 · 接口 0.3 秒 · 起播 0.8 秒」）
+  final bool speed;
+
+  const SourceHealthBadge(this.health, {super.key, this.speed = false});
 
   @override
   Widget build(BuildContext context) {
@@ -46,8 +50,36 @@ class SourceHealthBadge extends StatelessWidget {
       SourceHealthStatus.unavailable => ('不可用', SbDotTone.bad),
       SourceHealthStatus.unverified => ('待验证', null),
     };
-    return _StatusLabel(label, tone: tone);
+    final timing = speed
+        ? sourceSpeedText(health, short: context.design.compact)
+        : null;
+    return _StatusLabel(
+      timing == null ? label : '$label · $timing',
+      tone: tone,
+    );
   }
+}
+
+/// 测速结果「接口 0.3 秒 · 起播 0.8 秒」，没测出耗时（不可用、检测中）时为空。
+/// [short] 只留一项，手机上一行放不下两项：有起播耗时就只显示起播。
+String? sourceSpeedText(SourceHealth health, {bool short = false}) {
+  if (health.status != SourceHealthStatus.available &&
+      health.status != SourceHealthStatus.unverified) {
+    return null;
+  }
+  String seconds(Duration time) {
+    final s = time.inMilliseconds / 1000;
+    if (s >= 10) return '${s.round()} 秒';
+    return '${s < 0.1 ? '0.1' : s.toStringAsFixed(1)} 秒';
+  }
+
+  final api = health.apiTime;
+  final start = health.startTime;
+  final parts = [
+    if (api != null && !(short && start != null)) '接口 ${seconds(api)}',
+    if (start != null) '起播 ${seconds(start)}',
+  ];
+  return parts.isEmpty ? null : parts.join(' · ');
 }
 
 /// 站点图标块的颜色：按片源身份固定取色（原型 `.src-ic`）

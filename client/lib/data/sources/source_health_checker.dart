@@ -18,7 +18,8 @@ typedef SourceHostResolver =
 ///
 /// CMS 不只检查列表 API，还会从最新条目里抽取少量直链，继续
 /// 检查 HLS 清单和首个分片/密钥。二进制资源只读第一个网络分块，
-/// 避免健康检测产生大流量。
+/// 避免健康检测产生大流量。检测时顺便记下列表接口和起播（到第一个
+/// 视频字节）的耗时，当作测速结果。
 class SourceHealthChecker {
   static const _maxCmsBytes = 2 * 1024 * 1024;
   static const _maxPlaylistBytes = 512 * 1024;
@@ -117,6 +118,7 @@ class SourceHealthChecker {
       cancelToken: cancelToken,
     );
     final String payload;
+    final listWatch = Stopwatch()..start();
     try {
       payload = await fetch(const {'ac': 'detail', 'pg': 1});
     } catch (error) {
@@ -125,6 +127,7 @@ class SourceHealthChecker {
       );
     }
 
+    final apiTime = listWatch.elapsed;
     final data = _decodeCmsPayload(payload);
     final rawList = data['list'];
     if (rawList is! List || rawList.isEmpty) {
@@ -133,19 +136,27 @@ class SourceHealthChecker {
 
     final candidates = _playbackCandidates(rawList);
     if (candidates.isEmpty) {
-      return SourceHealth.unverified(message: '列表正常，未找到可直接检测的播放链接');
+      return SourceHealth.unverified(
+        message: '列表正常，未找到可直接检测的播放链接',
+        apiTime: apiTime,
+      );
     }
 
     Object? lastError;
     for (final candidate in candidates) {
       if (cancelToken?.isCancelled ?? false) throw cancelToken!.cancelError!;
+      // 只算这一条播放地址：前一条失败等掉的时间不算进起播耗时
+      final startWatch = Stopwatch()..start();
       try {
         await _probePlayback(
           candidate,
           headers: headers,
           cancelToken: cancelToken,
         );
-        return SourceHealth.available();
+        return SourceHealth.available(
+          apiTime: apiTime,
+          startTime: startWatch.elapsed,
+        );
       } catch (error) {
         lastError = error;
       }

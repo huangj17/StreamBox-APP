@@ -84,6 +84,9 @@ segment0.ts
     expect(health.status, SourceHealthStatus.available);
     expect(requested, contains('https://media.example/enc.key'));
     expect(requested, contains('https://media.example/segment0.ts'));
+    // 检测时顺便测速：列表接口和起播（清单 → 密钥 → 首个分片）都有耗时
+    expect(health.apiTime, isNotNull);
+    expect(health.startTime, isNotNull);
   });
 
   test('HLS 重定向到本机时在发出下一跳请求前阻止', () async {
@@ -186,6 +189,8 @@ segment0.ts
     final health = await checker.check(cmsUrl);
 
     expect(health.status, SourceHealthStatus.unverified);
+    expect(health.apiTime, isNotNull);
+    expect(health.startTime, isNull);
   });
 
   test('retired Bridge is never contacted by health checks', () async {
