@@ -332,10 +332,7 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const SetHeader(
-            title: '配置源',
-            lead: 'CMS 和 TVBox 在「公共片源」里，每个私人服务器一个分页。直播源在「直播源」里单独管理。',
-          ),
+          const SetHeader(title: '配置源', lead: '直播源在「直播源」里单独管理。'),
           bar,
           const SizedBox(height: 30),
           KeyedSubtree(key: ValueKey(('source-tab', tab)), child: content),

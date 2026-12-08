@@ -36,7 +36,7 @@ part 'source_manage_widgets.dart';
 part 'source_group_widgets.dart';
 part 'source_sync_widgets.dart';
 
-const _sourceLead = '配置目录决定首页和搜索里能看到哪些站点，几份配置里重复的片源已自动合并。';
+const _sourceLead = '多份配置里重复的片源已自动合并。';
 
 /// 配置源管理（v3）。
 ///
@@ -49,7 +49,7 @@ const _sourceLead = '配置目录决定首页和搜索里能看到哪些站点�
 class SourceManagePage extends ConsumerStatefulWidget {
   final bool embedded;
 
-  /// 放在设置 › 配置源的分页里：不画标题，也不再列私人服务器入口
+  /// 放在设置 › 配置源的分页里：不画标题和说明，也不再列私人服务器入口
   final bool tabbed;
 
   /// 进入内容区时请求这个节点：焦点会被转到当前分组标签上
@@ -252,14 +252,10 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (widget.tabbed)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 24),
-            child: Text(_sourceLead, style: SbText.sub.copyWith(height: 1.5)),
-          )
-        else if (widget.embedded)
+        // 放在分页里时不写说明，分页栏已经交代了这里是什么
+        if (widget.embedded && !widget.tabbed)
           const SetHeader(title: '配置源', lead: _sourceLead)
-        else
+        else if (!widget.embedded)
           Padding(
             padding: const EdgeInsets.only(bottom: 28),
             child: Text(_sourceLead, style: SbText.body.copyWith(height: 1.5)),
@@ -277,7 +273,7 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
                 ),
               ),
               title: '首页片源',
-              subtitle: '${library.activeSites.length} 个片源已启用 · 搜索汇总所有已启用片源',
+              subtitle: '${library.activeSites.length} 个片源已启用',
               trailing: SbValueTrailing(home?.name ?? '暂无可用片源'),
               // 设置里的配置源本身就能管理私人服务器
               onPressed: () =>
@@ -287,7 +283,7 @@ class _SourceManagePageState extends ConsumerState<SourceManagePage> {
               focusNode: _addFocus,
               leading: const SetIcon(icon: Icons.add_rounded),
               title: _loading ? '正在添加…' : '添加 CMS / TVBox 配置',
-              subtitle: '支持 CMS 接口、TVBox 配置和 OuonnkiTV 片源列表',
+              subtitle: '也支持 OuonnkiTV 片源列表',
               disabled: _loading,
               trailing: const Icon(Icons.chevron_right_rounded, size: 30),
               onPressed: _loading ? null : _openAddSourceDialog,

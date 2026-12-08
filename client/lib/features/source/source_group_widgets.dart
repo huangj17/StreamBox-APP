@@ -170,9 +170,7 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
         Text('${sites.length} 个片源', style: SbText.rowTitle),
         const SizedBox(height: 6),
         Text(
-          PlatformService.isMobile
-              ? '点按启用或停用；长按设为首页片源、重新检测'
-              : '按 OK 启用或停用；按菜单键（或长按 OK）设为首页片源、重新检测',
+          PlatformService.isMobile ? '点按启用或停用，长按更多操作' : '按 OK 启用或停用，菜单键更多操作',
           style: SbText.sub.copyWith(color: SbColors.text3),
         ),
         if (builtIn && group != null) ...[
