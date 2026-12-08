@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
@@ -9,7 +10,9 @@ import '../models/video_list_result.dart';
 
 /// Home 模块数据组装层
 class HomeRepository {
-  static const _categoryLoadBudget = Duration(seconds: 4);
+  // 首页只有一个片源：预算和 Dio 的连接 / 读取超时一致，不再提前放弃慢的源
+  static const _categoryLoadBudget = Duration(seconds: 8);
+  static const _jarCategoryLoadBudget = Duration(seconds: 40);
   static const _maxConcurrentCategoryRequests = 4;
 
   final CmsApi _api;
@@ -18,6 +21,9 @@ class HomeRepository {
 
   /// 获取合并后的分类列表（固定行 + 动态行）
   /// [categoryWeights] 来自观看历史，key=分类名 value=观看次数
+  ///
+  /// 一个站点都没取到分类（超时或出错）时抛出错误，让首页显示「重试」；
+  /// 站点正常返回了空分类才是「没有可浏览的分类」。
   Future<List<Category>> getCategories(
     List<Site> sites, {
     Map<String, int> categoryWeights = const {},
@@ -25,51 +31,16 @@ class HomeRepository {
     // 固定行
     final fixed = <Category>[FixedCategories.watchHistory];
 
-    // 使用固定 worker 数与整批截止时间：坏源不会把首页拖到 Dio 重试结束，
-    // 大型多源配置也不会一次性创建无上限的网络连接。
-    final results = List<List<Category>>.generate(sites.length, (_) => []);
-    final deadline = DateTime.now().add(
-      sites.any((s) => s.isJar)
-          ? const Duration(seconds: 40)
-          : _categoryLoadBudget,
-    );
-    var nextIndex = 0;
-    Object? jarError;
-
-    Future<void> worker() async {
-      while (nextIndex < sites.length) {
-        final index = nextIndex++;
-        final remaining = deadline.difference(DateTime.now());
-        if (remaining <= Duration.zero) return;
-
-        final cancelToken = CancelToken();
-        try {
-          results[index] = await _api
-              .fetchCategories(sites[index], cancelToken: cancelToken)
-              .timeout(
-                remaining,
-                onTimeout: () {
-                  cancelToken.cancel('首页分类加载超时');
-                  return <Category>[];
-                },
-              );
-        } catch (error) {
-          if (sites[index].isJar) jarError = error;
-          results[index] = [];
-        }
-      }
+    var load = await _fetchCategories(sites);
+    // 冷启动时 DNS / TLS 还没准备好、刚切换网络、启动时和片源检测抢网络，
+    // 第一次常常超时，再请求一次通常就好了。CMS 自动再试一次；JAR 的错误
+    // 多是插件初始化失败，重试也一样，直接报给首页。
+    if (load.error != null && !sites.any((s) => s.isJar)) {
+      load = await _fetchCategories(sites);
     }
-
-    await Future.wait(
-      List.generate(
-        math.min(_maxConcurrentCategoryRequests, sites.length),
-        (_) => worker(),
-      ),
-    );
-
-    if (sites.length == 1 && sites.single.isJar && jarError != null) {
-      throw jarError!;
-    }
+    final error = load.error;
+    if (error != null) throw error;
+    final results = load.results;
 
     // 苹果 CMS 分类是两级结构：
     // typePid == 0 → 顶级父分类（电影/电视剧/动漫），无直接内容
@@ -98,6 +69,58 @@ class HomeRepository {
     }
 
     return [...fixed, ...dynamic];
+  }
+
+  /// 并发取各站点的分类。没有任何站点成功时 `error` 是第一个失败原因。
+  Future<({List<List<Category>> results, Object? error})> _fetchCategories(
+    List<Site> sites,
+  ) async {
+    // 使用固定 worker 数与整批截止时间：坏源不会把首页拖到 Dio 重试结束，
+    // 大型多源配置也不会一次性创建无上限的网络连接。
+    final results = List<List<Category>>.generate(sites.length, (_) => []);
+    final budget = sites.any((s) => s.isJar)
+        ? _jarCategoryLoadBudget
+        : _categoryLoadBudget;
+    final deadline = DateTime.now().add(budget);
+    var nextIndex = 0;
+    var succeeded = false;
+    Object? firstError;
+
+    Future<void> worker() async {
+      while (nextIndex < sites.length) {
+        final index = nextIndex++;
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          firstError ??= TimeoutException('首页分类加载超时', budget);
+          return;
+        }
+
+        final cancelToken = CancelToken();
+        try {
+          results[index] = await _api
+              .fetchCategories(sites[index], cancelToken: cancelToken)
+              .timeout(
+                remaining,
+                onTimeout: () {
+                  cancelToken.cancel('首页分类加载超时');
+                  throw TimeoutException('首页分类加载超时', budget);
+                },
+              );
+          succeeded = true;
+        } catch (error) {
+          firstError ??= error;
+          results[index] = [];
+        }
+      }
+    }
+
+    await Future.wait(
+      List.generate(
+        math.min(_maxConcurrentCategoryRequests, sites.length),
+        (_) => worker(),
+      ),
+    );
+    return (results: results, error: succeeded ? null : firstError);
   }
 
   /// 获取某分类的内容列表（首页只取第 1 页）

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/network/source_error_message.dart';
 import '../../data/models/category.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
@@ -881,7 +882,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       error: (e, _) => _state(
         icon: Icons.cloud_off_rounded,
         title: '首页没有加载出来',
-        text: '$e',
+        text: sourceErrorMessage(e),
         retry: true,
       ),
       data: (list) {
