@@ -37,6 +37,8 @@ dependencies:
   # 播放期间保持屏幕常亮，防止 TV（尤其酷开）触发屏保后杀掉 App
   wakelock_plus: ^1.2.8
   qr_flutter: ^4.1.0
+  # 电脑版检查到新版本后用系统浏览器打开下载页面
+  url_launcher: ^6.3.3
 
 dev_dependencies:
   flutter_test:

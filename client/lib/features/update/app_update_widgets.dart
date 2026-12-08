@@ -97,7 +97,8 @@ Future<void> showAppUpdateSheet(BuildContext context) => showSbSheet<void>(
 );
 
 /// 更新面板：版本、说明（可用方向键滚动）、下载进度，以及「下载 / 安装」和
-/// 「稍后」两个按钮。下载过程中按钮位置不变。
+/// 「稍后」两个按钮。下载过程中按钮位置不变。电脑版不在 App 里下载，主按钮是
+/// 「前往下载」，用浏览器打开发布页面。
 class AppUpdateDialog extends ConsumerStatefulWidget {
   const AppUpdateDialog({super.key});
 
@@ -204,12 +205,16 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
     return KeyEventResult.handled;
   }
 
+  bool get _installsInApp =>
+      ref.read(appUpdateRepositoryProvider).installsInApp;
+
   String _label(AppUpdateState state) => switch (state.phase) {
     UpdatePhase.checking => '取消检查',
     UpdatePhase.downloading => '取消下载',
     UpdatePhase.verifying => '取消校验',
     UpdatePhase.permissionRequired => '前往授权',
     UpdatePhase.installing => '等待系统安装',
+    _ when state.release != null && !_installsInApp => '前往下载',
     _ when state.apkPath != null => '安装更新',
     _ when state.release != null =>
       state.phase == UpdatePhase.error ? '重新下载' : '下载更新',
@@ -228,7 +233,9 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
       case UpdatePhase.installing:
         break;
       default:
-        if (state.apkPath != null) {
+        if (state.release != null && !_installsInApp) {
+          unawaited(controller.openDownloadPage());
+        } else if (state.apkPath != null) {
           unawaited(controller.install());
         } else if (state.release != null) {
           unawaited(controller.download());
@@ -248,6 +255,7 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
       }
     });
     final release = state.release;
+    final inApp = _installsInApp;
     final height = context.design.size.height;
     final tone = state.phase == UpdatePhase.error
         ? SbColors.bad
@@ -314,7 +322,9 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
             if (release != null) ...[
               const SizedBox(height: 8),
               Text(
-                'v${release.versionName} · ${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
+                inApp
+                    ? 'v${release.versionName} · ${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB'
+                    : 'v${release.versionName} · 在浏览器下载压缩包，解压后替换旧版本',
                 style: SbText.meta,
               ),
               if (release.releaseNotes.isNotEmpty) ...[
@@ -352,28 +362,30 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
                 Text('↑ 查看更新说明，方向键滚动', style: SbText.sub),
               ],
               // 下载期间始终保留这块空间，进度出现 / 消失时按钮不跳动
-              const SizedBox(height: 20),
-              SizedBox(
-                height: 64,
-                child: state.phase == UpdatePhase.downloading
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          SbProgressBar(
-                            value: state.received / release.size,
-                            height: 8,
-                          ),
-                          const SizedBox(height: 12),
-                          Text(
-                            '${(100 * state.received / release.size).toStringAsFixed(0)}% · '
-                            '${(state.received / (1024 * 1024)).toStringAsFixed(1)} / '
-                            '${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
-                            style: SbText.meta,
-                          ),
-                        ],
-                      )
-                    : null,
-              ),
+              if (inApp) ...[
+                const SizedBox(height: 20),
+                SizedBox(
+                  height: 64,
+                  child: state.phase == UpdatePhase.downloading
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SbProgressBar(
+                              value: state.received / release.size,
+                              height: 8,
+                            ),
+                            const SizedBox(height: 12),
+                            Text(
+                              '${(100 * state.received / release.size).toStringAsFixed(0)}% · '
+                              '${(state.received / (1024 * 1024)).toStringAsFixed(1)} / '
+                              '${(release.size / (1024 * 1024)).toStringAsFixed(1)} MB',
+                              style: SbText.meta,
+                            ),
+                          ],
+                        )
+                      : null,
+                ),
+              ],
             ],
             const SizedBox(height: 24),
             if (_vertical)

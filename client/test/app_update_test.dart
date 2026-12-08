@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:streambox/core/config/app_updates.dart';
 import 'package:streambox/data/models/app_release.dart';
 import 'package:streambox/data/updates/app_update_repository.dart';
@@ -168,6 +169,21 @@ void main() {
       },
     );
 
+    test('desktop opens the download page and keeps the release', () async {
+      repository.installsInApp = false;
+      await controller.check();
+      await controller.openDownloadPage();
+      expect(repository.opened, [testRelease]);
+      expect(repository.downloadCount, 0);
+      expect(controller.state.phase, UpdatePhase.available);
+      expect(controller.state.status, '已在浏览器打开下载页面');
+      repository.openError = const FormatException('无法打开浏览器');
+      await controller.openDownloadPage();
+      expect(controller.state.phase, UpdatePhase.error);
+      expect(controller.state.release, testRelease);
+      expect(controller.state.status, '无法打开浏览器');
+    });
+
     test('other platforms do not fetch updates', () async {
       controller.dispose();
       repository.supported = false;
@@ -316,6 +332,85 @@ void main() {
         }
       },
     );
+  });
+  _desktopTests();
+}
+
+void _desktopTests() {
+  group('desktop updates', () {
+    late _Adapter adapter;
+    late List<Uri> opened;
+    late bool openResult;
+    late Map<String, dynamic> published;
+    var buildNumber = '4';
+
+    DesktopAppUpdateRepository create() => DesktopAppUpdateRepository(
+      dio: Dio()..httpClientAdapter = adapter,
+      manifestUrl: 'https://updates.example/update.json',
+      packageInfo: () async => PackageInfo(
+        appName: 'StreamBox',
+        packageName: 'com.streambox.streambox',
+        version: '0.4.0',
+        buildNumber: buildNumber,
+      ),
+      openUrl: (url) async {
+        opened.add(url);
+        return openResult;
+      },
+    );
+
+    setUp(() {
+      adapter = _Adapter();
+      opened = [];
+      openResult = true;
+      buildNumber = '4';
+      published = {
+        ...manifest(),
+        'downloadUrl':
+            'https://github.com/owner/StreamBox-APP/releases/download/v0.4.1/StreamBox-v0.4.1-android.apk',
+      };
+      adapter.responses['https://updates.example/update.json'] = () =>
+          ResponseBody.fromString(jsonEncode(published), 200);
+    });
+
+    test('compares the build number with the published versionCode', () async {
+      final repository = create();
+      addTearDown(repository.dispose);
+      expect(repository.installsInApp, isFalse);
+      final newer = await repository.check(CancelToken());
+      expect(newer.installedVersion, '0.4.0');
+      expect(newer.release?.versionName, '0.4.1');
+      buildNumber = '5';
+      expect((await repository.check(CancelToken())).release, isNull);
+      // 拿不到构建号时退回比较版本名
+      buildNumber = '';
+      expect((await repository.check(CancelToken())).release, isNotNull);
+    });
+
+    test('opens the GitHub release page of the published tag', () async {
+      final repository = create();
+      addTearDown(repository.dispose);
+      final release = (await repository.check(CancelToken())).release!;
+      await repository.openDownloadPage(release);
+      expect(opened, [
+        Uri.parse('https://github.com/owner/StreamBox-APP/releases/tag/v0.4.1'),
+      ]);
+      openResult = false;
+      await expectLater(
+        repository.openDownloadPage(release),
+        throwsFormatException,
+      );
+      expect(
+        () => releasePageOf(AppRelease.fromJson(manifest())),
+        throwsFormatException,
+      );
+    });
+
+    test('version names compare numerically', () {
+      expect(compareVersionNames('0.10.0', '0.9.9'), greaterThan(0));
+      expect(compareVersionNames('1.0', '1.0.0+3'), 0);
+      expect(compareVersionNames('0.9.0', '0.9.1'), lessThan(0));
+    });
   });
 }
 

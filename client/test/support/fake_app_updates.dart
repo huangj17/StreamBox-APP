@@ -19,6 +19,8 @@ final testRelease = AppRelease(
 class FakeAppUpdateRepository implements AppUpdateRepository {
   @override
   bool supported = true;
+  @override
+  bool installsInApp = true;
   UpdateCheckResult result = UpdateCheckResult('0.4.0', testRelease);
   Completer<UpdateCheckResult>? pendingCheck;
   Completer<String>? pendingDownload;
@@ -32,6 +34,8 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
   int installCount = 0;
   int verifyCount = 0;
   int settingsCount = 0;
+  final opened = <AppRelease>[];
+  Object? openError;
   final removed = <String>[];
   void Function(int)? progress;
   CancelToken? downloadToken;
@@ -76,6 +80,12 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
     installCount++;
     if (installError != null) throw installError!;
     return installResult;
+  }
+
+  @override
+  Future<void> openDownloadPage(AppRelease release) async {
+    if (openError != null) throw openError!;
+    opened.add(release);
   }
 
   @override

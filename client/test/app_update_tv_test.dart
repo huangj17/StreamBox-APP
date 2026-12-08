@@ -99,6 +99,25 @@ void main() {
   );
 
   testWidgets(
+    'desktop dialog sends the release to the browser instead of downloading',
+    (tester) async {
+      repository.installsInApp = false;
+      await open(tester);
+      expect(focused(), 'app-update-primary');
+      expect(find.text('前往下载'), findsOneWidget);
+      expect(find.textContaining('MB'), findsNothing);
+      expect(find.textContaining('解压后替换旧版本'), findsOneWidget);
+      await key(tester, LogicalKeyboardKey.enter);
+      expect(repository.opened, hasLength(1));
+      expect(repository.downloadCount, 0);
+      expect(find.text('已在浏览器打开下载页面'), findsWidgets);
+      expect(focused(), 'app-update-primary');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'download progress, cancellation and validation error keep a remote retry path',
     (tester) async {
       final pending = repository.pendingDownload = Completer<String>();

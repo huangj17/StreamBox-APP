@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/config/app_updates.dart';
 import '../../core/network/bounded_response.dart';
@@ -17,7 +19,14 @@ class UpdateCheckResult {
 
 abstract interface class AppUpdateRepository {
   bool get supported;
+
+  /// true：在 App 里下载、校验并调起系统安装（Android）。
+  /// false：只检查新版本，下载交给浏览器（电脑版发布的是压缩包，不能覆盖安装）。
+  bool get installsInApp;
   Future<UpdateCheckResult> check(CancelToken token);
+
+  /// 用系统浏览器打开新版本的发布页面（只在 [installsInApp] 为 false 时使用）。
+  Future<void> openDownloadPage(AppRelease release);
   Future<String> download(
     AppRelease release,
     CancelToken token,
@@ -47,25 +56,15 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
   bool get supported => Platform.isAndroid;
 
   @override
+  bool get installsInApp => true;
+
+  @override
   Future<UpdateCheckResult> check(CancelToken token) async {
     AppUpdates.requireHttps(manifestUrl);
     final info = await _channel.invokeMapMethod<String, dynamic>('deviceInfo');
     if (info == null) throw const FormatException('无法读取当前应用版本');
     _cacheDirectory = info['cacheDirectory'] as String;
-    final text = await getBoundedText(
-      _dio,
-      manifestUrl,
-      headers: {'Cache-Control': 'no-cache'},
-      maxBytes: 64 * 1024,
-      receiveTimeout: const Duration(seconds: 15),
-      cancelToken: token,
-      redirectValidator: (uri) => AppUpdates.requireHttps(uri.toString()),
-    );
-    final decoded = jsonDecode(text);
-    if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('更新信息不是 JSON 对象');
-    }
-    final release = AppRelease.fromJson(decoded);
+    final release = await fetchAppRelease(_dio, manifestUrl, token);
     if (release.packageName != info['packageName']) {
       throw const FormatException('更新包与当前应用不匹配');
     }
@@ -188,9 +187,148 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
   }
 
   @override
+  Future<void> openDownloadPage(AppRelease release) =>
+      throw UnsupportedError('Android 在 App 内下载安装');
+
+  @override
   void dispose() => _dio.close(force: true);
 
   static void _checkCancelled(CancelToken token) {
     if (token.isCancelled) throw token.cancelError!;
   }
+}
+
+/// 电脑版（macOS / Windows）：和 Android 读同一份 update.json，只比较版本号；
+/// 有新版本时用浏览器打开发布页面，让用户下载对应平台的压缩包。
+class DesktopAppUpdateRepository implements AppUpdateRepository {
+  final Dio _dio;
+  final String manifestUrl;
+  final Future<PackageInfo> Function() _packageInfo;
+  final Future<bool> Function(Uri url) _openUrl;
+
+  DesktopAppUpdateRepository({
+    Dio? dio,
+    this.manifestUrl = AppUpdates.manifestUrl,
+    Future<PackageInfo> Function()? packageInfo,
+    Future<bool> Function(Uri url)? openUrl,
+  }) : _dio =
+           dio ?? Dio(BaseOptions(connectTimeout: const Duration(seconds: 15))),
+       _packageInfo = packageInfo ?? PackageInfo.fromPlatform,
+       _openUrl =
+           openUrl ??
+           ((url) => launchUrl(url, mode: LaunchMode.externalApplication));
+
+  /// 发布流程只出 macOS 和 Windows 的压缩包
+  @override
+  bool get supported => Platform.isMacOS || Platform.isWindows;
+
+  @override
+  bool get installsInApp => false;
+
+  @override
+  Future<UpdateCheckResult> check(CancelToken token) async {
+    AppUpdates.requireHttps(manifestUrl);
+    final info = await _packageInfo();
+    final release = await fetchAppRelease(_dio, manifestUrl, token);
+    // 构建号就是 pubspec 的 +N，和 Android versionCode 同一个数
+    final build = int.tryParse(info.buildNumber);
+    final newer = build != null
+        ? release.versionCode > build
+        : compareVersionNames(release.versionName, info.version) > 0;
+    return UpdateCheckResult(info.version, newer ? release : null);
+  }
+
+  @override
+  Future<void> openDownloadPage(AppRelease release) async {
+    if (!await _openUrl(releasePageOf(release))) {
+      throw const FormatException('无法打开浏览器，请到 GitHub Releases 下载新版本');
+    }
+  }
+
+  @override
+  Future<String> download(
+    AppRelease release,
+    CancelToken token,
+    void Function(int bytes) onProgress,
+  ) => throw UnsupportedError('电脑版在浏览器下载');
+
+  @override
+  Future<void> verify(AppRelease release, String path) =>
+      throw UnsupportedError('电脑版在浏览器下载');
+
+  @override
+  Future<bool> canInstall() async => false;
+
+  @override
+  Future<void> openPermissionSettings() async {}
+
+  @override
+  Future<bool> install(AppRelease release, String path) =>
+      throw UnsupportedError('电脑版在浏览器下载');
+
+  @override
+  Future<void> remove(String path) async {}
+
+  @override
+  void dispose() => _dio.close(force: true);
+}
+
+/// 读取并解析发布的 update.json（只接受 HTTPS，最多 64 KB）。
+Future<AppRelease> fetchAppRelease(
+  Dio dio,
+  String manifestUrl,
+  CancelToken token,
+) async {
+  final text = await getBoundedText(
+    dio,
+    manifestUrl,
+    headers: {'Cache-Control': 'no-cache'},
+    maxBytes: 64 * 1024,
+    receiveTimeout: const Duration(seconds: 15),
+    cancelToken: token,
+    redirectValidator: (uri) => AppUpdates.requireHttps(uri.toString()),
+  );
+  final decoded = jsonDecode(text);
+  if (decoded is! Map<String, dynamic>) {
+    throw const FormatException('更新信息不是 JSON 对象');
+  }
+  return AppRelease.fromJson(decoded);
+}
+
+/// 新版本的发布页面：update.json 里的 downloadUrl 是
+/// `https://github.com/<owner>/<repo>/releases/download/<tag>/<file>`，
+/// 发布页面是同一个 tag 的 `releases/tag/<tag>`，上面有各平台的压缩包。
+Uri releasePageOf(AppRelease release) {
+  final uri = AppUpdates.requireHttps(release.downloadUrl);
+  final path = uri.pathSegments;
+  if (uri.host != 'github.com' ||
+      path.length != 6 ||
+      path[2] != 'releases' ||
+      path[3] != 'download') {
+    throw const FormatException('更新信息里没有可用的下载页面');
+  }
+  return Uri(
+    scheme: 'https',
+    host: 'github.com',
+    pathSegments: [path[0], path[1], 'releases', 'tag', path[4]],
+  );
+}
+
+/// 比较 `1.2.3` 这样的版本名（忽略 `+构建号`，缺的段按 0 算）。
+int compareVersionNames(String a, String b) {
+  List<int> parts(String value) => value
+      .split('+')
+      .first
+      .split('.')
+      .map((part) => int.tryParse(part) ?? 0)
+      .toList();
+  final left = parts(a);
+  final right = parts(b);
+  final length = left.length > right.length ? left.length : right.length;
+  for (var i = 0; i < length; i++) {
+    final x = i < left.length ? left[i] : 0;
+    final y = i < right.length ? right[i] : 0;
+    if (x != y) return x.compareTo(y);
+  }
+  return 0;
 }

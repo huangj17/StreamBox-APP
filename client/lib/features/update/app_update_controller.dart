@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,7 +8,9 @@ import '../../data/models/app_release.dart';
 import '../../data/updates/app_update_repository.dart';
 
 final appUpdateRepositoryProvider = Provider<AppUpdateRepository>((ref) {
-  final repository = AndroidAppUpdateRepository();
+  final AppUpdateRepository repository = Platform.isAndroid
+      ? AndroidAppUpdateRepository()
+      : DesktopAppUpdateRepository();
   ref.onDispose(repository.dispose);
   return repository;
 });
@@ -118,6 +122,29 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
         release: result.release,
         installedVersion: result.installedVersion,
       );
+    } catch (error) {
+      if (_active(operation)) {
+        state = state.copyWith(
+          phase: UpdatePhase.error,
+          message: _message(error),
+        );
+      }
+    }
+  }
+
+  /// 电脑版：用浏览器打开新版本的下载页面，面板留着显示结果。
+  Future<void> openDownloadPage() async {
+    final release = state.release;
+    if (release == null || state.busy) return;
+    final operation = ++_operation;
+    try {
+      await _repository.openDownloadPage(release);
+      if (_active(operation)) {
+        state = state.copyWith(
+          phase: UpdatePhase.available,
+          message: '已在浏览器打开下载页面',
+        );
+      }
     } catch (error) {
       if (_active(operation)) {
         state = state.copyWith(
