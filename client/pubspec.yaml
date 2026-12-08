@@ -56,6 +56,8 @@ flutter_launcher_icons:
   # 资源说明见 assets/icon/README.md。
   android: false
   ios: true
+  # iOS 把整张图铺满圆角方块，用留白版（tool/make_logo_variants.py 生成）
+  image_path_ios: "assets/icon_ios.png"
   remove_alpha_ios: true
   min_sdk_android: 21
   macos:
@@ -70,7 +72,8 @@ flutter_launcher_icons:
 flutter_native_splash:
   # 黑底 + 居中 logo，与 app 主题一致
   color: "#000000"
-  image: assets/icon.png
+  # 生成器按 4 倍图处理，用留白版让 logo 约 112pt（tool/make_logo_variants.py 生成）
+  image: assets/icon_launch.png
   android: true
   ios: true
   # Android 12+ 强制把 icon 裁进圆形 mask，用留白版避免 logo 边缘被切

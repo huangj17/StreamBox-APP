@@ -4,8 +4,8 @@ AndroidManifest.xml 使用原生 `@drawable/streambox_icon` 和
 `@drawable/streambox_banner`。背景统一引用 `streambox_icon_background`（纯黑），
 由 Android 绘制完整背景，不能仅把透明 Logo 交给电视桌面自行补色。
 
-- Android 7：80dp 黑底图标，Logo 居中，保留裁切留白。
-- Android 8+：adaptive icon，前景留白 22%，黑色背景独立声明。
+- Android 7：80dp 黑底图标，Logo 居中，四周留 16dp。
+- Android 8+：adaptive icon，前景留白 29%（Logo 约占可见区域 63%），黑色背景独立声明。
 - TV 横幅：160×90dp（xhdpi 为 320×180px），黑底、Logo 和白色 StreamBox 名称。
 - `drawable-nodpi/streambox_logo.png` 是 `assets/icon.png` 的原样副本；更新 Logo 时同步复制。
 - 旧版图标复用已有各密度 `mipmap-*/ic_launcher.png` 作为前景，由 XML 叠加黑底；更新 Logo 时同步更新这些前景。
