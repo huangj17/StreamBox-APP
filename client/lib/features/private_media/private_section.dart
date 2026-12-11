@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/router/locations.dart';
+import '../../data/magnet/magnet_source_adapter.dart';
 import '../../data/models/video_item.dart';
 import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
@@ -27,6 +28,7 @@ import '../detail/widgets/detail_widgets.dart';
 import '../home/home_screen.dart';
 import '../library/library_data.dart';
 import '../library/library_grid.dart';
+import '../magnet/magnet_backfill.dart';
 import '../search/search_screen.dart';
 import '../shared/title_page.dart';
 import 'private_library_screen.dart';

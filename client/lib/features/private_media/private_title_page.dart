@@ -79,6 +79,17 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
   bool _wasActive = false;
 
   PrivateConnection get _c => widget.section.connection;
+
+  /// 磁力索引：没资源时播放按钮显示索引的搜索状态，分集是文字卡片
+  MagnetBackfillKey? get _backfillKey {
+    if (_c.kind != PrivateKind.magnet) return null;
+    final media = MagnetItemId.parse(widget.item.id)?.media;
+    return media == null ? null : (connection: _c, media: media);
+  }
+
+  /// 上一次显示的季（索引搜到新资源时一起刷新）
+  List<PrivateItem> _knownSeasons = const [];
+
   bool get _series =>
       widget.item.kind == MediaKind.series ||
       widget.item.kind == MediaKind.season;
@@ -195,6 +206,15 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     ref.invalidate(_fullDetails((connection: _c, id: item.id)));
   }
 
+  /// 索引搜到了新资源：重新取季和分集（适配器里的缓存已经丢掉了）
+  void _refreshSources() {
+    ref.invalidate(_directory((connection: _c, key: widget.item.id)));
+    for (final s in _knownSeasons) {
+      ref.invalidate(_directory((connection: _c, key: s.id)));
+    }
+    ref.invalidate(_fullDetails(_key));
+  }
+
   void _selectSeason(String id) {
     if (id == _seasonId) return;
     setState(() {
@@ -253,6 +273,17 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       scope?.setEntry(_playNode);
     }
 
+    final backfillKey = _backfillKey;
+    final backfill = backfillKey == null
+        ? null
+        : ref.watch(magnetBackfillProvider(backfillKey));
+    if (backfillKey != null) {
+      ref.listen(
+        magnetBackfillProvider(backfillKey).select((s) => s.revision),
+        (_, _) => _refreshSources(),
+      );
+    }
+
     final detail = ref.watch(_fullDetails(_key)).valueOrNull;
     // 没有详情接口（WebDAV）：进度看本机的继续观看
     final local = detail != null
@@ -283,7 +314,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       );
       final list = children.valueOrNull;
       if (list != null) {
-        seasons = [
+        seasons = _knownSeasons = [
           for (final i in list)
             if (i.kind == MediaKind.season) i,
         ];
@@ -400,6 +431,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
           playItem: playItem,
           target: target,
           loading: _series && playEps == null && !playEpisodes.hasError,
+          backfill: backfill,
           episodes: _series ? playEps ?? const [] : siblings,
           seasonKey: _series ? playKey : seasonId,
           series: seriesId == null
@@ -423,6 +455,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
           episodes: shownEpisodes,
           shown: shownEps,
           stale: stale,
+          backfill: backfill,
           focusIndex: shownTarget?.index,
           mark: !stale && listKey == playKey && target != null && target.history
               ? (index: target.index, text: target.resume ? '正在看' : '下一集')
@@ -454,13 +487,25 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     required PrivateItem? playItem,
     required ({int index, bool resume, bool history})? target,
     required bool loading,
+    required MagnetBackfillView? backfill,
     required List<PrivateItem> episodes,
     required String? seasonKey,
     required PrivateItem? series,
   }) {
+    var icon = Icons.play_arrow_rounded;
     final String label;
     String? sub;
-    if (_series) {
+    // 磁力索引里没有资源：说明索引在不在搜索，按了也不播
+    final noSource =
+        backfill != null &&
+        (_series ? playItem == null && !loading : backfill.empty);
+    if (noSource) {
+      label = '暂无资源';
+      sub = backfill.note;
+      icon = backfill.searching
+          ? Icons.travel_explore_rounded
+          : Icons.info_outline_rounded;
+    } else if (_series) {
       label = playItem == null
           ? (loading ? '正在加载剧集' : '暂无可播放的剧集')
           : (target!.history ? '继续观看' : '播放');
@@ -484,11 +529,11 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
             focusNode: _playNode,
             primary: true,
             ensureVisible: false,
-            icon: Icons.play_arrow_rounded,
+            icon: icon,
             label: label,
             sub: sub == null || sub.isEmpty ? null : sub,
             onPressed: () {
-              if (playItem == null) return;
+              if (playItem == null || noSource) return;
               _play(playItem, episodes: episodes, seasonKey: seasonKey);
             },
           ),
@@ -640,6 +685,7 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
     required AsyncValue<List<PrivateItem>> episodes,
     required List<PrivateItem>? shown,
     required bool stale,
+    required MagnetBackfillView? backfill,
     required int? focusIndex,
     required ({int index, String text})? mark,
   }) {
@@ -656,7 +702,11 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
       list = Padding(
         padding: EdgeInsets.symmetric(horizontal: pad),
         child: Text(
-          eps != null
+          eps != null && backfill != null && (seasons?.isEmpty ?? true)
+              ? (backfill.searching
+                    ? '索引正在全网搜索资源，搜到后这里会自动更新。'
+                    : '索引里还没有这部剧的资源。')
+              : eps != null
               ? '这一季还没有可以播放的单集。'
               : episodes.hasError
               ? '无法加载剧集，请检查服务器连接和账号权限。按返回键回到上一级。'
@@ -1071,6 +1121,8 @@ class _EpisodeCard extends StatelessWidget {
         '${math.max(1, (ep.duration.inSeconds / 60).round())} 分钟',
     ].join('  ·  ');
     final overview = ep.overview?.trim() ?? '';
+    // 集名就是「第 N 集」时不再写一遍
+    final named = ep.episode == null || ep.title != '第 ${ep.episode} 集';
     return SizedBox(
       width: SbSize.wideW,
       child: Column(
@@ -1080,13 +1132,16 @@ class _EpisodeCard extends StatelessWidget {
           SbPosterCard(
             title: ep.title,
             imageUrl: null,
-            image: PrivateArtwork(
-              connection: connection,
-              item: ep,
-              letter: true,
-              radius: 0,
-              cacheWidth: 640,
-            ),
+            // 磁力索引的分集没有剧照：大号集数
+            image: connection.kind == PrivateKind.magnet && ep.image == null
+                ? _EpisodeNumber(ep)
+                : PrivateArtwork(
+                    connection: connection,
+                    item: ep,
+                    letter: true,
+                    radius: 0,
+                    cacheWidth: 640,
+                  ),
             wide: true,
             width: SbSize.wideW,
             height: SbSize.wideH,
@@ -1107,8 +1162,10 @@ class _EpisodeCard extends StatelessWidget {
           const SizedBox(height: 22),
           if (head.isNotEmpty)
             titleCardText(head, SbText.sub.copyWith(fontSize: 21)),
-          const SizedBox(height: 6),
-          titleCardText(ep.title, SbText.label),
+          if (named) ...[
+            const SizedBox(height: 6),
+            titleCardText(ep.title, SbText.label),
+          ],
           if (overview.isNotEmpty) ...[
             const SizedBox(height: 6),
             titleCardText(
@@ -1119,6 +1176,39 @@ class _EpisodeCard extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+/// 没有剧照的分集（磁力索引）：深色底上写集数
+class _EpisodeNumber extends StatelessWidget {
+  const _EpisodeNumber(this.episode);
+  final PrivateItem episode;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = episode.episode;
+    return DecoratedBox(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF1F2633), SbColors.darkGlass],
+        ),
+      ),
+      child: Center(
+        child: Text(
+          n == null ? episode.title : n.toString().padLeft(2, '0'),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: SbText.label.copyWith(
+            fontSize: n == null ? 30 : 76,
+            fontWeight: FontWeight.w700,
+            color: SbColors.text2,
+            height: 1,
+          ),
+        ),
       ),
     );
   }

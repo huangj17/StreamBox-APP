@@ -197,6 +197,13 @@ Future<Uint8List> _downloadPublicImage(
 Future<PrivateAdapter> _unwrap(PrivateAdapter a) async =>
     a is _Session ? await a.ready : a;
 
+/// 磁力索引片源的适配器（详情页的资源状态、磁力播放器要用它的接口和缓存）；
+/// 别的类型为 null
+Future<MagnetIndexAdapter?> privateMagnetOf(PrivateAdapter session) async {
+  final a = await _unwrap(session);
+  return a is MagnetIndexAdapter ? a : null;
+}
+
 /// [parent] 里最近添加的条目。服务器没有这个接口（WebDAV）时取整个目录的前
 /// [limit] 项。
 Future<List<PrivateItem>> privateLatest(

@@ -1,0 +1,219 @@
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
+import 'package:streambox/data/magnet/magnet_index_api.dart';
+import 'package:streambox/data/magnet/magnet_source_adapter.dart';
+import 'package:streambox/data/private_media/models.dart';
+import 'package:streambox/data/private_media/runtime.dart';
+import 'package:streambox/data/private_media/store.dart';
+import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/private_media/private_section.dart';
+import 'package:streambox/ui/root.dart';
+import 'package:streambox/ui/shell.dart';
+
+import 'home_tv_test.dart' as home;
+import 'support/sb_harness.dart';
+
+final _magnet = PrivateConnection(
+  id: 'idx',
+  name: '书房索引',
+  kind: PrivateKind.magnet,
+  base: Uri.parse('http://192.168.1.10:4000'),
+);
+
+class _Store extends PrivateStore {
+  @override
+  String? get activeId => _magnet.id;
+  @override
+  List<PrivateConnection> get connections => [_magnet];
+  @override
+  List<PrivateItem> history(String id) => const [];
+}
+
+/// 假的索引站：按路径回 JSON
+class _Index implements HttpClientAdapter {
+  final routes = <String, Object? Function(Uri)>{};
+  final requests = <Uri>[];
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) async {
+    requests.add(options.uri);
+    final body = routes[options.uri.path]?.call(options.uri);
+    return ResponseBody.fromString(
+      jsonEncode(body ?? {'error': '没有这个接口'}),
+      body == null ? 404 : 200,
+      headers: {
+        Headers.contentTypeHeader: ['application/json'],
+      },
+    );
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+Map<String, Object?> _card(String id, String title, {String type = 'TV'}) => {
+  'id': id,
+  'mediaType': type,
+  'title': title,
+  'posterPath': null,
+  'releaseDate': '2024-01-01',
+  'rating': 8.0,
+  'status': type == 'MOVIE' ? '已上映' : '连载中',
+};
+
+Map<String, Object?> _detail(
+  String id,
+  String title, {
+  String type = 'TV',
+  int magnets = 0,
+  String backfill = 'idle',
+}) => {
+  ..._card(id, title, type: type),
+  'overview': '一部片子',
+  'genres': ['剧情'],
+  'credits': {'directors': [], 'writers': [], 'cast': []},
+  'stats': {'magnet': magnets},
+  'recommendations': [],
+  'backfill': {'state': backfill},
+};
+
+Future<void> _pump(WidgetTester t, _Index index) async {
+  useTvScreen(t);
+  final router = GoRouter(
+    initialLocation: '/library',
+    routes: [
+      ShellRoute(
+        pageBuilder: (_, s, child) =>
+            sbPage(s, SbShell(location: s.uri.path, child: child)),
+        routes: [
+          GoRoute(
+            path: '/library',
+            pageBuilder: (_, s) => sbSectionPage(
+              s,
+              PrivateSection(connection: _magnet, path: '/library'),
+            ),
+          ),
+        ],
+      ),
+    ],
+  );
+  await t.pumpWidget(
+    ProviderScope(
+      overrides: [
+        ...sbTestOverrides(),
+        privateStoreProvider.overrideWithValue(_Store()),
+        privateAdapterProvider(_magnet).overrideWith(
+          (_) => MagnetIndexAdapter(
+            _magnet,
+            api: MagnetIndexApi(
+              magnetIndexRoot(_magnet.base),
+              dio: Dio()..httpClientAdapter = index,
+            ),
+          ),
+        ),
+        historyStorageProvider.overrideWithValue(home.FakeHistory([])),
+        favoriteStorageProvider.overrideWithValue(home.FakeFavorites()),
+      ],
+      child: sbTestApp(router: router, rootRouter: true),
+    ),
+  );
+  await t.pumpAndSettle();
+}
+
+/// 片库第一张卡片进详情页
+Future<void> _openFirst(WidgetTester t) async {
+  await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+  await t.pumpAndSettle();
+  expect(home.focusLabel, startsWith('lib-card-'));
+  await t.sendKeyEvent(LogicalKeyboardKey.select);
+  await t.pumpAndSettle();
+  expect(home.focusLabel, 'private-detail-play');
+}
+
+void main() {
+  testWidgets('剧集还没有资源：播放按钮写索引的搜索状态，搜到后自动出现分集文字卡片', (t) async {
+    final index = _Index();
+    var found = false;
+    index.routes['/api/v1/media/list'] = (_) => {
+      'items': [_card('s1', '漫长的季节')],
+      'total': 1,
+    };
+    index.routes['/api/v1/media/s1'] = (_) => _detail(
+      's1',
+      '漫长的季节',
+      magnets: found ? 6 : 0,
+      backfill: found ? 'idle' : 'running',
+    );
+    index.routes['/api/v1/media/s1/episodes'] = (_) => {
+      'seasons': [
+        if (found)
+          {
+            'season': 1,
+            'name': '第一季',
+            'episodes': [
+              {'episode': 1, 'sources': 6, 'best': '1080P', 'hasCnSub': true},
+            ],
+            'packs': 0,
+          },
+      ],
+    };
+    index.routes['/api/v1/media/s1/backfill'] = (_) => {
+      'backfill': {'state': 'idle'},
+      'stats': {'magnet': found ? 6 : 0},
+    };
+    await _pump(t, index);
+    await _openFirst(t);
+
+    expect(find.text('暂无资源'), findsOneWidget);
+    expect(find.text('索引正在全网搜索资源…'), findsOneWidget);
+    expect(find.text('索引正在全网搜索资源，搜到后这里会自动更新。'), findsOneWidget);
+
+    // 5 秒后查回溯状态：搜到了 6 个资源，季和分集重新取
+    found = true;
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(
+      index.requests.where((u) => u.path == '/api/v1/media/s1/backfill'),
+      hasLength(1),
+    );
+    expect(find.text('暂无资源'), findsNothing);
+    expect(find.text('播放'), findsOneWidget);
+    // 分集没有剧照：大号集数，集名和「第 1 集」重复时不写两遍
+    expect(find.text('01'), findsOneWidget);
+    expect(find.text('第 1 集'), findsWidgets);
+    expect(find.text('6 个资源 · 1080P · 中字'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('电影搜完了也没有资源：暂无资源，按了不播', (t) async {
+    final index = _Index();
+    index.routes['/api/v1/media/list'] = (_) => {
+      'items': [_card('m1', '雪国列车', type: 'MOVIE')],
+      'total': 1,
+    };
+    index.routes['/api/v1/media/m1'] = (_) =>
+        _detail('m1', '雪国列车', type: 'MOVIE', magnets: 0);
+    await _pump(t, index);
+    await _openFirst(t);
+
+    expect(find.text('暂无资源'), findsOneWidget);
+    expect(find.text('索引里还没有这部片子的资源'), findsOneWidget);
+    // 搜索已经结束，不再轮询
+    await t.pump(const Duration(seconds: 6));
+    expect(index.requests.where((u) => u.path.endsWith('/backfill')), isEmpty);
+
+    await t.sendKeyEvent(LogicalKeyboardKey.select);
+    await t.pumpAndSettle();
+    expect(home.focusLabel, 'private-detail-play');
+    expect(t.takeException(), isNull);
+  });
+}
