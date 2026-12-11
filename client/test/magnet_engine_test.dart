@@ -11,6 +11,7 @@ import 'package:streambox/data/magnet/magnet_models.dart';
 import 'package:streambox/data/magnet/magnet_stream_service.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_client.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
+import 'package:streambox/data/magnet/rqbit/rqbit_trackers.dart';
 import 'package:streambox/data/private_media/relay.dart';
 
 const _hash = 'a3b4136a174e30b121a6bb6ab75b577ea7eda5f3';
@@ -67,6 +68,9 @@ class _FakeRqbit {
   ];
   Duration addDelay = Duration.zero;
   int addStatus = 200;
+
+  /// 用种子文件（不是磁力）添加时回的 infoHash（模拟种子文件对不上）
+  String? torrentHash;
   String state = 'live';
   final metadata = Uint8List.fromList(utf8.encode('d4:infod4:name4:showee'));
 
@@ -125,10 +129,12 @@ class _FakeRqbit {
         return error('error decoding torrent: invalid value', addStatus);
       }
       final listOnly = r.query['list_only'] == 'true';
+      final byTorrent = r.type == 'application/x-bittorrent';
       return json({
         'id': listOnly ? null : 0,
         'details': {
-          'info_hash': _hash.toUpperCase(),
+          'info_hash': ((byTorrent ? torrentHash : null) ?? _hash)
+              .toUpperCase(),
           'name': 'Show',
           'output_folder': r.query['output_folder'] ?? '/tmp',
           'files': files,
@@ -598,9 +604,15 @@ void main() {
       final (exe, args, env) = starter.calls.single;
       expect(exe, '${tmp.path}/rqbit');
       expect(args.join(' '), contains('--http-api-listen-addr 127.0.0.1:'));
+      // 不做局域网广播；UPnP 端口映射打开（内网节点也能连进来）
+      expect(args, contains('--disable-lsd'));
+      expect(args, isNot(contains('--disable-upnp-port-forward')));
+      // 每个种子都多问一组公共 tracker
+      final trackers = args[args.indexOf('--trackers-filename') + 1];
+      expect(trackers, '${tmp.path}/state/trackers.txt');
       expect(
-        args,
-        containsAll(['--disable-upnp-port-forward', '--disable-lsd']),
+        File(trackers).readAsLinesSync(),
+        containsAll(rqbitPublicTrackers),
       );
       expect(args.sublist(args.length - 4), [
         'server',
@@ -987,6 +999,97 @@ void main() {
 
       expect(await service.clearCache(), isTrue);
       expect(await cache.entries(), isEmpty);
+    });
+
+    test('索引存了种子文件：不用磁力，直接用它添加，存进本机缓存；本机有了就不再要', () async {
+      final service = make();
+      final fromIndex = Uint8List.fromList(utf8.encode('d4:infod4:name5:indexee'));
+      var asked = 0;
+      Future<Uint8List?> fetch() async {
+        asked++;
+        return fromIndex;
+      }
+
+      final stream = await service.prepare(
+        source(
+          file: const MagnetFileHint(
+            index: 1,
+            path: 'Show.S01E02.1080p.mkv',
+            size: 1000,
+          ),
+        ),
+        season: 1,
+        episode: 2,
+        torrentFile: fetch,
+      );
+      expect(stream.fileIndex, 1);
+      expect(asked, 1);
+      final [list, add] = rq.adds.toList();
+      expect(list.query['list_only'], 'true');
+      expect(add.query['only_files'], '1');
+      for (final r in rq.adds) {
+        expect(r.body, fromIndex);
+        expect(r.type, 'application/x-bittorrent');
+      }
+      await pumpEventQueue();
+      expect(rq.named('metadata'), isEmpty);
+      expect(await cache.torrentFile(_hash), fromIndex);
+      await service.release(stream);
+
+      rq.requests.clear();
+      await service.prepare(source(), season: 1, episode: 1, torrentFile: fetch);
+      expect(asked, 1);
+      for (final r in rq.adds) {
+        expect(r.body, fromIndex);
+      }
+    });
+
+    test('索引的种子文件对不上、拿不到：照常用磁力', () async {
+      final service = make();
+      rq.torrentHash = _other;
+      final stream = await service.prepare(
+        source(),
+        season: 1,
+        episode: 1,
+        torrentFile: () async =>
+            Uint8List.fromList(utf8.encode('d4:infod4:name5:otheree')),
+      );
+      expect(stream.fileIndex, 0);
+      final [wrong, list, add] = rq.adds.toList();
+      expect(wrong.type, 'application/x-bittorrent');
+      for (final r in [list, add]) {
+        expect(utf8.decode(r.body), startsWith('magnet:'));
+      }
+      await pumpEventQueue();
+      // 本机存的是 rqbit 自己取到的元数据，不是索引给错的那份
+      expect(await cache.torrentFile(_hash), rq.metadata);
+      await service.release(stream);
+
+      final other = make();
+      await Directory('${tmp.path}/downloads/$_hash').delete(recursive: true);
+      rq.requests.clear();
+      await other.prepare(
+        source(),
+        season: 1,
+        episode: 1,
+        torrentFile: () => throw Exception('连不上索引'),
+      );
+      expect(utf8.decode(rq.adds.first.body), startsWith('magnet:'));
+    });
+
+    test('预热：启动引擎，没人播时照样过一会儿关掉；启动失败不报错', () async {
+      final service = make(idleShutdown: const Duration(milliseconds: 100));
+      await service.warmUp();
+      expect(engine.running, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(engine.shutdowns, 1);
+
+      engine.error = const MagnetEngineException(
+        MagnetEngineError.crashed,
+        '磁力引擎启动失败',
+      );
+      await service.warmUp();
+      expect(engine.running, isFalse);
     });
 
     test('又开始播时取消关引擎', () async {

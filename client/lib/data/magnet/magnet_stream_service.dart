@@ -116,14 +116,30 @@ class MagnetStreamService {
   /// 正在播放的种子
   Set<String> get active => _active.keys.toSet();
 
+  /// 磁力详情页打开时先把引擎启动起来：DHT 先连上，点播放时少等一步。
+  /// 没有在播的照样 [idleShutdown] 后关掉；启动失败不管（播放时会再试、再报错）。
+  Future<void> warmUp() async {
+    if (!engine.available) return;
+    try {
+      await engine.ensureStarted();
+    } catch (_) {
+      return;
+    }
+    _scheduleIdle();
+  }
+
   /// 准备 [source] 的这一集（电影 [episode] 为 null）。失败抛
   /// [MagnetPrepareException]；[cancel] 取消时抛 `DioException`（cancel）。
+  ///
+  /// 本机还没有这个种子的种子文件时先试 [torrentFile]（索引存下的）：拿到了
+  /// 就不用等节点给元数据；拿不到、和这条资源对不上时照常用磁力。
   Future<MagnetStream> prepare(
     MagnetSource source, {
     int? season,
     int? episode,
     void Function(MagnetPrepareStage stage)? onStage,
     CancelToken? cancel,
+    Future<Uint8List?> Function()? torrentFile,
   }) async {
     final hash = source.infoHash;
     final magnet = MagnetLink.sanitize(source.magnet, hash);
@@ -160,8 +176,10 @@ class MagnetStreamService {
     try {
       _checkCancel(cancel);
       final folder = await cache.folderFor(hash);
-      final cached = await cache.torrentFile(hash);
+      final local = await cache.torrentFile(hash);
       onStage?.call(MagnetPrepareStage.metadata);
+      var cached = local ?? await _fromIndex(torrentFile);
+      _checkCancel(cancel);
 
       var hint = source.file;
       RqbitTorrent? hinted;
@@ -190,13 +208,26 @@ class MagnetStreamService {
         pick = _pick(torrent.files, hint, season, episode);
       } else {
         // 先只取文件列表（有缓存的种子文件时立刻就有），挑好文件再添加
-        final listed = await _add(
+        var listed = await _add(
           client,
           magnet: cached == null ? magnet : null,
           torrent: cached,
           listOnly: true,
           cancel: cancel,
         );
+        if (local == null &&
+            cached != null &&
+            listed.infoHash.isNotEmpty &&
+            listed.infoHash != hash) {
+          // 索引给的种子文件不是这条资源的：不用它，照常用磁力
+          cached = null;
+          listed = await _add(
+            client,
+            magnet: magnet,
+            listOnly: true,
+            cancel: cancel,
+          );
+        }
         pick = _pick(listed.files, hint, season, episode);
         added = true;
         torrent = await _add(
@@ -228,10 +259,11 @@ class MagnetStreamService {
 
       _active[hash] = (_active[hash] ?? 0) + 1;
       unawaited(cache.touch(hash));
-      if (cached == null) {
+      if (local == null) {
+        final fromIndex = cached;
         unawaited(
           _quietly(() async {
-            final bytes = await client.metadata(hash);
+            final bytes = fromIndex ?? await client.metadata(hash);
             await cache.saveTorrentFile(hash, bytes);
           }),
         );
@@ -356,6 +388,18 @@ class MagnetStreamService {
       return r;
     } on RqbitException catch (e) {
       throw _failure(e);
+    }
+  }
+
+  /// 索引存下的种子文件；出错、取消都当没有（取消由调用方随后检查）
+  static Future<Uint8List?> _fromIndex(
+    Future<Uint8List?> Function()? fetch,
+  ) async {
+    if (fetch == null) return null;
+    try {
+      return await fetch();
+    } catch (_) {
+      return null;
     }
   }
 

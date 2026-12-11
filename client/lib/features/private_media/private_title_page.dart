@@ -98,6 +98,10 @@ class _TitlePageState extends ConsumerState<_TitlePage> {
   @override
   void initState() {
     super.initState();
+    // 磁力索引：先把引擎启动起来（DHT 先连上），点播放时少等一步
+    if (_backfillKey != null) {
+      unawaited(ref.read(magnetStreamServiceProvider).warmUp());
+    }
     // 刚按确认打开的新一层，旧焦点已经被排除：落在播放按钮上
     sbAfterFrame((_) {
       if (mounted && widget.active && _routeVisible(context)) {

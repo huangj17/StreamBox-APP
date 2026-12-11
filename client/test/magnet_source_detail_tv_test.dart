@@ -9,6 +9,8 @@ import 'package:go_router/go_router.dart';
 import 'package:streambox/data/magnet/magnet_index_api.dart';
 import 'package:streambox/data/magnet/magnet_providers.dart';
 import 'package:streambox/data/magnet/magnet_source_adapter.dart';
+import 'package:streambox/data/magnet/rqbit/rqbit_client.dart';
+import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
@@ -92,7 +94,31 @@ Map<String, Object?> _detail(
 /// 进了磁力播放器的请求
 MagnetPlayRequest? _played;
 
+/// 只记启动次数的磁力引擎（详情页打开时预热）
+class _Engine implements MagnetEngine {
+  int starts = 0;
+
+  @override
+  bool get available => true;
+  @override
+  bool get running => starts > 0;
+  @override
+  Future<RqbitEndpoint> ensureStarted() async {
+    starts++;
+    return RqbitEndpoint(
+      base: Uri.parse('http://127.0.0.1:9/'),
+      authorization: 'Basic x',
+    );
+  }
+
+  @override
+  Future<void> shutdown() async {}
+}
+
+late _Engine _engine;
+
 Future<void> _pump(WidgetTester t, _Index index) async {
+  _engine = _Engine();
   useTvScreen(t);
   _played = null;
   final router = GoRouter(
@@ -135,6 +161,7 @@ Future<void> _pump(WidgetTester t, _Index index) async {
           ),
         ),
         magnetEngineAvailableProvider.overrideWithValue(true),
+        magnetEngineProvider.overrideWithValue(_engine),
         historyStorageProvider.overrideWithValue(home.FakeHistory([])),
         favoriteStorageProvider.overrideWithValue(home.FakeFavorites()),
       ],
@@ -186,7 +213,10 @@ void main() {
       'stats': {'magnet': found ? 6 : 0},
     };
     await _pump(t, index);
+    expect(_engine.starts, 0);
     await _openFirst(t);
+    // 打开详情页就把磁力引擎启动起来，点播放时少等一步
+    expect(_engine.starts, 1);
 
     expect(find.text('暂无资源'), findsOneWidget);
     expect(find.text('索引正在全网搜索资源…'), findsOneWidget);

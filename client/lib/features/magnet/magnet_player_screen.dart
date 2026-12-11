@@ -411,6 +411,11 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         season: _request.season,
         episode: episode,
         cancel: s.cancel,
+        // 索引存了种子文件：直接用，不用等节点给元数据
+        torrentFile: source.hasTorrent
+            ? () async =>
+                  (await _api)?.torrentFile(source.infoHash, cancel: s.cancel)
+            : null,
         onStage: (stage) {
           if (!current()) return;
           _setStage(switch (stage) {

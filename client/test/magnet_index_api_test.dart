@@ -28,6 +28,7 @@ class _Index implements HttpClientAdapter {
     final (status, body) = handler == null
         ? (404, <String, Object>{'error': '没有这个接口'})
         : handler(options);
+    if (body is Uint8List) return ResponseBody.fromBytes(body, status);
     return ResponseBody.fromString(
       jsonEncode(body),
       status,
@@ -212,6 +213,33 @@ void main() {
       expect(s.backfill!.state, MagnetBackfillState.cooldown);
       expect(s.backfill!.searching, isFalse);
       expect(s.magnets, 12);
+    });
+
+    test('种子文件：有就返回字节；没有、不像种子文件都返回 null，不抛错', () async {
+      final path = '/idx/api/v1/torrents/$_hash.torrent';
+      final bytes = Uint8List.fromList(utf8.encode('d4:infod4:name4:showee'));
+      index.routes[path] = (_) => (200, bytes);
+      expect(await api.torrentFile(_hash.toUpperCase()), bytes);
+      expect(index.requests.last.uri.path, path);
+
+      index.routes[path] = (_) => (200, Uint8List.fromList(utf8.encode('<html>')));
+      expect(await api.torrentFile(_hash), isNull);
+      index.routes.remove(path);
+      expect(await api.torrentFile(_hash), isNull);
+      // infohash 格式不对：不请求
+      final before = index.requests.length;
+      expect(await api.torrentFile('../x'), isNull);
+      expect(index.requests, hasLength(before));
+
+      // play-sources 里 torrent 为 true 的资源才去要
+      MagnetSource of(Object? torrent) => MagnetSource.fromJson({
+        'infoHash': _hash,
+        'magnet': 'magnet:?xt=urn:btih:$_hash',
+        'title': 'x',
+        'torrent': ?torrent,
+      });
+      expect(of(true).hasTorrent, isTrue);
+      expect(of(null).hasTorrent, isFalse);
     });
 
     test('播放回传发 JSON；404 / 429 不抛错', () async {

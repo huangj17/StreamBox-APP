@@ -146,6 +146,7 @@ class MagnetSource {
     this.file,
     this.subtitles = const [],
     this.disc = false,
+    this.hasTorrent = false,
     this.seeders,
     this.peers,
     this.score = 0,
@@ -178,6 +179,7 @@ class MagnetSource {
         for (final s in _maps(j['subtitles'])) ?MagnetFileHint.fromJson(s),
       ],
       disc: _bool(j['disc']),
+      hasTorrent: _bool(j['torrent']),
       seeders: _int(health['seeders']),
       peers: _int(health['peers']),
       score: _num(j['score']) ?? 0,
@@ -219,6 +221,10 @@ class MagnetSource {
 
   /// 只有光盘结构（ISO / BDMV / VIDEO_TS），边下边播基本不行
   final bool disc;
+
+  /// 索引存了这个种子的种子文件（`MagnetIndexApi.torrentFile`）：起播时不用
+  /// 再等节点给元数据
+  final bool hasTorrent;
   final int? seeders;
   final int? peers;
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
@@ -126,6 +127,44 @@ class MagnetIndexApi {
   Future<MagnetBackfillStatus> backfill(String mediaId) async {
     final json = await _get(_uri('/media/${_id(mediaId)}/backfill'));
     return MagnetBackfillStatus.fromJson(json);
+  }
+
+  /// 种子文件最大多少（索引站 `TORRENT_FILE_MAX_KB` 的上限）
+  static const maxTorrentBytes = 16 << 20;
+  static final _infoHash = RegExp(r'^[0-9a-f]{40}$');
+
+  /// 索引存下的种子文件（play-sources 里 `torrent: true` 的资源）。有了它
+  /// rqbit 不用再等节点给元数据。没有、太大、不像种子文件、连不上、超时都
+  /// 返回 null（照常用磁力）；[cancel] 取消时抛 `DioException`。
+  Future<Uint8List?> torrentFile(
+    String infoHash, {
+    CancelToken? cancel,
+  }) async {
+    final hash = infoHash.toLowerCase();
+    if (!_infoHash.hasMatch(hash)) return null;
+    try {
+      final res = await _dio.getUri<List<int>>(
+        _uri('/torrents/$hash.torrent'),
+        cancelToken: cancel,
+        options: Options(
+          responseType: ResponseType.bytes,
+          receiveTimeout: const Duration(seconds: 6),
+          validateStatus: (s) => s == 200,
+        ),
+      );
+      final data = res.data;
+      // bencode 的字典以 d 开头
+      if (data == null ||
+          data.isEmpty ||
+          data.length > maxTorrentBytes ||
+          data.first != 0x64) {
+        return null;
+      }
+      return data is Uint8List ? data : Uint8List.fromList(data);
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel) rethrow;
+      return null;
+    }
   }
 
   /// 匿名回传播放结果。失败（限流、索引里没这个种子、连不上）都不影响

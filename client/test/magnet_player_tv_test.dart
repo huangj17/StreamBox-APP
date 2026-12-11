@@ -69,12 +69,17 @@ const _eps = [
   MagnetEpisode(episode: 3, sources: 1, best: '720P'),
 ];
 
-MagnetSource _src(String hash, [String resolution = '1080P']) => MagnetSource(
+MagnetSource _src(
+  String hash, [
+  String resolution = '1080P',
+  bool torrent = false,
+]) => MagnetSource(
   infoHash: hash,
   magnet: 'magnet:?xt=urn:btih:$hash',
   title: 'Show.$resolution',
   resolution: resolution,
   group: '组${hash[0]}',
+  hasTorrent: torrent,
 );
 
 class _Index extends MagnetIndexApi {
@@ -88,7 +93,14 @@ class _Index extends MagnetIndexApi {
   };
   final asked = <int?>[];
   final reports = <MagnetPlaybackReport>[];
+  final torrentsAsked = <String>[];
   Object? error;
+
+  @override
+  Future<Uint8List?> torrentFile(String infoHash, {CancelToken? cancel}) async {
+    torrentsAsked.add(infoHash);
+    return Uint8List.fromList('d4:infod4:name4:showee'.codeUnits);
+  }
 
   @override
   Future<bool> report(MagnetPlaybackReport r) async {
@@ -139,6 +151,9 @@ class _Service extends MagnetStreamService {
       );
 
   final prepared = <(String, int?)>[];
+
+  /// 每条资源准备时拿到的索引种子文件（没给取种子文件的办法时不记）
+  final torrents = <String, Uint8List?>{};
   final released = <String>[];
   Completer<void>? gate;
   final failures = <String, MagnetPrepareException>{};
@@ -153,8 +168,10 @@ class _Service extends MagnetStreamService {
     int? episode,
     void Function(MagnetPrepareStage stage)? onStage,
     CancelToken? cancel,
+    Future<Uint8List?> Function()? torrentFile,
   }) async {
     prepared.add((source.infoHash, episode));
+    if (torrentFile != null) torrents[source.infoHash] = await torrentFile();
     onStage?.call(MagnetPrepareStage.engine);
     onStage?.call(MagnetPrepareStage.metadata);
     await gate?.future;
@@ -436,6 +453,24 @@ void main() {
     final again = _Harness();
     await again.open(t, preferred: _src(_c));
     expect(again.service.prepared, [(_c, 2)]);
+  });
+
+  testWidgets('索引存了种子文件的资源：准备时先拿种子文件，没存的不去要', (t) async {
+    final h = _Harness();
+    h.index.sources[2] = [_src(_a, '1080P', true), _src(_b, '720P')];
+    await h.open(t);
+    expect(h.service.prepared, [(_a, 2)]);
+    expect(h.index.torrentsAsked, [_a]);
+    expect(h.service.torrents.keys, [_a]);
+    expect(h.service.torrents[_a], isNotEmpty);
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(find.text('打开磁力'), findsOneWidget);
+
+    final plain = _Harness();
+    await plain.open(t, preferred: _src(_b, '720P'));
+    expect(plain.service.prepared, [(_b, 2)]);
+    expect(plain.index.torrentsAsked, isEmpty);
+    expect(plain.service.torrents, isEmpty);
   });
 
   testWidgets('只有一条资源时连不上节点、下载停住：报原因，重试同一条', (t) async {
