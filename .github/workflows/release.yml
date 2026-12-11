@@ -236,7 +236,16 @@ jobs:
           flutter-version: 3.47.5
           cache: true
       - run: flutter pub get
+      - name: Fetch rqbit
+        run: tool/fetch_rqbit.sh macos
       - run: flutter build macos --release
+      - name: Check embedded rqbit
+        run: |
+          app=$(ls -d build/macos/Build/Products/Release/*.app | head -1)
+          test -x "$app/Contents/MacOS/rqbit"
+          codesign -d --entitlements - "$app/Contents/MacOS/rqbit" 2>&1 | grep -q com.apple.security.inherit
+          codesign --verify --strict "$app"
+          # 带 inherit 的 rqbit 只能由沙盒里的 StreamBox 启动，这里不直接运行它
       - name: Zip .app
         working-directory: ${{ github.workspace }}
         run: |
@@ -261,7 +270,14 @@ jobs:
           flutter-version: 3.47.5
           cache: true
       - run: flutter pub get
+      - name: Fetch rqbit
+        shell: bash
+        run: tool/fetch_rqbit.sh windows
       - run: flutter build windows --release
+      - name: Check bundled rqbit
+        shell: pwsh
+        run: |
+          if (-not (Test-Path build/windows/x64/runner/Release/rqbit.exe)) { throw 'rqbit.exe missing from the Windows build' }
       - name: Zip Release dir
         working-directory: ${{ github.workspace }}
         run: Compress-Archive -Path client/build/windows/x64/runner/Release/* -DestinationPath StreamBox-${{ github.ref_name }}-windows.zip

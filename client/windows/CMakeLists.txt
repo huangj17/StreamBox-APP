@@ -106,3 +106,18 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# 磁力播放附带的 rqbit（tool/fetch_rqbit.sh windows 下载到 windows/rqbit/）：
+# 放到 streambox.exe 旁边。没下载时只给警告（英文，免得 Windows 控制台乱码），
+# App 照常能用，磁力播放提示缺少组件。
+set(RQBIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/rqbit")
+install(CODE "
+  if(EXISTS \"${RQBIT_DIR}/rqbit.exe\")
+    file(INSTALL \"${RQBIT_DIR}/rqbit.exe\" DESTINATION \"${CMAKE_INSTALL_PREFIX}\")
+    if(EXISTS \"${RQBIT_DIR}/LICENSE-rqbit.txt\")
+      file(INSTALL \"${RQBIT_DIR}/LICENSE-rqbit.txt\" DESTINATION \"${CMAKE_INSTALL_PREFIX}\")
+    endif()
+  else()
+    message(WARNING \"rqbit.exe not found (run tool/fetch_rqbit.sh windows); magnet playback is unavailable in this build\")
+  endif()
+  " COMPONENT Runtime)

@@ -49,3 +49,7 @@ app.*.map.json
 *.bak
 *.bak2
 .claude/
+
+# 磁力播放附带的 rqbit（tool/fetch_rqbit.sh 下载，不进仓库）
+/macos/rqbit/
+/windows/rqbit/
