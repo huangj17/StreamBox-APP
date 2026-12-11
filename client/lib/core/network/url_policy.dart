@@ -164,6 +164,15 @@ class UrlPolicy {
     }
   }
 
+  /// 本机、局域网地址或只在局域网里解析的主机名（`.local` 等）
+  static bool isLocalHost(String host) {
+    final h = host.toLowerCase();
+    if (_isLoopbackHost(h) || _isPrivateLiteral(h)) return true;
+    if (InternetAddress.tryParse(h) != null) return false;
+    return !h.contains('.') ||
+        const ['.local', '.lan', '.home', '.internal', '.arpa'].any(h.endsWith);
+  }
+
   static Uri _parse(String raw) {
     final uri = Uri.tryParse(raw.trim());
     if (uri == null ||
