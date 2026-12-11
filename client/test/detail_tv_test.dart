@@ -9,6 +9,7 @@ import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
 import 'package:streambox/data/magnet/magnet_index_api.dart';
 import 'package:streambox/data/magnet/magnet_models.dart';
+import 'package:streambox/data/magnet/magnet_providers.dart';
 import 'package:streambox/data/magnet/magnet_query.dart';
 import 'package:streambox/data/magnet/magnet_settings.dart';
 import 'package:streambox/data/models/cms_video_detail.dart';
@@ -25,9 +26,11 @@ import 'package:streambox/features/detail/providers/detail_provider.dart';
 import 'package:streambox/features/detail/providers/similar_provider.dart';
 import 'package:streambox/features/detail/widgets/detail_widgets.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/magnet/magnet_detail_rows.dart';
 import 'package:streambox/features/shared/title_page.dart';
 import 'package:streambox/ui/controls.dart';
 import 'package:streambox/ui/glass.dart';
+import 'package:streambox/ui/overlays.dart';
 import 'package:streambox/ui/root.dart';
 
 import 'support/sb_harness.dart';
@@ -108,6 +111,7 @@ class DetailPage {
   final GoRouter router;
   final FakeFavorites favorites;
   Map<String, dynamic>? played;
+  MagnetPlayRequest? magnet;
 }
 
 /// 首页 → 详情页（返回键回到首页），详情页推 /player 时记下参数
@@ -139,6 +143,13 @@ Future<DetailPage> pumpPage(
         builder: (_, state) {
           page.played = state.extra as Map<String, dynamic>;
           return const Scaffold(body: Text('播放页'));
+        },
+      ),
+      GoRoute(
+        path: '/magnet-player',
+        builder: (_, state) {
+          page.magnet = state.extra as MagnetPlayRequest;
+          return const Scaffold(body: Text('磁力播放页'));
         },
       ),
     ],
@@ -810,16 +821,19 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
 
-    testWidgets('选集下面是磁力分集：上下键 选集 → 磁力 → 相似内容，OK 打开选择资源', (tester) async {
+    testWidgets('选集下面是磁力分集：上下键 选集 → 磁力 → 相似内容，OK 进磁力播放器，长按选资源', (tester) async {
       final index = _FakeIndex()
         ..seasons = [
           _season(1, [1, 2, 3]),
         ];
-      await pumpPage(
+      final page = await pumpPage(
         tester,
         vod: series(count: 5),
         similar: titles(2),
-        extra: magnet(index),
+        extra: [
+          ...magnet(index),
+          magnetEngineAvailableProvider.overrideWithValue(true),
+        ],
       );
       expect(index.lookups.single.params, {
         'title': '北境来客',
@@ -841,11 +855,29 @@ void main() {
       expect(focus(), 'magnet-ep-1-2');
 
       await key(tester, LogicalKeyboardKey.select);
+      await settle(tester);
+      expect(find.text('磁力播放页'), findsOneWidget);
+      expect(page.magnet!.media.id, 'm1');
+      expect(page.magnet!.season, 1);
+      expect(page.magnet!.episode, 2);
+      expect(page.magnet!.episodes.map((e) => e.episode), [1, 2, 3]);
+      expect(page.magnet!.preferred, isNull);
+      expect(index.sources, isEmpty);
+      await key(tester, LogicalKeyboardKey.escape);
+      await settle(tester);
+      expect(focus(), 'magnet-ep-1-2');
+
+      await tester.longPress(find.text('第 2 集'));
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('第 2 集 · 选择资源'), findsOneWidget);
       expect(find.text('1080P · 某字幕组'), findsOneWidget);
       expect(find.text('HEVC 10bit · 1.4 GB · 做种 40 · 中字'), findsOneWidget);
       expect(index.sources.single, (season: 1, episode: 2));
+      await key(tester, LogicalKeyboardKey.select);
+      await settle(tester);
+      expect(find.text('磁力播放页'), findsOneWidget);
+      expect(page.magnet!.episode, 2);
+      expect(page.magnet!.preferred?.title, isNotNull);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
     });
@@ -913,7 +945,12 @@ void main() {
       expect(find.text('正片'), findsOneWidget);
       await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
       expect(focus(), 'magnet-ep-movie');
+      // 安装包里没有 rqbit：只提示，不进播放器
       await key(tester, LogicalKeyboardKey.select);
+      expect(SbToast.current.value?.message, contains('rqbit'));
+      expect(find.text('磁力播放页'), findsNothing);
+      SbToast.current.value = null;
+      await tester.longPress(find.text('正片'));
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.text('正片 · 选择资源'), findsOneWidget);
       expect(index.sources.single, (season: null, episode: null));

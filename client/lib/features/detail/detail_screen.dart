@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' show InternetAddress;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -27,7 +28,9 @@ import '../../ui/layout.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart';
+import '../../data/magnet/magnet_providers.dart';
 import '../magnet/magnet_detail_rows.dart';
+import '../magnet/magnet_player_screen.dart';
 import '../shared/title_actions.dart';
 import '../shared/title_page.dart';
 import 'providers/aggregate_detail_provider.dart';
@@ -454,6 +457,22 @@ class _DetailContentState extends ConsumerState<_DetailContent>
 
   void _onMagnet() {
     if (mounted) setState(() {});
+  }
+
+  /// 磁力分区里点了一集：安装包里有引擎才进播放器
+  void _playMagnet(MagnetPlayRequest request) {
+    if (MagnetPlayerScreen.showing) return;
+    if (!ref.read(magnetEngineAvailableProvider)) {
+      SbToast.show(
+        kDebugMode
+            ? '没有找到 rqbit：先在 client/ 下运行 tool/fetch_rqbit.sh，再重新构建'
+            : '这个安装包缺少磁力播放组件，请重新下载安装最新版本',
+        icon: Icons.info_outline_rounded,
+        tone: SbTone.warn,
+      );
+      return;
+    }
+    unawaited(context.push('/magnet-player', extra: request));
   }
 
   @override
@@ -1190,6 +1209,7 @@ class _DetailContentState extends ConsumerState<_DetailContent>
         ),
         displayTitle: vod.vodName,
         pad: pad,
+        onPlay: _playMagnet,
       ),
       ?_similarRow(pad, similar),
     ];

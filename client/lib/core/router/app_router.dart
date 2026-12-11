@@ -6,6 +6,7 @@ import '../../data/models/category.dart';
 import '../../data/models/episode.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
+import '../../data/magnet/magnet_settings.dart';
 import '../../data/private_media/runtime.dart';
 import '../../features/detail/aggregate_detail_screen.dart';
 import '../../features/detail/detail_screen.dart';
@@ -15,6 +16,8 @@ import '../../features/home/home_screen.dart';
 import '../../features/library/library_screen.dart';
 import '../../features/live/live_screen.dart';
 import '../../features/live/live_subscriptions_screen.dart';
+import '../../features/magnet/magnet_detail_rows.dart';
+import '../../features/magnet/magnet_player_screen.dart';
 import '../../features/mine/mine_screen.dart';
 import '../../features/player/player_screen.dart';
 import '../../features/private_media/private_player_screen.dart';
@@ -42,6 +45,7 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
       '/detail',
       '/aggregate-detail',
       '/player',
+      '/magnet-player',
       '/category',
       '/source',
     }.contains(state.uri.path)) {
@@ -200,6 +204,21 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
           ),
         );
       },
+    ),
+    GoRoute(
+      // 磁力：只在电脑上、用着公共片源时（上面的 redirect 已经挡住私人模式）
+      path: '/magnet-player',
+      redirect: (context, state) {
+        final supported = ProviderScope.containerOf(
+          context,
+          listen: false,
+        ).read(magnetSupportedProvider);
+        return supported && state.extra is MagnetPlayRequest ? null : '/';
+      },
+      pageBuilder: (context, state) => sbPage(
+        state,
+        MagnetPlayerScreen(request: state.extra! as MagnetPlayRequest),
+      ),
     ),
     GoRoute(
       path: '/category',

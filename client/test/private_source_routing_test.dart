@@ -41,7 +41,11 @@ import 'package:streambox/features/source/providers/source_provider.dart';
 import 'package:streambox/features/source/source_manage_page.dart';
 import 'package:streambox/features/update/app_update_controller.dart';
 import 'package:streambox/main.dart';
+import 'package:streambox/data/magnet/magnet_models.dart';
+import 'package:streambox/features/magnet/magnet_detail_rows.dart';
+import 'package:streambox/features/magnet/magnet_player_screen.dart';
 import 'package:streambox/ui/backdrop.dart';
+import 'package:streambox/ui/root.dart';
 
 import 'library_tv_test.dart' as public;
 import 'support/fake_app_updates.dart';
@@ -818,6 +822,7 @@ void main() {
     for (final path in [
       '/aggregate-detail',
       '/player',
+      '/magnet-player',
       '/category',
       '/detail',
     ]) {
@@ -893,6 +898,19 @@ void main() {
     expect(f.path, '/');
     expect(find.byType(HomeScreen), findsOneWidget);
     expect(f.media['A']!.played, isEmpty);
+    // 磁力播放器：参数不对、或者不是电脑（测试默认是 Android）都回首页
+    for (final extra in <Object?>[
+      null,
+      const MagnetPlayRequest(
+        media: MagnetMedia(id: 'm', title: '某剧', movie: true),
+        displayTitle: '某剧',
+      ),
+    ]) {
+      await f.go(tester, '/magnet-player', extra: extra);
+      expect(f.path, '/');
+      expect(find.byType(MagnetPlayerScreen), findsNothing);
+    }
+    expect(SbRoot.modeFor('/magnet-player'), BackdropMode.none);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });

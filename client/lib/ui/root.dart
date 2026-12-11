@@ -49,7 +49,7 @@ class SbRoot extends ConsumerStatefulWidget {
     '/' => BackdropMode.crisp,
     '/live' => BackdropMode.crisp,
     '/detail' || '/aggregate-detail' => BackdropMode.crisp,
-    '/player' || '/private-player' => BackdropMode.none,
+    '/player' || '/private-player' || '/magnet-player' => BackdropMode.none,
     _ => BackdropMode.soft,
   };
 

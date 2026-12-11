@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../data/magnet/magnet_index_api.dart' show MagnetIndexException;
 import '../../data/magnet/magnet_models.dart';
+import '../../data/magnet/magnet_progress_store.dart';
 import '../../data/magnet/magnet_query.dart';
 import '../../data/magnet/magnet_settings.dart';
 import '../../ui/controls.dart';
@@ -13,6 +14,7 @@ import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../detail/widgets/detail_widgets.dart'
     show DetailEpisodeCard, kEpisodeRange;
+import '../player/player_open_ring.dart' show playerClock;
 import '../shared/title_page.dart';
 import 'magnet_format.dart';
 import 'providers/magnet_title_provider.dart';
@@ -41,6 +43,16 @@ class MagnetPlayRequest {
 
   /// 在「选择资源」里挑好的资源，先试它
   final MagnetSource? preferred;
+
+  /// 同一集，先试 [source]
+  MagnetPlayRequest withSource(MagnetSource source) => MagnetPlayRequest(
+    media: media,
+    displayTitle: displayTitle,
+    season: season,
+    episode: episode,
+    episodes: episodes,
+    preferred: source,
+  );
 }
 
 /// 详情页磁力分区的界面状态：选中的季 / 分段、卡片和分段的焦点。由详情页持有
@@ -198,12 +210,29 @@ List<Widget> buildMagnetRows<R extends Object>({
   if (media == null) return const [];
   final more = state.searching ? ' · $searchingNote' : '';
 
+  // 「选择资源」：能播时选一条就先试它
+  void sources(MagnetPlayRequest request) => showMagnetSourcesSheet(
+    context,
+    request,
+    onPick: onPlay == null ? null : (s) => onPlay(request.withSource(s)),
+  );
+
   void open(MagnetPlayRequest request) {
     if (onPlay != null) {
       onPlay(request);
     } else {
-      showMagnetSourcesSheet(context, request);
+      sources(request);
     }
+  }
+
+  // 本机看过的进度
+  final progress = ref.watch(magnetProgressStoreProvider);
+  String? watched(int? season, int? episode) {
+    final p = progress.get(media.id, season, episode);
+    if (p == null) return null;
+    if (p.finished) return '看过';
+    if (p.positionMs <= 0) return null;
+    return '看到 ${playerClock(Duration(milliseconds: p.positionMs))}';
   }
 
   // ── 电影：一张「正片」卡 ──
@@ -228,9 +257,9 @@ List<Widget> buildMagnetRows<R extends Object>({
               itemBuilder: (_, _) => DetailEpisodeCard(
                 focusNode: node,
                 name: '正片',
-                note: '边下边播',
+                note: watched(null, null) ?? '边下边播',
                 onPressed: () => open(request),
-                onLongPress: () => showMagnetSourcesSheet(context, request),
+                onLongPress: () => sources(request),
               ),
             ),
           ],
@@ -273,9 +302,12 @@ List<Widget> buildMagnetRows<R extends Object>({
     return DetailEpisodeCard(
       focusNode: controller.card('${season.season}-${e.episode}'),
       name: '第 ${e.episode} 集',
-      note: magnetEpisodeNote(e),
+      note: [
+        magnetEpisodeNote(e),
+        ?watched(season.season, e.episode),
+      ].join(' · '),
       onPressed: () => open(request),
-      onLongPress: () => showMagnetSourcesSheet(context, request),
+      onLongPress: () => sources(request),
     );
   }
 
