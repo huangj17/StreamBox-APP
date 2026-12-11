@@ -5,3 +5,6 @@
 # Xcode-related
 **/dgph
 **/xcuserdata/
+
+# 本机签名（见 Runner/Configs/Local.xcconfig.example）
+Runner/Configs/Local.xcconfig

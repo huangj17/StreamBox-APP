@@ -12,3 +12,9 @@ PRODUCT_BUNDLE_IDENTIFIER = com.streambox.streambox
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 com.streambox. All rights reserved.
+
+// 签名：默认临时签名（项目级 CODE_SIGN_IDENTITY = "-"），发布包也是这样签的。
+// 临时签名每次编译都不一样，钥匙串不认，启动时会要登录密码。本机想用固定的
+// 证书签 Debug 包，照 Local.xcconfig.example 建一个不提交的 Local.xcconfig。
+CODE_SIGN_STYLE = Automatic
+#include? "Local.xcconfig"

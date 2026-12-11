@@ -1,0 +1,15 @@
+// 本机签名（可选，复制成同目录的 Local.xcconfig，不提交）。
+//
+// 默认的临时签名每次编译都不一样，macOS 钥匙串把每个新包当成新程序，启动时读
+// 私人片源的凭据就要输登录密码。用固定的开发证书签 Debug 包，在钥匙串弹窗里点
+// 一次「始终允许」之后，重新编译不再要密码。只改 Debug，Release / Profile 仍是
+// 临时签名，和发布包一致。
+//
+// 证书和团队：`security find-identity -v -p codesigning` 列出可用证书；团队
+// ID 是证书主题里的 OU（钥匙串访问 › 证书 › 显示简介 › 组织单位）。不需要描述
+// 文件。
+
+CODE_SIGN_STYLE[config=Debug] = Manual
+CODE_SIGN_IDENTITY[config=Debug] = Apple Development
+DEVELOPMENT_TEAM[config=Debug] = YOUR_TEAM_ID
+PROVISIONING_PROFILE_SPECIFIER[config=Debug] =
