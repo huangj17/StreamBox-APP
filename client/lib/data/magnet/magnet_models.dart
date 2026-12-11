@@ -17,57 +17,6 @@ List<Map<String, dynamic>> _maps(Object? v) => v is List
       ]
     : const [];
 
-/// 索引里的一部作品（lookup 的 match / candidates）
-class MagnetMedia {
-  const MagnetMedia({
-    required this.id,
-    required this.title,
-    required this.movie,
-    this.mediaType = '',
-    this.originalTitle,
-    this.year,
-    this.posterUrl,
-    this.rating,
-    this.seasonCount,
-    this.episodeCount,
-    this.airedEpisodes,
-    this.magnetCount = 0,
-  });
-
-  factory MagnetMedia.fromJson(Map<String, dynamic> j) => MagnetMedia(
-    id: _str(j['id']),
-    title: _str(j['title']),
-    movie: j['tmdbKind'] == 'movie',
-    mediaType: _str(j['mediaType']),
-    originalTitle: _strOr(j['originalTitle']),
-    year: _int(j['year']),
-    posterUrl: _strOr(j['posterUrl']),
-    rating: _num(j['rating']),
-    seasonCount: _int(j['seasonCount']),
-    episodeCount: _int(j['episodeCount']),
-    airedEpisodes: _int(j['airedEpisodes']),
-    magnetCount: _int(j['magnetCount']) ?? 0,
-  );
-
-  /// 索引站给的作品 id（hashid）
-  final String id;
-  final String title;
-
-  /// 电影（`tmdbKind == movie`）；否则按剧集取分集
-  final bool movie;
-  final String mediaType;
-  final String? originalTitle;
-  final int? year;
-  final String? posterUrl;
-  final double? rating;
-  final int? seasonCount;
-  final int? episodeCount;
-  final int? airedEpisodes;
-
-  /// 可播的磁力条数
-  final int magnetCount;
-}
-
 /// 索引站在全网找这部作品资源的进度
 enum MagnetBackfillState { queued, running, cooldown, idle, disabled }
 
@@ -97,42 +46,6 @@ class MagnetBackfill {
   bool get searching =>
       state == MagnetBackfillState.queued ||
       state == MagnetBackfillState.running;
-}
-
-/// lookup 时去 TMDB 补录的情况（没请求或本地已命中为 null）
-enum MagnetRemote { ok, timeout, limited, unavailable }
-
-class MagnetLookup {
-  const MagnetLookup({
-    this.match,
-    this.seasonHint,
-    this.candidates = const [],
-    this.backfill,
-    this.remote,
-  });
-
-  factory MagnetLookup.fromJson(Map<String, dynamic> j) {
-    final match = j['match'];
-    return MagnetLookup(
-      match: match is Map<String, dynamic> ? MagnetMedia.fromJson(match) : null,
-      seasonHint: _int(j['seasonHint']),
-      candidates: [
-        for (final c in _maps(j['candidates'])) MagnetMedia.fromJson(c),
-      ],
-      backfill: MagnetBackfill.fromJson(j['backfill']),
-      remote: MagnetRemote.values.asNameMap()[j['remote']],
-    );
-  }
-
-  final MagnetMedia? match;
-
-  /// 片名里写的季号（「某剧 第二季」）
-  final int? seasonHint;
-
-  /// 没命中时最多 3 个候选
-  final List<MagnetMedia> candidates;
-  final MagnetBackfill? backfill;
-  final MagnetRemote? remote;
 }
 
 /// 一集的资源概况

@@ -134,40 +134,13 @@ class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
 }
 
 extension on _PlayerPanelState {
-  /// 磁力（只在电脑上）：索引服务器、开关、缓存上限
+  /// 磁力（只在电脑上）：缓存上限和清空缓存。索引站在配置源里新增。
   List<Widget> _magnetGroup(BuildContext context) {
     final magnet = ref.watch(magnetSettingsProvider);
-    final url = magnet.indexUrl;
-    final base = magnet.indexBase;
     return [
       const SetGroupTitle('磁力'),
       SetGroup(
         children: [
-          SbSettingRow(
-            debugLabel: 'magnet-index',
-            title: '索引服务器',
-            subtitle: url.isEmpty
-                ? '未设置 · 填好后详情页会显示磁力资源'
-                : base == null
-                ? '地址无效 · 只支持 HTTPS'
-                : base.authority,
-            trailing: SbValueTrailing(url.isEmpty ? '填写' : '修改'),
-            onPressed: () => showSbSheet<void>(
-              context,
-              width: setSheetWidth(context, 880),
-              builder: (_) => _MagnetIndexSheet(settings: magnet),
-            ),
-          ),
-          SbSettingRow(
-            debugLabel: 'magnet-toggle',
-            title: '磁力播放',
-            subtitle: base == null ? '先填写索引服务器' : '详情页显示磁力资源，用内置引擎边下边播',
-            disabled: base == null,
-            trailing: SbSwitch(value: base != null && magnet.enabled),
-            onPressed: base == null
-                ? null
-                : () => magnet.enabled = !magnet.enabled,
-          ),
           SbSettingRow(
             debugLabel: 'magnet-cache-limit',
             title: '缓存上限',
@@ -239,115 +212,6 @@ extension on _PlayerPanelState {
     SbToast.show(
       cleared ? '磁力缓存已清空' : '正在播放磁力资源，退出播放后再清空',
       icon: Icons.cleaning_services_outlined,
-    );
-  }
-}
-
-/// 磁力索引服务器地址。边输入边保存，格式不对时提示。
-class _MagnetIndexSheet extends StatefulWidget {
-  const _MagnetIndexSheet({required this.settings});
-
-  final MagnetSettings settings;
-
-  @override
-  State<_MagnetIndexSheet> createState() => _MagnetIndexSheetState();
-}
-
-class _MagnetIndexSheetState extends State<_MagnetIndexSheet> {
-  late final _url = TextEditingController(text: widget.settings.indexUrl);
-  final _urlNode = FocusNode(debugLabel: 'magnet-index-input');
-  final _done = FocusNode(debugLabel: 'magnet-index-done');
-
-  @override
-  void dispose() {
-    _url.dispose();
-    _urlNode.dispose();
-    _done.dispose();
-    super.dispose();
-  }
-
-  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowDown && _urlNode.hasFocus) {
-      _done.requestFocus();
-      return KeyEventResult.handled;
-    }
-    if (key == LogicalKeyboardKey.arrowUp && !_urlNode.hasFocus) {
-      _urlNode.requestFocus();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final url = _url.text.trim();
-    String? error;
-    if (url.isNotEmpty) {
-      try {
-        UrlPolicy.requireMagnetIndexUrl(url);
-      } on FormatException catch (e) {
-        error = e.message;
-      }
-    }
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onKeyEvent: _onKey,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          SbSheetHeader(
-            title: '索引服务器',
-            lead: keyboard
-                ? null
-                : '影视索引服务的地址，例如 https://video.example.com。'
-                      '只支持 HTTPS，本机调试可以填 http://localhost:端口。留空则不显示磁力资源。',
-          ),
-          const SizedBox(height: 18),
-          SetTextField(
-            controller: _url,
-            focusNode: _urlNode,
-            autofocus: true,
-            hint: 'https://video.example.com',
-            error: error,
-            keyboardType: TextInputType.url,
-            textInputAction: TextInputAction.done,
-            onChanged: (v) {
-              widget.settings.indexUrl = v;
-              setState(() {});
-            },
-            onSubmitted: (_) => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 28),
-          Wrap(
-            alignment: WrapAlignment.end,
-            spacing: 16,
-            runSpacing: 16,
-            children: [
-              SbButton(
-                label: '清空',
-                over: GlassOver.content,
-                onPressed: () {
-                  _url.clear();
-                  widget.settings.indexUrl = '';
-                  setState(() {});
-                },
-              ),
-              SbButton(
-                label: '完成',
-                primary: true,
-                focusNode: _done,
-                over: GlassOver.content,
-                onPressed: () => Navigator.of(context).pop(),
-              ),
-            ],
-          ),
-        ],
-      ),
     );
   }
 }

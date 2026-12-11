@@ -57,30 +57,6 @@ class UrlPolicy {
     throw const FormatException('配置源必须使用 HTTPS；仅本机地址允许 HTTP');
   }
 
-  /// 磁力索引服务器（设置 › 播放 › 磁力，用户自己填）：HTTPS，或本机调试用的
-  /// HTTP。不带查询参数，不指向局域网地址；末尾的 `/api/v1` 和斜杠去掉，
-  /// 返回的是服务器根地址。
-  static Uri requireMagnetIndexUrl(String raw) {
-    if (raw.length > 512) throw const FormatException('索引服务器地址过长');
-    final uri = _parse(raw);
-    final loopback = _isLoopbackHost(uri.host);
-    if (uri.scheme != 'https' && !(uri.scheme == 'http' && loopback)) {
-      throw const FormatException('索引服务器必须使用 HTTPS；仅本机地址允许 HTTP');
-    }
-    if (!loopback && _isPrivateLiteral(uri.host)) {
-      throw const FormatException('索引服务器不允许局域网地址');
-    }
-    if (uri.hasQuery) throw const FormatException('索引服务器地址不能带查询参数');
-    var path = uri.path;
-    while (path.endsWith('/')) {
-      path = path.substring(0, path.length - 1);
-    }
-    if (path.endsWith('/api/v1')) {
-      path = path.substring(0, path.length - '/api/v1'.length);
-    }
-    return uri.replace(path: path);
-  }
-
   static Uri requireCmsApiUrl(String raw, {bool allowLoopback = false}) {
     final uri = _parse(raw);
     if (isRetiredBridgeUrl(raw)) {

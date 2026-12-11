@@ -1,11 +1,8 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'magnet_models.dart';
-import 'magnet_query.dart';
-import 'magnet_settings.dart';
 
 /// 索引站出错。[message] 可以直接给用户看。
 class MagnetIndexException implements Exception {
@@ -30,7 +27,7 @@ class MagnetIndexApi {
           Dio(
             BaseOptions(
               connectTimeout: const Duration(seconds: 8),
-              // lookup 带 remote=1 时索引最多等 TMDB 8 秒
+              // 搜索带 remote=1 时索引最多等 TMDB 8 秒
               receiveTimeout: const Duration(seconds: 15),
             ),
           );
@@ -39,41 +36,12 @@ class MagnetIndexApi {
   final Uri base;
   final Dio _dio;
 
-  static const _ttl = Duration(minutes: 10);
-  final _lookups = <MagnetLookupQuery, (DateTime, MagnetLookup)>{};
-
   Uri _uri(String path, [Map<String, String> query = const {}]) => base.replace(
     path: '${base.path}/api/v1$path',
     queryParameters: query.isEmpty ? null : query,
   );
 
   static String _id(String id) => Uri.encodeComponent(id);
-
-  /// 按片名找作品。命中或 TMDB 确认没有时缓存 10 分钟；超时、限流、
-  /// 不可用的结果不缓存（下次再查）。[refresh]：不用缓存。
-  Future<MagnetLookup> lookup(
-    MagnetLookupQuery q, {
-    bool refresh = false,
-  }) async {
-    if (!q.valid) return const MagnetLookup();
-    final hit = refresh ? null : _lookups[q];
-    if (hit != null && DateTime.now().difference(hit.$1) < _ttl) return hit.$2;
-    final json = await _get(
-      _uri('/media/lookup', {...q.params, 'remote': '1'}),
-    );
-    final result = MagnetLookup.fromJson(json);
-    final settled =
-        result.match != null ||
-        result.remote == null ||
-        result.remote == MagnetRemote.ok;
-    if (settled) {
-      _lookups[q] = (DateTime.now(), result);
-      if (_lookups.length > 64) _lookups.remove(_lookups.keys.first);
-    } else {
-      _lookups.remove(q);
-    }
-    return result;
-  }
 
   /// 剧集每一季每一集有几个资源；电影返回空列表
   Future<List<MagnetSeason>> episodes(String mediaId) async {
@@ -232,9 +200,3 @@ class MagnetIndexApi {
     };
   }
 }
-
-/// 磁力索引客户端；平台不支持、没启用或地址无效时为 null。测试里可以换成假的。
-final magnetIndexApiProvider = Provider<MagnetIndexApi?>((ref) {
-  final base = ref.watch(magnetIndexBaseProvider);
-  return base == null ? null : MagnetIndexApi(base);
-});

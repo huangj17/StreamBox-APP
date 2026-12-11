@@ -6,9 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/magnet/magnet_index_api.dart';
 import 'package:streambox/data/magnet/magnet_link.dart';
 import 'package:streambox/data/magnet/magnet_models.dart';
-import 'package:streambox/data/magnet/magnet_query.dart';
-import 'package:streambox/data/models/video_aggregation.dart';
-import 'package:streambox/data/models/video_item.dart';
 
 /// 假的索引站：按路径回 JSON，记下每个请求
 class _Index implements HttpClientAdapter {
@@ -46,27 +43,6 @@ class _Index implements HttpClientAdapter {
 
 const _hash = '0123456789abcdef0123456789abcdef01234567';
 
-Map<String, Object?> _media({String kind = 'tv'}) => {
-  'id': 'm1',
-  'mediaType': 'TV',
-  'tmdbId': 1,
-  'tmdbKind': kind,
-  'imdbId': null,
-  'title': '漫长的季节',
-  'originalTitle': null,
-  'year': 2023,
-  'posterUrl': 'https://img.example/p.jpg',
-  'backdropUrl': null,
-  'posterPath': null,
-  'backdropPath': null,
-  'rating': 9,
-  'seasonCount': 1,
-  'status': 'Ended',
-  'episodeCount': 12,
-  'airedEpisodes': 12,
-  'magnetCount': 30,
-};
-
 void main() {
   late _Index index;
   late MagnetIndexApi api;
@@ -79,95 +55,7 @@ void main() {
     );
   });
 
-  group('MagnetLookupQuery', () {
-    test('从详情片名和作品信息生成，空参数不带', () {
-      final work = VideoWorkFacts(
-        const VideoItem(
-          id: '1',
-          title: '漫长的季节',
-          cover: '',
-          siteKey: 's',
-          year: '2023',
-          mediaType: '国产剧',
-        ),
-      );
-      final q = MagnetLookupQuery.fromWork('漫长的季节 国语', work);
-      expect(q.params, {'title': '漫长的季节', 'year': '2023', 'type': 'TV'});
-      expect(q, MagnetLookupQuery.fromWork('漫长的季节 国语', work));
-
-      final bare = MagnetLookupQuery.fromWork(
-        '某片',
-        VideoWorkFacts(
-          const VideoItem(id: '1', title: '某片', cover: '', siteKey: 's'),
-        ),
-      );
-      expect(bare.params, {'title': '某片'});
-    });
-  });
-
   group('MagnetIndexApi', () {
-    test('lookup 带 remote=1，命中时缓存；score 是整数也能解析', () async {
-      index.routes['/idx/api/v1/media/lookup'] = (_) => (
-        200,
-        {
-          'match': _media(),
-          'score': 1,
-          'seasonHint': 2,
-          'candidates': [],
-          'backfill': {
-            'state': 'running',
-            'ahead': 0,
-            'lastSearchedAt': null,
-            'retryAt': null,
-            'paused': false,
-          },
-          'via': 'title',
-          'remote': null,
-        },
-      );
-      const q = MagnetLookupQuery(title: '漫长的季节', year: 2023, type: 'TV');
-      final r = await api.lookup(q);
-      expect(r.match!.id, 'm1');
-      expect(r.match!.movie, isFalse);
-      expect(r.match!.rating, 9.0);
-      expect(r.seasonHint, 2);
-      expect(r.backfill!.searching, isTrue);
-      expect(index.requests.single.uri.queryParameters, {
-        'title': '漫长的季节',
-        'year': '2023',
-        'type': 'TV',
-        'remote': '1',
-      });
-      await api.lookup(q);
-      expect(index.requests, hasLength(1));
-      await api.lookup(q, refresh: true);
-      expect(index.requests, hasLength(2));
-    });
-
-    test('TMDB 超时没命中不缓存，候选照样解析', () async {
-      index.routes['/idx/api/v1/media/lookup'] = (_) => (
-        200,
-        {
-          'match': null,
-          'score': null,
-          'seasonHint': null,
-          'candidates': [
-            {..._media(kind: 'movie'), 'score': 0.4},
-          ],
-          'backfill': null,
-          'via': 'title',
-          'remote': 'timeout',
-        },
-      );
-      const q = MagnetLookupQuery(title: '某片');
-      final r = await api.lookup(q);
-      expect(r.match, isNull);
-      expect(r.remote, MagnetRemote.timeout);
-      expect(r.candidates.single.movie, isTrue);
-      await api.lookup(q);
-      expect(index.requests, hasLength(2));
-    });
-
     test('episodes 按季、按集排序；电影是空列表', () async {
       index.routes['/idx/api/v1/media/m1/episodes'] = (_) => (
         200,
