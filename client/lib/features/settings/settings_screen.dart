@@ -9,10 +9,12 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../../core/image/image_cache_manager.dart';
+import '../../core/network/url_policy.dart';
 import '../../core/platform/platform_service.dart';
 import '../../data/cover/providers.dart';
 import '../../data/danmaku/danmaku_api.dart' show DanmakuServer;
 import '../../data/local/danmaku_settings.dart';
+import '../../data/magnet/magnet_settings.dart';
 import '../../ui/appearance.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';

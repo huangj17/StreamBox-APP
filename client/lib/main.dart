@@ -12,6 +12,7 @@ import 'core/platform/platform_service.dart';
 import 'data/cover/cover_cache.dart';
 import 'data/cover/providers.dart';
 import 'data/local/danmaku_settings.dart';
+import 'data/magnet/magnet_settings.dart';
 import 'data/local/app_settings_storage.dart';
 import 'data/local/source_storage.dart';
 import 'data/local/history_storage.dart';
@@ -74,6 +75,7 @@ void main() async {
   final liveStorage = LiveStorage();
   final privateStore = PrivateStore();
   late final DanmakuSettings danmakuSettings;
+  late final MagnetSettings magnetSettings;
 
   await Future.wait([
     sourceStorage.init(),
@@ -86,6 +88,7 @@ void main() async {
     liveStorage.init(),
     privateStore.init(),
     DanmakuSettings.open().then((s) => danmakuSettings = s),
+    MagnetSettings.open().then((s) => magnetSettings = s),
   ]);
 
   // 限制内存中图片缓存（默认 100MB / 1000 张，降至 50MB / 200 张以控制内存）
@@ -106,6 +109,7 @@ void main() async {
         liveStorageProvider.overrideWithValue(liveStorage),
         privateStoreProvider.overrideWithValue(privateStore),
         danmakuSettingsProvider.overrideWith((_) => danmakuSettings),
+        magnetSettingsProvider.overrideWith((_) => magnetSettings),
       ],
       child: const StreamBoxApp(),
     ),

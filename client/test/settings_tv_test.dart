@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/local/danmaku_settings.dart';
+import 'package:streambox/data/magnet/magnet_settings.dart';
 import 'package:streambox/features/shared/phone_input_sheet.dart';
 import 'package:streambox/data/lan/phone_input_server.dart';
 import 'package:go_router/go_router.dart';
@@ -137,12 +138,13 @@ void main() {
     double textScale = 1,
     bool persistLook = false,
     bool privateSources = false,
+    List<Override> extra = const [],
   }) async {
     useTvScreen(tester, size: size);
     if (persistLook) appSettings.fx = FxSetting.mid.name;
     await tester.pumpWidget(
       ProviderScope(
-        overrides: overrides(persistLook: persistLook),
+        overrides: [...overrides(persistLook: persistLook), ...extra],
         child: MaterialApp(
           theme: AppTheme.dark,
           debugShowCheckedModeBanner: false,
@@ -475,6 +477,62 @@ void main() {
     await moveTo(tester, LogicalKeyboardKey.arrowDown, 'danmaku-toggle');
     await key(tester, LogicalKeyboardKey.select);
     expect(danmaku.enabled, isFalse);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('TV: 磁力分组默认不显示（只在电脑上有）', (tester) async {
+    await pumpPage(tester);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-player');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(find.text('磁力'), findsNothing);
+    expect(find.text('索引服务器'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('电脑: 磁力索引地址在浮层里填写，没填地址时开关不可用', (tester) async {
+    final magnet = MagnetSettings.memory();
+    await pumpPage(
+      tester,
+      extra: [
+        magnetSupportedProvider.overrideWithValue(true),
+        magnetSettingsProvider.overrideWith((_) => magnet),
+      ],
+    );
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-player');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'magnet-index', max: 12);
+    expect(find.text('未设置 · 填好后详情页会显示磁力资源'), findsOneWidget);
+    expect(find.text('先填写索引服务器'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'magnet-index-input');
+    await tester.enterText(find.byType(TextField).first, 'http://video.example');
+    await tester.pumpAndSettle();
+    expect(find.text('索引服务器必须使用 HTTPS；仅本机地址允许 HTTP'), findsOneWidget);
+    expect(magnet.indexBase, isNull);
+    await tester.enterText(
+      find.byType(TextField).first,
+      'https://video.example/api/v1/',
+    );
+    await tester.pumpAndSettle();
+    expect(magnet.indexBase.toString(), 'https://video.example');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'magnet-index-done');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(focus(), 'magnet-index');
+    expect(find.text('video.example'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'magnet-toggle');
+    expect(magnet.enabled, isTrue);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(magnet.enabled, isFalse);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'magnet-cache-limit');
+    await key(tester, LogicalKeyboardKey.select);
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'magnet-cache-20 GB');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(magnet.cacheLimitGiB, 20);
+    expect(focus(), 'magnet-cache-limit');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
