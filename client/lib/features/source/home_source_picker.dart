@@ -216,9 +216,12 @@ String _kindName(PrivateKind kind) => switch (kind) {
   PrivateKind.webdav => 'WebDAV',
   PrivateKind.jellyfin => 'Jellyfin',
   PrivateKind.emby => 'Emby',
+  PrivateKind.magnet => '磁力索引',
 };
 
-String _accountName(PrivateConnection c) => c.username.isNotEmpty
+String _accountName(PrivateConnection c) => c.kind == PrivateKind.magnet
+    ? '无需账号'
+    : c.username.isNotEmpty
     ? c.username
     : c.userId.isNotEmpty
     ? c.userId

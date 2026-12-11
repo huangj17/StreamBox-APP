@@ -424,56 +424,70 @@ class _SourceTabsPanelState extends ConsumerState<SourceTabsPanel> {
 class _KindSheet extends StatelessWidget {
   const _KindSheet();
 
-  static const _order = [
+  static const _all = [
     PrivateKind.emby,
     PrivateKind.jellyfin,
     PrivateKind.webdav,
+    PrivateKind.magnet,
   ];
 
   @override
-  Widget build(BuildContext context) => Column(
-    key: const ValueKey('source-kind-sheet'),
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      const SbSheetHeader(
-        title: '新增配置源',
-        lead: '登录信息只保存在本机。CMS 和 TVBox 请在「公共片源」里添加。',
-      ),
-      SbOptionList(
-        scroll: true,
-        children: [
-          for (final kind in _order)
-            SbOptionRow(
-              title: privateKindLabel(kind),
-              subtitle: switch (kind) {
-                PrivateKind.emby || PrivateKind.jellyfin => '海报墙、分季剧集，进度同步到服务器',
-                PrivateKind.webdav => 'NAS、网盘，按文件夹浏览',
-              },
-              icon: _kindIcon(kind),
-              autofocus: kind == _order.first,
-              showCheck: false,
-              debugLabel: 'source-kind-${kind.name}',
-              onPressed: () => Navigator.pop(context, kind),
-            ),
-        ],
-      ),
-    ],
-  );
+  Widget build(BuildContext context) {
+    final kinds = privateKindsOnThisDevice();
+    final order = [
+      for (final k in _all)
+        if (kinds.contains(k)) k,
+    ];
+    return Column(
+      key: const ValueKey('source-kind-sheet'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SbSheetHeader(
+          title: '新增配置源',
+          lead: '登录信息只保存在本机。CMS 和 TVBox 请在「公共片源」里添加。',
+        ),
+        SbOptionList(
+          scroll: true,
+          children: [
+            for (final kind in order)
+              SbOptionRow(
+                title: privateKindLabel(kind),
+                subtitle: switch (kind) {
+                  PrivateKind.emby ||
+                  PrivateKind.jellyfin => '海报墙、分季剧集，进度同步到服务器',
+                  PrivateKind.webdav => 'NAS、网盘，按文件夹浏览',
+                  PrivateKind.magnet => '影视索引站，磁力边下边播（仅电脑）',
+                },
+                icon: _kindIcon(kind),
+                autofocus: kind == order.first,
+                showCheck: false,
+                debugLabel: 'source-kind-${kind.name}',
+                onPressed: () => Navigator.pop(context, kind),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
 }
 
 IconData _kindIcon(PrivateKind kind) => switch (kind) {
   PrivateKind.webdav => Icons.folder_shared_outlined,
   PrivateKind.jellyfin || PrivateKind.emby => Icons.dns_outlined,
+  PrivateKind.magnet => Icons.travel_explore_rounded,
 };
 
 Color _kindColor(PrivateKind kind) => switch (kind) {
   PrivateKind.webdav => const Color(0xFF4B8DFF),
   PrivateKind.jellyfin => const Color(0xFF8A6BFF),
   PrivateKind.emby => const Color(0xFF2FB58A),
+  PrivateKind.magnet => const Color(0xFFE0913A),
 };
 
-String _account(PrivateConnection c) => c.username.isNotEmpty
+String _account(PrivateConnection c) => c.kind == PrivateKind.magnet
+    ? '无需账号'
+    : c.username.isNotEmpty
     ? c.username
     : c.userId.isNotEmpty
     ? c.userId

@@ -436,13 +436,14 @@ List<PrivateItem> _localContinue(List<PrivateItem> history) => [
 ];
 
 /// 继续观看：服务器清单（空清单也是一次成功同步：其他设备可能已看完）；
-/// 本机记录只用于 WebDAV 或还没取到最新清单时的回退，不能和服务器清单合并。
+/// 本机记录只用于 WebDAV、磁力索引或还没取到最新清单时的回退，不能和服务器
+/// 清单合并。
 ({List<PrivateItem> items, bool loading, bool failed}) privateContinue(
   WidgetRef ref,
   PrivateConnection c,
 ) {
   ref.watch(privateCatalogRevisionProvider(c.id));
-  final remote = c.kind == PrivateKind.webdav
+  final remote = !c.kind.serverProgress
       ? null
       : ref.watch(privateResumeProvider(c));
   final items = remote != null && !remote.isLoading && !remote.hasError

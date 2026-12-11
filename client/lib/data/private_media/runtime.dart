@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -134,6 +135,10 @@ Future<Uint8List> _downloadImage(
   final adapter = session is _Session ? await session.ready : session;
   // 等待凭据期间被取消：不再发请求
   if (aborted) throw StateError('封面请求已取消');
+  if (adapter is PrivatePublicArtwork &&
+      (adapter as PrivatePublicArtwork).publicImage(url)) {
+    return _downloadPublicImage(url, onAbort);
+  }
   var target = url;
   if (adapter is PrivateArtworkLookup) {
     final found = await (adapter as PrivateArtworkLookup).artwork(url);
@@ -156,6 +161,35 @@ Future<Uint8List> _downloadImage(
     return bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
   } finally {
     t.close();
+  }
+}
+
+/// 公开图床上的封面（磁力索引的 TMDB 图片）：不带凭据、不跟随跳转，和公共
+/// 片源的封面一样按系统环境的代理设置连接
+Future<Uint8List> _downloadPublicImage(
+  Uri url,
+  void Function(void Function() abort) onAbort,
+) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  onAbort(() => client.close(force: true));
+  try {
+    final req = await client.getUrl(url);
+    req.followRedirects = false;
+    final res = await req.close().timeout(const Duration(seconds: 20));
+    if (res.statusCode != 200) {
+      await res.listen(null).cancel();
+      throw StateError('图片请求失败（HTTP ${res.statusCode}）');
+    }
+    final bytes = BytesBuilder(copy: false);
+    await for (final chunk in res.timeout(const Duration(seconds: 20))) {
+      if (bytes.length + chunk.length > privateImageMaxBytes) {
+        throw StateError('图片太大');
+      }
+      bytes.add(chunk);
+    }
+    return bytes.takeBytes();
+  } finally {
+    client.close(force: true);
   }
 }
 
@@ -218,7 +252,8 @@ Future<({List<PrivateItem> items, int? total})> privatePage(
   return (items: all.skip(start).toList(), total: all.length);
 }
 
-/// 服务器能不能按 [PrivateSort] 排序、分页（Emby、Jellyfin 能，WebDAV 不能）
+/// 服务器能不能按 [PrivateSort] 排序、分页（Emby、Jellyfin、磁力索引能，
+/// WebDAV 不能）
 bool privateCanSort(PrivateConnection c) => c.kind != PrivateKind.webdav;
 
 class _Session implements PrivateAdapter {
@@ -241,7 +276,11 @@ class _Session implements PrivateAdapter {
     try {
       final (account, secret) = await store.access(connection);
       if (_closed) throw StateError('片源已切换');
-      return _adapter = createPrivateAdapter(account, secret);
+      return _adapter = createPrivateAdapter(
+        account,
+        secret,
+        history: () => store.history(connection.id),
+      );
     } finally {
       // Permit retry after the system credential store is unlocked.
       if (_adapter == null) _pending = null;

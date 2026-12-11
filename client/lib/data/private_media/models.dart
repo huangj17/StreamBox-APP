@@ -1,4 +1,11 @@
-enum PrivateKind { webdav, jellyfin, emby }
+enum PrivateKind { webdav, jellyfin, emby, magnet }
+
+extension PrivateKindTraits on PrivateKind {
+  /// 服务器自己记播放进度和续看清单（Emby、Jellyfin）；WebDAV 和磁力索引
+  /// 用本机记录
+  bool get serverProgress =>
+      this == PrivateKind.jellyfin || this == PrivateKind.emby;
+}
 
 enum MediaKind { folder, series, season, movie, episode, file }
 
@@ -348,6 +355,13 @@ abstract interface class PrivateDetailSource {
 /// null。不是占位地址时原样返回。
 abstract interface class PrivateArtworkLookup {
   Future<Uri?> artwork(Uri image);
+}
+
+/// 封面放在公开图床上的片源（磁力索引的 TMDB 图片）。[publicImage] 认可的
+/// 地址不带这个连接的凭据、不走它的传输层，直接取；其他地址照常只在连接
+/// 范围内取。
+abstract interface class PrivatePublicArtwork {
+  bool publicImage(Uri url);
 }
 
 /// 能取到这一集自带弹幕的服务器：Emby / Jellyfin 装了 Danmu 弹幕插件，或者

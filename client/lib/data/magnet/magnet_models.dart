@@ -404,3 +404,215 @@ class MagnetPlaybackReport {
     if (appVersion != null && appVersion!.isNotEmpty) 'appVersion': appVersion,
   };
 }
+
+/// 片名里夹着的书写方向控制符（索引站的片名有时带 U+200E）
+final _bidiMarks = RegExp(r'[\u200e\u200f\u202a-\u202e\u2066-\u2069]');
+String _title(Object? v) => _str(v).replaceAll(_bidiMarks, '').trim();
+
+List<String> _names(Object? v) => v is List
+    ? [
+        for (final e in v)
+          if (e is String && e.trim().isNotEmpty)
+            e.trim()
+          else if (e is Map && e['name'] is String)
+            (e['name'] as String).trim(),
+      ]
+    : const [];
+
+/// TMDB 图片地址（索引站给的是 `/xxx.jpg` 这样的路径）。[size]：w342 海报，
+/// w1280 背景。
+Uri? magnetImage(String? path, {String size = 'w342'}) {
+  if (path == null || !RegExp(r'^/[A-Za-z0-9_\-]+\.\w+$').hasMatch(path)) {
+    return null;
+  }
+  return Uri.https('image.tmdb.org', '/t/p/$size$path');
+}
+
+/// 索引站的分类（`mediaType`）
+enum MagnetType {
+  movie('MOVIE', '电影'),
+  tv('TV', '剧集'),
+  anime('ANIME', '动漫'),
+  variety('VARIETY', '综艺');
+
+  const MagnetType(this.wire, this.label);
+  final String wire;
+  final String label;
+
+  static MagnetType? of(String wire) =>
+      values.where((t) => t.wire == wire).firstOrNull;
+}
+
+/// 列表里的一部作品（`/media/list`、`/home`、`/search`、相似内容）
+class MagnetCard {
+  const MagnetCard({
+    required this.id,
+    required this.title,
+    this.mediaType = '',
+    this.originalTitle,
+    this.posterPath,
+    this.year,
+    this.releaseDate,
+    this.rating,
+    this.status,
+    this.episodeCount,
+    this.airedEpisodes,
+  });
+
+  factory MagnetCard.fromJson(Map<String, dynamic> j) {
+    final date = DateTime.tryParse(_str(j['releaseDate']));
+    return MagnetCard(
+      id: _str(j['id']),
+      title: _title(j['title']),
+      mediaType: _str(j['mediaType']),
+      originalTitle: _strOr(j['originalTitle']),
+      posterPath: _strOr(j['posterPath']),
+      year: _int(j['year']) ?? date?.year,
+      releaseDate: date,
+      rating: _num(j['rating']),
+      status: _strOr(j['status']),
+      episodeCount: _int(j['episodeCount']),
+      airedEpisodes: _int(j['airedEpisodes']),
+    );
+  }
+
+  final String id;
+  final String title;
+  final String mediaType;
+  final String? originalTitle;
+  final String? posterPath;
+  final int? year;
+  final DateTime? releaseDate;
+  final double? rating;
+
+  /// 剧集：连载中 / 已完结 / 未上映；电影：已上映 / 未上映
+  final String? status;
+  final int? episodeCount;
+  final int? airedEpisodes;
+
+  /// 按电影播放（动漫里的剧场版状态是「已上映」）
+  bool get movie => mediaType == 'MOVIE' || status == '已上映';
+}
+
+/// `/media/list` 的一页
+class MagnetCardPage {
+  const MagnetCardPage({required this.items, required this.total});
+
+  factory MagnetCardPage.fromJson(Map<String, dynamic> j) => MagnetCardPage(
+    items: [
+      for (final c in _maps(j['items']))
+        if (MagnetCard.fromJson(c) case final card when card.id.isNotEmpty)
+          card,
+    ],
+    total: _int(j['total']),
+  );
+
+  final List<MagnetCard> items;
+  final int? total;
+}
+
+/// `/media/:id`：详情页要的完整信息
+class MagnetMediaDetail {
+  const MagnetMediaDetail({
+    required this.card,
+    this.backdropPath,
+    this.overview,
+    this.tagline,
+    this.runtime,
+    this.seasonCount,
+    this.genres = const [],
+    this.directors = const [],
+    this.writers = const [],
+    this.cast = const [],
+    this.magnets = 0,
+    this.recommendations = const [],
+    this.backfill,
+  });
+
+  factory MagnetMediaDetail.fromJson(Map<String, dynamic> j) {
+    final credits = _map(j['credits']);
+    return MagnetMediaDetail(
+      card: MagnetCard.fromJson(j),
+      backdropPath: _strOr(j['backdropPath']),
+      overview: _strOr(j['overview']),
+      tagline: _strOr(j['tagline']),
+      runtime: _int(j['runtime']),
+      seasonCount: _int(j['seasonCount']),
+      genres: _names(j['genres']),
+      directors: _names(credits['directors']),
+      writers: _names(credits['writers']),
+      cast: _names(credits['cast']),
+      magnets: _int(_map(j['stats'])['magnet']) ?? 0,
+      recommendations: [
+        for (final c in _maps(j['recommendations']))
+          if (MagnetCard.fromJson(c) case final card when card.id.isNotEmpty)
+            card,
+      ],
+      backfill: MagnetBackfill.fromJson(j['backfill']),
+    );
+  }
+
+  final MagnetCard card;
+  final String? backdropPath;
+  final String? overview;
+  final String? tagline;
+
+  /// 片长（分钟）
+  final int? runtime;
+  final int? seasonCount;
+  final List<String> genres;
+  final List<String> directors;
+  final List<String> writers;
+  final List<String> cast;
+
+  /// 可播的磁力条数
+  final int magnets;
+  final List<MagnetCard> recommendations;
+  final MagnetBackfill? backfill;
+}
+
+/// `/home`：热门榜、高分榜（电影、剧集、动漫各 10 部）和连载日历
+class MagnetHome {
+  const MagnetHome({
+    this.popular = const {},
+    this.rated = const {},
+    this.calendar = const [],
+  });
+
+  factory MagnetHome.fromJson(Map<String, dynamic> j) {
+    final rankings = _map(j['rankings']);
+    List<MagnetCard> cards(Object? v) => [
+      for (final c in _maps(v))
+        if (MagnetCard.fromJson(c) case final card when card.id.isNotEmpty)
+          card,
+    ];
+    final popular = <MagnetType, List<MagnetCard>>{};
+    final rated = <MagnetType, List<MagnetCard>>{};
+    for (final type in MagnetType.values) {
+      final r = _map(rankings[type.wire]);
+      popular[type] = cards(r['popular']);
+      rated[type] = cards(r['rating']);
+    }
+    final calendar = j['calendar'];
+    return MagnetHome(
+      popular: popular,
+      rated: rated,
+      calendar: [
+        if (calendar is List)
+          for (final day in calendar) cards(day),
+      ],
+    );
+  }
+
+  final Map<MagnetType, List<MagnetCard>> popular;
+  final Map<MagnetType, List<MagnetCard>> rated;
+
+  /// 下标 0 = 周日 … 6 = 周六
+  final List<List<MagnetCard>> calendar;
+
+  /// 今天（本机时间）更新的连载
+  List<MagnetCard> today(DateTime now) {
+    final i = now.weekday % 7;
+    return i < calendar.length ? calendar[i] : const [];
+  }
+}

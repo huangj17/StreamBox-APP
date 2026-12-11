@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/magnet/magnet_settings.dart';
+import '../../data/magnet/magnet_source_adapter.dart';
 import '../../data/private_media/adapters.dart';
 import '../../data/private_media/media_server.dart';
 import '../../data/private_media/models.dart';
@@ -22,7 +24,14 @@ String privateKindLabel(PrivateKind kind) => switch (kind) {
   PrivateKind.webdav => 'WebDAV',
   PrivateKind.jellyfin => 'Jellyfin',
   PrivateKind.emby => 'Emby',
+  PrivateKind.magnet => '磁力索引',
 };
+
+/// 这台设备上能新建的配置源类型（磁力索引只在电脑上，播放靠内置引擎）
+List<PrivateKind> privateKindsOnThisDevice() => [
+  for (final kind in PrivateKind.values)
+    if (kind != PrivateKind.magnet || MagnetSupport.platformSupported) kind,
+];
 
 /// 新建或编辑私人连接（认证并保存），设置 › 配置源的私人服务器分页使用。
 ///
@@ -162,6 +171,9 @@ class _EditorState extends State<_Editor> {
 
   bool get _current => mounted && ModalRoute.of(context)?.isCurrent == true;
 
+  /// 磁力索引不用账号：只填名称和地址
+  bool get _account => _kind != PrivateKind.magnet;
+
   void _abandon() {
     // Let an in-flight Jellyfin login finish on its own bounded transport.
     // Closing it here can lose a token the server has already issued.
@@ -196,14 +208,18 @@ class _EditorState extends State<_Editor> {
     final old = widget.old;
     final oldToken = widget.previousSecret;
     final createAdapter = widget.createAdapter;
-    final name = _name.text.trim(), username = _username.text.trim();
+    final name = _name.text.trim();
+    final username = _account ? _username.text.trim() : '';
     final raw = _address.text.trim();
-    final uri = Uri.tryParse(raw);
+    var uri = Uri.tryParse(raw);
     String? error;
     if (uri == null ||
         !PrivateStore.validBase(uri) ||
         RegExp(r'[\s\\]').hasMatch(raw)) {
       error = '请输入完整的 HTTP(S) 服务器地址，不包含账号、查询参数或片段。';
+    } else if (!_account) {
+      // 地址常带着接口路径：存索引站的根地址
+      uri = magnetIndexRoot(uri);
     } else if (username.isEmpty &&
         (_kind != PrivateKind.webdav || _password.text.isNotEmpty)) {
       error = '请输入用户名；匿名 WebDAV 请同时留空用户名和密码。';
@@ -252,7 +268,9 @@ class _EditorState extends State<_Editor> {
         _auth = attempt;
         _error = null;
       });
-      final (userId, secret) = await attempt.login(_password.text);
+      final (userId, secret) = await attempt.login(
+        _account ? _password.text : '',
+      );
       if (!_current || !identical(_auth, attempt)) return;
       final reassigned = sameEndpoint && old.userId != userId;
       final serverName = switch (attempt) {
@@ -305,7 +323,9 @@ class _EditorState extends State<_Editor> {
         setState(
           () => _error = _saving
               ? '保存失败，原连接未更改。请检查设备安全存储后重试。'
-              : '连接或认证失败。请检查服务器地址、账号和密码后重试。',
+              : _account
+              ? '连接或认证失败。请检查服务器地址、账号和密码后重试。'
+              : '连不上索引服务器。请检查地址，确认索引站正在运行。',
         );
       }
     } finally {
@@ -352,9 +372,13 @@ class _EditorState extends State<_Editor> {
     final i = onReveal ? 4 : _nodes.indexWhere((node) => node.hasPrimaryFocus);
     if (i < 0) return KeyEventResult.ignored;
     if (event is KeyDownEvent) {
-      final next = key == LogicalKeyboardKey.arrowDown
+      var next = key == LogicalKeyboardKey.arrowDown
           ? (i + 1).clamp(0, 5)
           : (i - 1).clamp(0, 4);
+      // 磁力索引没有用户名和密码两栏
+      if (!_account && (next == 3 || next == 4)) {
+        next = key == LogicalKeyboardKey.arrowDown ? 5 : 2;
+      }
       if (key == LogicalKeyboardKey.arrowUp || i < 5) {
         _nodes[next].requestFocus();
       }
@@ -388,7 +412,9 @@ class _EditorState extends State<_Editor> {
           textInputAction: index == 4
               ? TextInputAction.done
               : TextInputAction.next,
-          onSubmitted: (_) => _nodes[index + 1].requestFocus(),
+          // 磁力索引的地址栏下面直接是保存按钮
+          onSubmitted: (_) =>
+              _nodes[!_account && index == 2 ? 5 : index + 1].requestFocus(),
         ),
       ],
     ),
@@ -412,7 +438,9 @@ class _EditorState extends State<_Editor> {
             children: [
               SbSheetHeader(
                 title: widget.title ?? (widget.old == null ? '新建连接' : '编辑连接'),
-                lead: widget.old == null
+                lead: !_account
+                    ? '填影视索引站的地址，HTTP、HTTPS 和局域网地址都可以。只在电脑上可以播放。'
+                    : widget.old == null
                     ? '凭证仅保存在本机；请优先使用 HTTPS。'
                     : '重新输入凭证以认证。更换账号或服务器会移除原连接在本机的收藏和记录。',
               ),
@@ -426,7 +454,7 @@ class _EditorState extends State<_Editor> {
                   showSetChoice<PrivateKind>(
                     context,
                     title: '服务器类型',
-                    options: PrivateKind.values,
+                    options: privateKindsOnThisDevice(),
                     selected: _kind,
                     labelOf: privateKindLabel,
                     onSelected: (kind) {
@@ -449,21 +477,25 @@ class _EditorState extends State<_Editor> {
                         2,
                         '服务器地址',
                         _address,
-                        hint: 'https://nas.example.com/media/',
+                        hint: _account
+                            ? 'https://nas.example.com/media/'
+                            : 'http://192.168.1.10:4000',
                         keyboard: TextInputType.url,
                       ),
-                      _field(3, '用户名', _username),
-                      _field(
-                        4,
-                        '密码',
-                        _password,
-                        obscure: !_reveal,
-                        trailing: SetRevealToggle(
-                          focusNode: _revealNode,
-                          revealed: _reveal,
-                          onToggle: () => setState(() => _reveal = !_reveal),
+                      if (_account) ...[
+                        _field(3, '用户名', _username),
+                        _field(
+                          4,
+                          '密码',
+                          _password,
+                          obscure: !_reveal,
+                          trailing: SetRevealToggle(
+                            focusNode: _revealNode,
+                            revealed: _reveal,
+                            onToggle: () => setState(() => _reveal = !_reveal),
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),
@@ -493,8 +525,8 @@ class _EditorState extends State<_Editor> {
                     label: _saving
                         ? '正在保存…'
                         : _auth != null
-                        ? '正在认证…'
-                        : '认证并保存',
+                        ? (_account ? '正在认证…' : '正在连接…')
+                        : (_account ? '认证并保存' : '连接并保存'),
                     primary: true,
                     focusNode: _nodes[5],
                     onPressed: _submit,

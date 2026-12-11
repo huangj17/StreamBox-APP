@@ -104,6 +104,56 @@ class MagnetIndexApi {
     return MagnetPlaySources.fromJson(json);
   }
 
+  /// 确认地址指向的是索引站（新建配置源时）
+  Future<void> ping() async {
+    final json = await _get(_uri('/ping'));
+    if (json['pong'] != true) {
+      throw const MagnetIndexException('这个地址不是影视索引站');
+    }
+  }
+
+  /// 首页的热门榜、高分榜和连载日历
+  Future<MagnetHome> home() async =>
+      MagnetHome.fromJson(await _get(_uri('/home')));
+
+  /// 一页作品。[sort]：latest（最近更新）/ popular / rating；[resources]：
+  /// 只要有资源的。
+  Future<MagnetCardPage> list({
+    MagnetType? type,
+    String sort = 'latest',
+    int page = 1,
+    int limit = 24,
+    bool resources = false,
+  }) async => MagnetCardPage.fromJson(
+    await _get(
+      _uri('/media/list', {
+        'type': ?type?.wire,
+        'sort': sort,
+        'page': '$page',
+        'limit': '$limit',
+        if (resources) 'has_resources': '1',
+      }),
+    ),
+  );
+
+  /// 一部作品的完整信息
+  Future<MagnetMediaDetail> media(String mediaId) async =>
+      MagnetMediaDetail.fromJson(await _get(_uri('/media/${_id(mediaId)}')));
+
+  /// 按片名、别名、演员搜索；索引里没有时让它去 TMDB 补录（最多多等 8 秒）
+  Future<List<MagnetCard>> search(String query, {int limit = 30}) async {
+    final res = await _getAny(
+      _uri('/search', {'q': query, 'limit': '$limit', 'remote': '1'}),
+    );
+    return [
+      if (res is List)
+        for (final c in res)
+          if (c is Map<String, dynamic>)
+            if (MagnetCard.fromJson(c) case final card when card.id.isNotEmpty)
+              card,
+    ];
+  }
+
   /// 回溯进度（索引正在全网找资源时轮询）
   Future<MagnetBackfillStatus> backfill(String mediaId) async {
     final json = await _get(_uri('/media/${_id(mediaId)}/backfill'));
@@ -130,6 +180,14 @@ class MagnetIndexApi {
   }
 
   Future<Map<String, dynamic>> _get(Uri uri) async {
+    final json = await _getAny(uri);
+    if (json is! Map<String, dynamic>) {
+      throw const MagnetIndexException('索引服务器返回的格式不对');
+    }
+    return json;
+  }
+
+  Future<Object> _getAny(Uri uri) async {
     final Response<Object?> res;
     try {
       res = await _dio.getUri<Object?>(
@@ -139,18 +197,22 @@ class MagnetIndexApi {
     } on DioException catch (e) {
       throw MagnetIndexException(_describe(e), status: e.response?.statusCode);
     }
-    final json = _decode(res.data);
+    final json = _parse(res.data);
     if (json == null) throw const MagnetIndexException('索引服务器返回的格式不对');
     return json;
   }
 
-  static Map<String, dynamic>? _decode(Object? data) {
+  static Object? _parse(Object? data) {
     try {
-      final json = data is String ? jsonDecode(data) : data;
-      return json is Map<String, dynamic> ? json : null;
+      return data is String ? jsonDecode(data) : data;
     } on FormatException {
       return null;
     }
+  }
+
+  static Map<String, dynamic>? _decode(Object? data) {
+    final json = _parse(data);
+    return json is Map<String, dynamic> ? json : null;
   }
 
   static String _describe(DioException e) {
