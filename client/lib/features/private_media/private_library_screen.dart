@@ -131,10 +131,14 @@ class PrivateLibraryScreen extends ConsumerStatefulWidget {
     super.key,
     required this.connection,
     this.initialView,
+    this.initialSort,
   });
 
   final PrivateConnection connection;
   final String? initialView;
+
+  /// 同时要选中的排序（不是这个片源支持的排序时不管）
+  final PrivateSort? initialSort;
 
   @override
   ConsumerState<PrivateLibraryScreen> createState() =>
@@ -157,13 +161,15 @@ class _PrivateLibraryScreenState extends ConsumerState<PrivateLibraryScreen> {
 
   PrivateConnection get _c => widget.connection;
   bool get _canSort => privateCanSort(_c);
+  List<PrivateSort> get _sorts => privateSortsOf(_c);
 
   @override
   void initState() {
     super.initState();
     final mem = ref.read(privateLibrarySelectionProvider(_c.id));
     _viewId = widget.initialView ?? mem.view;
-    _sort = _canSort ? mem.sort ?? PrivateSort.added : PrivateSort.name;
+    final wanted = widget.initialSort ?? mem.sort;
+    _sort = _sorts.contains(wanted) ? wanted! : _sorts.first;
   }
 
   @override
@@ -182,8 +188,11 @@ class _PrivateLibraryScreenState extends ConsumerState<PrivateLibraryScreen> {
   void didUpdateWidget(PrivateLibraryScreen old) {
     super.didUpdateWidget(old);
     final v = widget.initialView;
-    if (v != null && v != old.initialView) {
-      _viewId = v;
+    final sort = widget.initialSort;
+    if ((v != null && v != old.initialView) ||
+        (sort != old.initialSort && _sorts.contains(sort))) {
+      if (v != null) _viewId = v;
+      if (sort != null && _sorts.contains(sort)) _sort = sort;
       _remember();
     }
   }
@@ -287,7 +296,7 @@ class _PrivateLibraryScreenState extends ConsumerState<PrivateLibraryScreen> {
           const SbSheetHeader(title: '排序方式', lead: '由服务器排序，会重新加载。'),
           SbOptionList(
             children: [
-              for (final s in PrivateSort.values)
+              for (final s in _sorts)
                 SbOptionRow(
                   title: s.label,
                   selected: s == _sort,
@@ -487,7 +496,7 @@ class _PrivateLibraryScreenState extends ConsumerState<PrivateLibraryScreen> {
                 onKeyEvent: (_, e) => _headKey(e),
                 onPressed: _openSort,
               ),
-              if (_sort != PrivateSort.added)
+              if (_sort != _sorts.first)
                 const Positioned(
                   right: 4,
                   top: 4,

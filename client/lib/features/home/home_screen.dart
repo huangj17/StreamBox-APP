@@ -13,6 +13,7 @@ import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
 import '../../data/models/watch_history.dart';
 import '../../data/private_media/models.dart';
+import '../../data/private_media/runtime.dart' show privateShelvesOf;
 import '../../ui/backdrop.dart';
 import '../../ui/design_canvas.dart';
 import '../../ui/appearance.dart';
@@ -613,9 +614,31 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     context.go('/library', extra: {'category': category, 'site': ?site});
   }
 
-  /// 私人首页某一行的「查看全部」：片库选中这个媒体库
-  void _openPrivateLibrary(PrivateItem view) =>
-      context.go('/library', extra: {'privateView': view.id});
+  /// 私人首页某一行的「查看全部」：片库选中这个媒体库（磁力索引的热门、
+  /// 高分这几行还要选中对应的排序）
+  void _openPrivateLibrary(PrivateItem view) {
+    final shelf = _shelfOf(view);
+    context.go(
+      '/library',
+      extra: {
+        'privateView': shelf?.library ?? view.id,
+        'privateSort': ?shelf?.sort?.name,
+      },
+    );
+  }
+
+  PrivateShelf? _shelfOf(PrivateItem view) {
+    final c = widget.private;
+    if (c == null) return null;
+    return privateShelvesOf(c)?.where((s) => s.id == view.id).firstOrNull;
+  }
+
+  /// 这一行能不能「查看全部」（今日更新不能：片库里没有这个分类）
+  bool _hasLibrary(PrivateItem view) {
+    final c = widget.private;
+    if (c == null || privateShelvesOf(c) == null) return true;
+    return _shelfOf(view)?.library != null;
+  }
 
   void _menu(HomeEntry e, BuildContext from) {
     // 记下按菜单键时的卡片：移除后焦点要从它挪到旁边那张
@@ -734,7 +757,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       HomeEntry(privateVideo(c, item));
 
   /// 私人首页：主推区 + 继续观看 + 每个媒体库一行最近添加 + 片源行，和公共
-  /// 首页同一套布局与按键。
+  /// 首页同一套布局与按键。磁力索引按它自己的几行排（[privateShelvesOf]：今日
+  /// 更新、各类最近更新、热门、高分），每一行和媒体库一样各自加载、各自重试。
   Widget _privateBody(PrivateConnection c, bool compact, bool active) {
     final views = ref.watch(privateViewsProvider(c));
     if (!views.hasValue) {
@@ -778,7 +802,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           items: AsyncValue.data(cont),
         ),
     ];
-    if (loose.isNotEmpty) {
+    final custom = privateShelvesOf(c);
+    if (loose.isNotEmpty && custom == null) {
       rows.add(
         _Shelf(
           key: 'private-root',
@@ -790,7 +815,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ),
       );
     }
-    for (final view in libraries) {
+    final rowViews = custom == null
+        ? libraries
+        : [
+            for (final s in custom)
+              PrivateItem(id: s.id, title: s.title, kind: MediaKind.folder),
+          ];
+    for (final view in rowViews) {
       final index = rows.length;
       final key = _viewKey(view);
       AsyncValue<List<HomeEntry>>? items;
@@ -1250,7 +1281,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           : null,
       onMore: c != null
           ? () => _openLibrary(c)
-          : view != null
+          : view != null && _hasLibrary(view)
           ? () => _openPrivateLibrary(view)
           : null,
       moreLabel: c?.name ?? view?.title,

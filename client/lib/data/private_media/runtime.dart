@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../danmaku/danmaku_api.dart';
+import '../magnet/magnet_source_adapter.dart';
 import 'adapters.dart';
 import 'image_cache.dart';
 import 'models.dart';
@@ -255,6 +256,26 @@ Future<({List<PrivateItem> items, int? total})> privatePage(
 /// 服务器能不能按 [PrivateSort] 排序、分页（Emby、Jellyfin、磁力索引能，
 /// WebDAV 不能）
 bool privateCanSort(PrivateConnection c) => c.kind != PrivateKind.webdav;
+
+/// 片库能选的排序，第一个是默认的
+List<PrivateSort> privateSortsOf(PrivateConnection c) => switch (c.kind) {
+  PrivateKind.webdav => const [PrivateSort.name],
+  PrivateKind.jellyfin || PrivateKind.emby => const [
+    PrivateSort.added,
+    PrivateSort.name,
+    PrivateSort.rating,
+    PrivateSort.year,
+  ],
+  PrivateKind.magnet => const [
+    PrivateSort.updated,
+    PrivateSort.popular,
+    PrivateSort.rating,
+  ],
+};
+
+/// 首页自己排的几行（磁力索引）；按媒体库排「最近添加」的片源为 null
+List<PrivateShelf>? privateShelvesOf(PrivateConnection c) =>
+    c.kind == PrivateKind.magnet ? MagnetIndexAdapter.homeShelves : null;
 
 class _Session implements PrivateAdapter {
   _Session(this.connection, this.store);

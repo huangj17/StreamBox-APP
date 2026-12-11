@@ -7,6 +7,7 @@ import '../../data/models/episode.dart';
 import '../../data/models/site.dart';
 import '../../data/models/video_item.dart';
 import '../../data/magnet/magnet_settings.dart';
+import '../../data/private_media/models.dart';
 import '../../data/private_media/runtime.dart';
 import '../../features/detail/aggregate_detail_screen.dart';
 import '../../features/detail/detail_screen.dart';
@@ -293,6 +294,9 @@ Page<void> _sourceSection(GoRouterState state, Widget publicPage) =>
             initialKeyword: extra is Map ? extra['keyword'] as String? : null,
             voiceRequest: extra is Map ? extra['voice'] as int? : null,
             initialView: extra is Map ? extra['privateView'] as String? : null,
+            initialSort: extra is Map
+                ? PrivateSort.values.asNameMap()[extra['privateSort']]
+                : null,
           );
         },
       ),

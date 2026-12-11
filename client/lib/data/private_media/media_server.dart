@@ -668,7 +668,7 @@ class MediaServerAdapter
   }
 
   static Map<String, String> _sortParams(PrivateSort sort) => switch (sort) {
-    PrivateSort.added => {
+    PrivateSort.added || PrivateSort.updated || PrivateSort.popular => {
       'SortBy': 'DateCreated,SortName',
       'SortOrder': 'Descending',
     },

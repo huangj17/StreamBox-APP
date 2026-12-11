@@ -100,6 +100,44 @@ class MagnetIndexAdapter
       PrivateItem(id: '@${t.wire}', title: t.label, kind: MediaKind.folder),
   ];
 
+  /// 首页的几行：今日更新、各类最近更新（只要有资源的）、热门榜、高分榜
+  static final homeShelves = [
+    const PrivateShelf(id: 'today', title: '今日更新'),
+    for (final t in [
+      MagnetType.tv,
+      MagnetType.movie,
+      MagnetType.anime,
+      MagnetType.variety,
+    ])
+      PrivateShelf(
+        id: '@${t.wire}',
+        title: '最近更新 · ${t.label}',
+        library: '@${t.wire}',
+        sort: PrivateSort.updated,
+      ),
+    for (final t in [MagnetType.tv, MagnetType.movie, MagnetType.anime])
+      PrivateShelf(
+        id: 'popular:${t.wire}',
+        title: '热门${t.label}',
+        library: '@${t.wire}',
+        sort: PrivateSort.popular,
+      ),
+    for (final t in [MagnetType.movie, MagnetType.tv])
+      PrivateShelf(
+        id: 'rating:${t.wire}',
+        title: '高分${t.label}',
+        library: '@${t.wire}',
+        sort: PrivateSort.rating,
+      ),
+  ];
+
+  static const _homeTtl = Duration(minutes: 5);
+  final _home = <String, (DateTime, Future<MagnetHome>)>{};
+
+  /// 热门榜、高分榜、连载日历（首页几行共用一次请求）
+  Future<MagnetHome> _homeData() =>
+      _cached(_home, '', _homeTtl, () => _api.home());
+
   @override
   Map<String, String> get headers => const {};
 
@@ -297,6 +335,7 @@ class MagnetIndexAdapter
   void close() {
     _details.clear();
     _episodes.clear();
+    _home.clear();
   }
 
   // ─────────────── PrivateCatalog ───────────────
@@ -307,6 +346,19 @@ class MagnetIndexAdapter
 
   @override
   Future<List<PrivateItem>> latest(String parent, {int limit = 24}) async {
+    if (parent == 'today') {
+      final today = (await _homeData()).today(DateTime.now());
+      return [for (final c in today.take(limit)) _card(c)];
+    }
+    final ranked = RegExp(r'^(popular|rating):(\w+)$').firstMatch(parent);
+    final rankedType = ranked == null ? null : MagnetType.of(ranked[2]!);
+    if (rankedType != null) {
+      final home = await _homeData();
+      final list = ranked![1] == 'popular'
+          ? home.popular[rankedType]
+          : home.rated[rankedType];
+      return [for (final c in (list ?? const []).take(limit)) _card(c)];
+    }
     final type = magnetTypeOf(parent);
     if (type == null) return (await browse(parent)).take(limit).toList();
     final r = await _api.list(type: type, limit: limit, resources: true);
@@ -330,6 +382,7 @@ class MagnetIndexAdapter
       type: type,
       sort: switch (sort) {
         PrivateSort.rating => 'rating',
+        PrivateSort.popular => 'popular',
         _ => 'latest',
       },
       page: start ~/ size + 1,

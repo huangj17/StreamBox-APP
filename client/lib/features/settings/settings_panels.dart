@@ -161,9 +161,7 @@ extension on _PlayerPanelState {
           SbSettingRow(
             debugLabel: 'magnet-toggle',
             title: '磁力播放',
-            subtitle: base == null
-                ? '先填写索引服务器'
-                : '详情页显示磁力资源，用内置引擎边下边播',
+            subtitle: base == null ? '先填写索引服务器' : '详情页显示磁力资源，用内置引擎边下边播',
             disabled: base == null,
             trailing: SbSwitch(value: base != null && magnet.enabled),
             onPressed: base == null

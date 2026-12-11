@@ -45,9 +45,6 @@ class MediaKitSubtitles {
     return _tracks[choice.id] ?? (throw StateError('该字幕轨已不可用'));
   }
 
-  static String _label(SubtitleTrack t, int? index) => trackLabel(
-    t.title,
-    t.language,
-    '字幕 ${index == null ? t.id : index + 1}',
-  );
+  static String _label(SubtitleTrack t, int? index) =>
+      trackLabel(t.title, t.language, '字幕 ${index == null ? t.id : index + 1}');
 }

@@ -49,6 +49,7 @@ class PrivateSection extends StatelessWidget {
     this.initialKeyword,
     this.voiceRequest,
     this.initialView,
+    this.initialSort,
   });
 
   final PrivateConnection connection;
@@ -58,6 +59,9 @@ class PrivateSection extends StatelessWidget {
 
   /// 片库先选中的媒体库（首页某一行的「查看全部」）
   final String? initialView;
+
+  /// 片库要选中的排序（首页磁力索引热门、高分行的「查看全部」）
+  final PrivateSort? initialSort;
 
   @override
   Widget build(BuildContext context) =>
@@ -123,6 +127,7 @@ class _BrowserState extends State<_Browser> {
     '/library' => PrivateLibraryScreen(
       connection: section.connection,
       initialView: section.initialView,
+      initialSort: section.initialSort,
     ),
     '/search' => SearchScreen(
       private: section.connection,

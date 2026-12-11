@@ -182,6 +182,40 @@ void main() {
     expect(page.total, 3);
   });
 
+  test('首页的热门、高分、今日更新几行共用一次 /home；片库按热度排', () async {
+    index.routes['/api/v1/home'] = (_) => {
+      'rankings': {
+        'TV': {
+          'popular': [_card('p1', '热门剧')],
+          'rating': [_card('r1', '高分剧')],
+        },
+      },
+      'calendar': [
+        for (var i = 0; i < 7; i++) [_card('d$i', '第 $i 天的剧')],
+      ],
+    };
+    expect((await adapter.latest('popular:TV')).single.title, '热门剧');
+    expect((await adapter.latest('rating:TV')).single.title, '高分剧');
+    expect(await adapter.latest('popular:MOVIE'), isEmpty);
+    final today = DateTime.now().weekday % 7;
+    expect((await adapter.latest('today')).single.title, '第 $today 天的剧');
+    expect(index.requests.where((u) => u.path == '/api/v1/home').length, 1);
+    expect(MagnetIndexAdapter.homeShelves.map((s) => s.id).take(3), [
+      'today',
+      '@TV',
+      '@MOVIE',
+    ]);
+
+    index.routes['/api/v1/media/list'] = (_) => {'items': [], 'total': 0};
+    await adapter.page(
+      '@MOVIE',
+      start: 0,
+      limit: 60,
+      sort: PrivateSort.popular,
+    );
+    expect(index.requests.last.queryParameters['sort'], 'popular');
+  });
+
   test('剧集下面是季，季下面是有资源的集；进度取本机记录', () async {
     index.routes['/api/v1/media/s1'] = (_) => _detail('s1', '漫长的季节');
     index.routes['/api/v1/media/s1/episodes'] = (_) => {

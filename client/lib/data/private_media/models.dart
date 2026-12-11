@@ -169,12 +169,19 @@ class PrivateStream {
 
 enum ReportEvent { start, progress, stop }
 
-/// 私人片库的排序（服务器端排序；WebDAV 只按名称）
+/// 私人片库的排序（服务器端排序；WebDAV 只按名称）。各类型支持哪些见
+/// `privateSortsOf`。
 enum PrivateSort {
   added('最近添加'),
   name('名称'),
   rating('评分最高'),
-  year('年份最新');
+  year('年份最新'),
+
+  /// 磁力索引：最近有更新的
+  updated('最近更新'),
+
+  /// 磁力索引：TMDB 热度
+  popular('最热门');
 
   const PrivateSort(this.label);
   final String label;
@@ -355,6 +362,23 @@ abstract interface class PrivateDetailSource {
 /// null。不是占位地址时原样返回。
 abstract interface class PrivateArtworkLookup {
   Future<Uri?> artwork(Uri image);
+}
+
+/// 首页按自己的几行排的片源（磁力索引：今日更新、各类最近更新、热门、高分）。
+/// 每一行的内容用 [PrivateCatalog.latest] 按 [id] 取。
+class PrivateShelf {
+  const PrivateShelf({
+    required this.id,
+    required this.title,
+    this.library,
+    this.sort,
+  });
+  final String id;
+  final String title;
+
+  /// 「查看全部」进片库时选中的媒体库和排序；没有时这一行不能查看全部
+  final String? library;
+  final PrivateSort? sort;
 }
 
 /// 封面放在公开图床上的片源（磁力索引的 TMDB 图片）。[publicImage] 认可的
