@@ -7,6 +7,10 @@ import 'package:go_router/go_router.dart';
 import 'package:streambox/core/theme/app_theme.dart';
 import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
+import 'package:streambox/data/magnet/magnet_index_api.dart';
+import 'package:streambox/data/magnet/magnet_models.dart';
+import 'package:streambox/data/magnet/magnet_query.dart';
+import 'package:streambox/data/magnet/magnet_settings.dart';
 import 'package:streambox/data/models/cms_video_detail.dart';
 import 'package:streambox/data/models/favorite_item.dart';
 import 'package:streambox/data/models/playback_resume.dart';
@@ -783,6 +787,165 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
+
+  group('磁力', () {
+    List<Override> magnet(_FakeIndex index) => [
+      magnetSupportedProvider.overrideWithValue(true),
+      magnetSettingsProvider.overrideWith(
+        (_) => MagnetSettings.memory()..indexUrl = 'https://video.example',
+      ),
+      magnetIndexApiProvider.overrideWithValue(index),
+    ];
+
+    testWidgets('默认（不是电脑或没填索引服务器）不显示磁力分区', (tester) async {
+      final index = _FakeIndex();
+      await pumpPage(
+        tester,
+        vod: series(count: 5),
+        extra: [magnetIndexApiProvider.overrideWithValue(index)],
+      );
+      expect(find.text('磁力'), findsNothing);
+      expect(index.lookups, isEmpty);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('选集下面是磁力分集：上下键 选集 → 磁力 → 相似内容，OK 打开选择资源', (tester) async {
+      final index = _FakeIndex()
+        ..seasons = [
+          _season(1, [1, 2, 3]),
+        ];
+      await pumpPage(
+        tester,
+        vod: series(count: 5),
+        similar: titles(2),
+        extra: magnet(index),
+      );
+      expect(index.lookups.single.params, {
+        'title': '北境来客',
+        'year': '2025',
+        'type': 'TV',
+      });
+      expect(find.text('磁力'), findsOneWidget);
+      expect(find.text('3 集有资源'), findsOneWidget);
+      expect(find.text('1080P · 中字 · 2 个资源'), findsNWidgets(3));
+      await key(tester, LogicalKeyboardKey.arrowDown);
+      expect(focus(), 'episode-0-0');
+      await key(tester, LogicalKeyboardKey.arrowDown);
+      expect(focus(), 'magnet-ep-1-1');
+      await key(tester, LogicalKeyboardKey.arrowRight);
+      expect(focus(), 'magnet-ep-1-2');
+      await key(tester, LogicalKeyboardKey.arrowDown);
+      expect(focus(), 'detail-similar-0');
+      await key(tester, LogicalKeyboardKey.arrowUp);
+      expect(focus(), 'magnet-ep-1-2');
+
+      await key(tester, LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('第 2 集 · 选择资源'), findsOneWidget);
+      expect(find.text('1080P · 某字幕组'), findsOneWidget);
+      expect(find.text('HEVC 10bit · 1.4 GB · 做种 40 · 中字'), findsOneWidget);
+      expect(index.sources.single, (season: 1, episode: 2));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('多季时按片名里的季号选中那一季，换季后分集跟着换', (tester) async {
+      final index = _FakeIndex()
+        ..seasonHint = 2
+        ..seasons = [
+          _season(1, [1, 2]),
+          _season(2, [1, 2, 3, 4]),
+        ];
+      await pumpPage(tester, vod: series(count: 5), extra: magnet(index));
+      expect(find.text('第一季'), findsOneWidget);
+      expect(find.text('第二季'), findsOneWidget);
+      expect(focusable('magnet-ep-2-4'), findsOneWidget);
+      expect(focusable('magnet-ep-1-1'), findsNothing);
+      await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+      expect(focus(), 'magnet-season-2-0');
+      await key(tester, LogicalKeyboardKey.arrowLeft);
+      expect(focus(), 'magnet-season-1-0');
+      await key(tester, LogicalKeyboardKey.select);
+      expect(focusable('magnet-ep-1-1'), findsOneWidget);
+      expect(focusable('magnet-ep-2-4'), findsNothing);
+      await key(tester, LogicalKeyboardKey.arrowDown);
+      expect(focus(), 'magnet-ep-1-1');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('索引正在搜索时轮询进度，有资源后显示分集', (tester) async {
+      final index = _FakeIndex()
+        ..searching = true
+        ..seasons = [];
+      await pumpPage(tester, vod: series(count: 5), extra: magnet(index));
+      expect(find.text('索引正在全网搜索资源…'), findsOneWidget);
+      index
+        ..searching = false
+        ..magnets = 6
+        ..seasons = [
+          _season(1, [1]),
+        ];
+      await tester.pump(const Duration(seconds: 5));
+      await settle(tester);
+      expect(index.polls, 1);
+      expect(find.text('1 集有资源'), findsOneWidget);
+      expect(focusable('magnet-ep-1-1'), findsOneWidget);
+      // 搜完了就不再轮询
+      await tester.pump(const Duration(seconds: 10));
+      expect(index.polls, 1);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('TMDB 补录超时先显示查找中，3 秒后自动再查；电影只有一张正片卡', (tester) async {
+      final index = _FakeIndex()
+        ..remote = MagnetRemote.timeout
+        ..movie = true;
+      await pumpPage(tester, vod: series(count: 5), extra: magnet(index));
+      expect(find.text('正在查找磁力资源…'), findsOneWidget);
+      index.remote = null;
+      await tester.pump(const Duration(seconds: 3));
+      await settle(tester);
+      expect(index.lookups, hasLength(2));
+      expect(index.refreshed, isTrue);
+      expect(find.text('3 个资源'), findsOneWidget);
+      expect(find.text('正片'), findsOneWidget);
+      await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+      expect(focus(), 'magnet-ep-movie');
+      await key(tester, LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('正片 · 选择资源'), findsOneWidget);
+      expect(index.sources.single, (season: null, episode: null));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('没找到且 TMDB 限流时可以重新查找；索引出错时可以重试', (tester) async {
+      final index = _FakeIndex()..remote = MagnetRemote.limited;
+      await pumpPage(tester, vod: series(count: 5), extra: magnet(index));
+      expect(find.text('索引里没有找到「北境来客」'), findsOneWidget);
+      await key(tester, LogicalKeyboardKey.arrowDown, n: 2);
+      expect(focus(), 'magnet-retry');
+      index
+        ..remote = null
+        ..error = const MagnetIndexException('索引服务器繁忙，稍后再试', status: 429);
+      await key(tester, LogicalKeyboardKey.select);
+      expect(index.lookups, hasLength(2));
+      expect(index.refreshed, isTrue);
+      expect(find.text('磁力索引暂时不可用：索引服务器繁忙，稍后再试'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+      index
+        ..error = null
+        ..seasons = [
+          _season(1, [1]),
+        ];
+      await tester.tap(find.text('重试'));
+      await settle(tester);
+      expect(find.text('1 集有资源'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
 }
 
 Widget _phone(GoRouter router, {List<VideoItem> similar = const []}) =>
@@ -860,4 +1023,103 @@ class _CrossApi extends CmsApi {
         '$name\$https://1.1.1.1/o/$i.m3u8',
     ].join('#'),
   );
+}
+
+MagnetSeason _season(int season, List<int> episodes) => MagnetSeason(
+  season: season,
+  name: season == 1 ? '第一季' : '第二季',
+  episodes: [
+    for (final e in episodes)
+      MagnetEpisode(episode: e, sources: 2, best: '1080P', hasCnSub: true),
+  ],
+);
+
+/// 假的磁力索引：查得到「北境来客」这部剧
+class _FakeIndex extends MagnetIndexApi {
+  _FakeIndex() : super(Uri.parse('https://video.example'));
+
+  final lookups = <MagnetLookupQuery>[];
+  final sources = <({int? season, int? episode})>[];
+  var refreshed = false;
+  var polls = 0;
+  MagnetRemote? remote;
+  MagnetIndexException? error;
+  int? seasonHint;
+  var movie = false;
+  var searching = false;
+  var magnets = 3;
+  List<MagnetSeason>? seasons;
+
+  @override
+  Future<MagnetLookup> lookup(
+    MagnetLookupQuery q, {
+    bool refresh = false,
+  }) async {
+    lookups.add(q);
+    refreshed |= refresh;
+    if (error case final e?) throw e;
+    if (remote != null) return MagnetLookup(remote: remote);
+    return MagnetLookup(
+      match: MagnetMedia(
+        id: 'm1',
+        title: '北境来客',
+        movie: movie,
+        magnetCount: magnets,
+      ),
+      seasonHint: seasonHint,
+      backfill: MagnetBackfill(
+        state: searching
+            ? MagnetBackfillState.running
+            : MagnetBackfillState.idle,
+      ),
+    );
+  }
+
+  @override
+  Future<List<MagnetSeason>> episodes(String mediaId) async => seasons ?? [];
+
+  @override
+  Future<MagnetBackfillStatus> backfill(String mediaId) async {
+    polls++;
+    return MagnetBackfillStatus(
+      backfill: MagnetBackfill(
+        state: searching
+            ? MagnetBackfillState.running
+            : MagnetBackfillState.cooldown,
+      ),
+      magnets: magnets,
+    );
+  }
+
+  @override
+  Future<MagnetPlaySources> playSources(
+    String mediaId, {
+    int? season,
+    int? episode,
+    int limit = 20,
+  }) async {
+    sources.add((season: season, episode: episode));
+    return MagnetPlaySources(
+      mediaId: mediaId,
+      title: '北境来客',
+      season: season,
+      episode: episode,
+      items: const [
+        MagnetSource(
+          infoHash: '0123456789abcdef0123456789abcdef01234567',
+          magnet:
+              'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567',
+          title: 'S01E02',
+          group: '某字幕组',
+          resolution: '1080P',
+          hasCnSub: true,
+          videoCodec: 'h265',
+          bitDepth: 10,
+          metaReady: true,
+          file: MagnetFileHint(index: 0, path: 'a.mkv', size: 1500000000),
+          seeders: 40,
+        ),
+      ],
+    );
+  }
 }

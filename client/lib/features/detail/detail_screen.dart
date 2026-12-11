@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/network/source_error_message.dart';
+import '../../data/magnet/magnet_query.dart';
 import '../../data/models/cms_video_detail.dart';
 import '../../data/models/episode.dart';
 import '../../data/models/playback_resume.dart';
@@ -26,6 +27,7 @@ import '../../ui/layout.dart';
 import '../../ui/overlays.dart';
 import '../../ui/tokens.dart';
 import '../home/providers/categories_provider.dart';
+import '../magnet/magnet_detail_rows.dart';
 import '../shared/title_actions.dart';
 import '../shared/title_page.dart';
 import 'providers/aggregate_detail_provider.dart';
@@ -391,7 +393,7 @@ class _PageKeys implements SbFocusTarget {
 typedef _Target = ({int group, int episode, int positionMs});
 
 /// 详情页从上到下的几行
-enum _Row { hero, ranges, episodes, similar }
+enum _Row { hero, ranges, episodes, magnetChoice, magnet, similar }
 
 class _DetailContentState extends ConsumerState<_DetailContent>
     with SingleTickerProviderStateMixin {
@@ -419,6 +421,9 @@ class _DetailContentState extends ConsumerState<_DetailContent>
   /// 从上到下的几行：上下键在行之间走，回到一行时落在上次停留的位置
   final _rows = TitleRows<_Row>(labelPrefix: 'detail-row-');
 
+  /// 磁力分区（只在电脑上、填了索引服务器时有）
+  final _magnet = MagnetRowsController();
+
   /// 选集卡片的焦点（见 [_episodeNode]）
   final _episodeNodes = <String, FocusNode>{};
 
@@ -443,7 +448,12 @@ class _DetailContentState extends ConsumerState<_DetailContent>
   void initState() {
     super.initState();
     SbFocusRegistry.attach(_pageNode, _keys);
+    _magnet.addListener(_onMagnet);
     _load();
+  }
+
+  void _onMagnet() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -486,6 +496,9 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     }
     _epScroll?.dispose();
     _epFade.dispose();
+    _magnet
+      ..removeListener(_onMagnet)
+      ..dispose();
     super.dispose();
   }
 
@@ -1164,6 +1177,20 @@ class _DetailContentState extends ConsumerState<_DetailContent>
         _notice(pad)
       else if (episodes.length > 1)
         ..._episodeRows(pad: pad, line: line, episodes: episodes),
+      ...buildMagnetRows(
+        context: context,
+        ref: ref,
+        rows: _rows,
+        choiceRow: _Row.magnetChoice,
+        episodesRow: _Row.magnet,
+        controller: _magnet,
+        query: () => MagnetLookupQuery.fromWork(
+          vod.vodName,
+          widget.crossSite.originWork,
+        ),
+        displayTitle: vod.vodName,
+        pad: pad,
+      ),
       ?_similarRow(pad, similar),
     ];
     return Focus(
