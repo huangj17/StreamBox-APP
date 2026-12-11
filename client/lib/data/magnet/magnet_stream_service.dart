@@ -1,0 +1,387 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+
+import 'magnet_cache.dart';
+import 'magnet_file_pick.dart';
+import 'magnet_link.dart';
+import 'magnet_models.dart';
+import 'rqbit/rqbit_client.dart';
+import 'rqbit/rqbit_process.dart';
+
+/// 准备一条资源时走到了哪一步
+enum MagnetPrepareStage {
+  /// 启动磁力引擎
+  engine,
+
+  /// 从节点取元数据（文件列表）
+  metadata,
+}
+
+/// 为什么这条资源播不了（播放器据此决定换下一条、回传什么结果）
+enum MagnetPrepareFailure {
+  /// 磁力链接无效
+  badLink,
+
+  /// 等不到元数据
+  noMetadata,
+
+  /// 种子里没有这一集 / 没有能播的视频
+  noFile,
+
+  /// 只有光盘结构
+  disc,
+
+  /// 磁力引擎回了错误（这条资源它处理不了）
+  rejected,
+
+  /// 引擎本身出了问题（没有组件、启动失败）：换资源也没用
+  engine,
+}
+
+class MagnetPrepareException implements Exception {
+  const MagnetPrepareException(this.kind, this.message);
+
+  final MagnetPrepareFailure kind;
+
+  /// 可以直接给用户看
+  final String message;
+
+  @override
+  String toString() => 'MagnetPrepareException(${kind.name}, $message)';
+}
+
+/// 准备好的一条流：rqbit 上的地址和认证（交给 `PrivateRelay`，播放器只看到
+/// 本机令牌地址）
+class MagnetStream {
+  const MagnetStream({
+    required this.infoHash,
+    required this.fileIndex,
+    required this.filePath,
+    required this.fileLength,
+    required this.endpoint,
+    required this.media,
+  });
+
+  final String infoHash;
+  final int fileIndex;
+  final String filePath;
+  final int fileLength;
+  final RqbitEndpoint endpoint;
+
+  /// `http://127.0.0.1:<端口>/torrents/<hash>/stream/<文件>`
+  final Uri media;
+
+  Map<String, String> get headers => {'authorization': endpoint.authorization};
+}
+
+/// 把索引给的一条资源变成可以播的流：启动引擎、取元数据、挑文件、只下载这一个
+/// 文件；播完暂停并按缓存上限淘汰；没有在播的 10 分钟后关掉引擎（不一直做种）。
+class MagnetStreamService {
+  MagnetStreamService({
+    required this.engine,
+    required this.cache,
+    required this.cacheLimit,
+    RqbitClient Function(RqbitEndpoint endpoint)? client,
+    this.metadataTimeout = const Duration(seconds: 90),
+    this.idleShutdown = const Duration(minutes: 10),
+  }) : _client = client ?? RqbitClient.new;
+
+  final MagnetEngine engine;
+  final MagnetCache cache;
+
+  /// 缓存上限（字节），每次放手时读（设置里随时会改）
+  final int Function() cacheLimit;
+  final Duration metadataTimeout;
+  final Duration idleShutdown;
+  final RqbitClient Function(RqbitEndpoint) _client;
+
+  final _active = <String, int>{};
+  RqbitClient? _rq;
+  RqbitEndpoint? _rqFor;
+  Timer? _idle;
+
+  RqbitClient _clientFor(RqbitEndpoint ep) {
+    if (_rq == null || !identical(_rqFor, ep)) {
+      _rq = _client(ep);
+      _rqFor = ep;
+    }
+    return _rq!;
+  }
+
+  /// 正在播放的种子
+  Set<String> get active => _active.keys.toSet();
+
+  /// 准备 [source] 的这一集（电影 [episode] 为 null）。失败抛
+  /// [MagnetPrepareException]；[cancel] 取消时抛 `DioException`（cancel）。
+  Future<MagnetStream> prepare(
+    MagnetSource source, {
+    int? season,
+    int? episode,
+    void Function(MagnetPrepareStage stage)? onStage,
+    CancelToken? cancel,
+  }) async {
+    _idle?.cancel();
+    final hash = source.infoHash;
+    final magnet = MagnetLink.sanitize(source.magnet, hash);
+    if (magnet == null) {
+      throw const MagnetPrepareException(
+        MagnetPrepareFailure.badLink,
+        '这条资源的磁力链接无效',
+      );
+    }
+    if (source.disc) {
+      throw const MagnetPrepareException(
+        MagnetPrepareFailure.disc,
+        '这条资源是光盘原盘，没法边下边播',
+      );
+    }
+    onStage?.call(MagnetPrepareStage.engine);
+    final RqbitEndpoint ep;
+    try {
+      ep = await engine.ensureStarted();
+    } on MagnetEngineException catch (e) {
+      _scheduleIdle();
+      throw MagnetPrepareException(MagnetPrepareFailure.engine, e.message);
+    }
+    final client = _clientFor(ep);
+    // 种子已经交给 rqbit 了：失败或取消时要让它停下来（别的地方正在播它时不动）
+    var added = false;
+    try {
+      _checkCancel(cancel);
+      final folder = await cache.folderFor(hash);
+      final cached = await cache.torrentFile(hash);
+      onStage?.call(MagnetPrepareStage.metadata);
+
+      final hint = source.file;
+      final RqbitTorrent torrent;
+      final int pick;
+      if (cached == null && hint != null) {
+        // 索引已经知道是哪个文件：直接添加，只下这个文件
+        added = true;
+        torrent = await _add(
+          client,
+          magnet: magnet,
+          folder: folder.path,
+          onlyFile: hint.index,
+          cancel: cancel,
+        );
+        pick = _pick(torrent.files, hint, season, episode);
+      } else {
+        // 先只取文件列表（有缓存的种子文件时立刻就有），挑好文件再添加
+        final listed = await _add(
+          client,
+          magnet: cached == null ? magnet : null,
+          torrent: cached,
+          listOnly: true,
+          cancel: cancel,
+        );
+        pick = _pick(listed.files, hint, season, episode);
+        added = true;
+        torrent = await _add(
+          client,
+          magnet: cached == null ? magnet : null,
+          torrent: cached,
+          folder: folder.path,
+          onlyFile: pick,
+          initialPeers: listed.seenPeers,
+          cancel: cancel,
+        );
+      }
+      if (pick >= torrent.files.length) {
+        throw const MagnetPrepareException(
+          MagnetPrepareFailure.noFile,
+          '这条资源的文件列表对不上',
+        );
+      }
+      final file = torrent.files[pick];
+      try {
+        // 同一个种子之前加过（换了一集）时，再添加不会改已选的文件
+        await client.selectFiles(hash, [pick]);
+      } on RqbitException catch (e) {
+        throw _failure(e);
+      }
+      // 之前播过暂停了的要继续；本来就在下载时不算错
+      await _quietly(() => client.start(hash));
+      _checkCancel(cancel);
+
+      _active[hash] = (_active[hash] ?? 0) + 1;
+      unawaited(cache.touch(hash));
+      if (cached == null) {
+        unawaited(
+          _quietly(() async {
+            final bytes = await client.metadata(hash);
+            await cache.saveTorrentFile(hash, bytes);
+          }),
+        );
+      }
+      return MagnetStream(
+        infoHash: hash,
+        fileIndex: pick,
+        filePath: file.path,
+        fileLength: file.length,
+        endpoint: ep,
+        media: client.streamUri(hash, pick),
+      );
+    } catch (_) {
+      if (added && !_active.containsKey(hash)) {
+        unawaited(_quietly(() => client.pause(hash)));
+      }
+      _scheduleIdle();
+      rethrow;
+    }
+  }
+
+  /// rqbit 的报错：超时 = 没取到元数据；它回了错误码 = 这条资源它处理不了；
+  /// 连不上 = 引擎出了问题
+  MagnetPrepareException _failure(RqbitException e) {
+    if (e.timeout) {
+      return MagnetPrepareException(
+        MagnetPrepareFailure.noMetadata,
+        '等了 ${metadataTimeout.inSeconds} 秒还没取到元数据',
+      );
+    }
+    if (e.status != null && e.status != 401) {
+      return MagnetPrepareException(
+        MagnetPrepareFailure.rejected,
+        '磁力引擎处理不了这条资源：${e.message}',
+      );
+    }
+    return MagnetPrepareException(MagnetPrepareFailure.engine, e.message);
+  }
+
+  static int _pick(
+    List<RqbitFile> files,
+    MagnetFileHint? hint,
+    int? season,
+    int? episode,
+  ) {
+    final pick = pickMagnetFile(
+      files,
+      hint: hint,
+      season: season,
+      episode: episode,
+    );
+    if (pick != null) return pick;
+    if (isDiscLayout(files)) {
+      throw const MagnetPrepareException(
+        MagnetPrepareFailure.disc,
+        '这条资源是光盘原盘，没法边下边播',
+      );
+    }
+    throw MagnetPrepareException(
+      MagnetPrepareFailure.noFile,
+      episode == null ? '这条资源里没有能播的视频' : '这条资源里没有找到第 $episode 集',
+    );
+  }
+
+  Future<RqbitTorrent> _add(
+    RqbitClient client, {
+    String? magnet,
+    Uint8List? torrent,
+    String? folder,
+    int? onlyFile,
+    bool listOnly = false,
+    List<String> initialPeers = const [],
+    CancelToken? cancel,
+  }) async {
+    try {
+      final r = await client.add(
+        magnet: magnet,
+        torrent: torrent,
+        outputFolder: folder,
+        onlyFile: onlyFile,
+        listOnly: listOnly,
+        initialPeers: initialPeers,
+        timeout: metadataTimeout,
+        cancel: cancel,
+      );
+      if (r.files.isEmpty) {
+        throw const MagnetPrepareException(
+          MagnetPrepareFailure.noFile,
+          '这条资源里没有文件',
+        );
+      }
+      return r;
+    } on RqbitException catch (e) {
+      throw _failure(e);
+    }
+  }
+
+  static void _checkCancel(CancelToken? cancel) {
+    if (cancel?.isCancelled ?? false) {
+      throw DioException.requestCancelled(
+        requestOptions: RequestOptions(),
+        reason: cancel!.cancelError?.message,
+      );
+    }
+  }
+
+  /// 正在播的这条流的下载情况
+  Future<RqbitStats> stats(MagnetStream stream) =>
+      _clientFor(stream.endpoint).stats(stream.infoHash);
+
+  /// 不播了：暂停下载，记下用过，按缓存上限淘汰；都不播了一段时间后关掉引擎
+  Future<void> release(MagnetStream stream) async {
+    final hash = stream.infoHash;
+    final left = (_active[hash] ?? 1) - 1;
+    if (left > 0) {
+      _active[hash] = left;
+    } else {
+      _active.remove(hash);
+      if (engine.running) {
+        await _quietly(() => _clientFor(stream.endpoint).pause(hash));
+      }
+      await cache.touch(hash);
+    }
+    await evict();
+    _scheduleIdle();
+  }
+
+  /// 没有在播的了：过一会儿关掉引擎（不一直做种）
+  void _scheduleIdle() {
+    if (_active.isNotEmpty) return;
+    _idle?.cancel();
+    _idle = Timer(idleShutdown, () {
+      if (_active.isEmpty) unawaited(engine.shutdown());
+    });
+  }
+
+  /// 超过缓存上限时删掉最久没看的（正在播的不动）
+  Future<void> evict() async {
+    final over = await cache.overflow(
+      limitBytes: cacheLimit(),
+      keep: _active.keys.toSet(),
+    );
+    await _drop(over);
+  }
+
+  Future<int> cacheSize() => cache.size();
+
+  /// 清空缓存；有资源在播时不清
+  Future<bool> clearCache() async {
+    if (_active.isNotEmpty) return false;
+    final all = await cache.entries();
+    await _drop([for (final e in all) e.infoHash]);
+    return true;
+  }
+
+  Future<void> _drop(List<String> hashes) async {
+    final client = _rq;
+    for (final hash in hashes) {
+      if (engine.running && client != null) {
+        await _quietly(() => client.forget(hash));
+      }
+      await cache.remove(hash);
+    }
+  }
+
+  static Future<void> _quietly(Future<void> Function() f) async {
+    try {
+      await f();
+    } catch (_) {}
+  }
+
+  void dispose() => _idle?.cancel();
+}

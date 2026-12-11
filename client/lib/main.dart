@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +13,8 @@ import 'core/platform/platform_service.dart';
 import 'data/cover/cover_cache.dart';
 import 'data/cover/providers.dart';
 import 'data/local/danmaku_settings.dart';
+import 'data/magnet/magnet_progress_store.dart';
+import 'data/magnet/magnet_providers.dart';
 import 'data/magnet/magnet_settings.dart';
 import 'data/local/app_settings_storage.dart';
 import 'data/local/source_storage.dart';
@@ -76,6 +79,7 @@ void main() async {
   final privateStore = PrivateStore();
   late final DanmakuSettings danmakuSettings;
   late final MagnetSettings magnetSettings;
+  late final MagnetProgressStore magnetProgress;
 
   await Future.wait([
     sourceStorage.init(),
@@ -89,6 +93,11 @@ void main() async {
     privateStore.init(),
     DanmakuSettings.open().then((s) => danmakuSettings = s),
     MagnetSettings.open().then((s) => magnetSettings = s),
+    // 磁力播放只在电脑上有：其他平台不建这个盒子
+    (MagnetSupport.platformSupported
+            ? MagnetProgressStore.open()
+            : Future.value(MagnetProgressStore.memory()))
+        .then((s) => magnetProgress = s),
   ]);
 
   // 限制内存中图片缓存（默认 100MB / 1000 张，降至 50MB / 200 张以控制内存）
@@ -110,6 +119,7 @@ void main() async {
         privateStoreProvider.overrideWithValue(privateStore),
         danmakuSettingsProvider.overrideWith((_) => danmakuSettings),
         magnetSettingsProvider.overrideWith((_) => magnetSettings),
+        magnetProgressStoreProvider.overrideWith((_) => magnetProgress),
       ],
       child: const StreamBoxApp(),
     ),
@@ -180,6 +190,21 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     if (_foreground) {
       unawaited(ref.read(appUpdateProvider.notifier).resumed());
     }
+  }
+
+  /// 退出 App 时关掉磁力引擎（rqbit 是子进程，不关会一直留在后台做种）
+  @override
+  Future<AppExitResponse> didRequestAppExit() async {
+    if (ref.exists(magnetEngineProvider)) {
+      final engine = ref.read(magnetEngineProvider);
+      if (engine.running) {
+        await engine.shutdown().timeout(
+          const Duration(seconds: 2),
+          onTimeout: () {},
+        );
+      }
+    }
+    return AppExitResponse.exit;
   }
 
   @override

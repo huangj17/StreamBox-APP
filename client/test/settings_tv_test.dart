@@ -7,7 +7,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/local/danmaku_settings.dart';
+import 'package:streambox/data/magnet/magnet_cache.dart';
+import 'package:streambox/data/magnet/magnet_providers.dart';
 import 'package:streambox/data/magnet/magnet_settings.dart';
+import 'package:streambox/data/magnet/magnet_stream_service.dart';
+import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
 import 'package:streambox/features/shared/phone_input_sheet.dart';
 import 'package:streambox/data/lan/phone_input_server.dart';
 import 'package:go_router/go_router.dart';
@@ -144,7 +148,10 @@ void main() {
     if (persistLook) appSettings.fx = FxSetting.mid.name;
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [...overrides(persistLook: persistLook), ...extra],
+        overrides: [
+          ...overrides(persistLook: persistLook),
+          ...extra,
+        ],
         child: MaterialApp(
           theme: AppTheme.dark,
           debugShowCheckedModeBanner: false,
@@ -506,7 +513,10 @@ void main() {
     expect(find.text('先填写索引服务器'), findsOneWidget);
     await key(tester, LogicalKeyboardKey.select);
     expect(focus(), 'magnet-index-input');
-    await tester.enterText(find.byType(TextField).first, 'http://video.example');
+    await tester.enterText(
+      find.byType(TextField).first,
+      'http://video.example',
+    );
     await tester.pumpAndSettle();
     expect(find.text('索引服务器必须使用 HTTPS；仅本机地址允许 HTTP'), findsOneWidget);
     expect(magnet.indexBase, isNull);
@@ -533,6 +543,55 @@ void main() {
     await key(tester, LogicalKeyboardKey.select);
     expect(magnet.cacheLimitGiB, 20);
     expect(focus(), 'magnet-cache-limit');
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('电脑: 磁力缓存显示占用，播放中不清空，确认后清空', (tester) async {
+    final service = _FakeMagnetService();
+    addTearDown(() => SbToast.current.value = null);
+    var size = 3 << 30;
+    await pumpPage(
+      tester,
+      extra: [
+        magnetSupportedProvider.overrideWithValue(true),
+        magnetSettingsProvider.overrideWith((_) => MagnetSettings.memory()),
+        magnetStreamServiceProvider.overrideWithValue(service),
+        magnetCacheSizeProvider.overrideWith((ref) async => size),
+      ],
+    );
+    await moveTo(tester, LogicalKeyboardKey.arrowDown, 'settings-nav-player');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await moveTo(
+      tester,
+      LogicalKeyboardKey.arrowDown,
+      'magnet-cache-clear',
+      max: 14,
+    );
+    expect(find.text('已占用 3.0 GB'), findsOneWidget);
+
+    await key(tester, LogicalKeyboardKey.select);
+    expect(find.text('清空磁力缓存？'), findsOneWidget);
+    expect(focus(), 'confirm-cancel');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(service.clears, 0);
+    expect(focus(), 'magnet-cache-clear');
+
+    await key(tester, LogicalKeyboardKey.select);
+    await moveTo(tester, LogicalKeyboardKey.arrowRight, 'confirm-ok');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(service.clears, 1);
+    expect(SbToast.current.value?.message, '正在播放磁力资源，退出播放后再清空');
+
+    service.busy = false;
+    size = 0;
+    await key(tester, LogicalKeyboardKey.select);
+    await moveTo(tester, LogicalKeyboardKey.arrowRight, 'confirm-ok');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(service.clears, 2);
+    expect(SbToast.current.value?.message, '磁力缓存已清空');
+    expect(find.text('没有缓存'), findsOneWidget);
+    SbToast.current.value = null;
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
   });
@@ -1822,4 +1881,29 @@ class _Health extends SourceHealthNotifier {
   void update(Map<String, SourceHealth> values) {
     state = {...state, ...values};
   }
+}
+
+class _FakeMagnetService extends MagnetStreamService {
+  _FakeMagnetService()
+    : super(
+        engine: RqbitProcess(
+          downloads: () async => Directory.systemTemp,
+          state: () async => Directory.systemTemp,
+          supported: false,
+        ),
+        cache: MagnetCache(() async => Directory.systemTemp),
+        cacheLimit: () => 0,
+      );
+
+  bool busy = true;
+  int clears = 0;
+
+  @override
+  Future<bool> clearCache() async {
+    clears++;
+    return !busy;
+  }
+
+  @override
+  Future<void> evict() async {}
 }

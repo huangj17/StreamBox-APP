@@ -185,12 +185,63 @@ extension on _PlayerPanelState {
               selected: magnet.cacheLimitGiB,
               labelOf: MagnetSettings.cacheLimitLabel,
               debugPrefix: 'magnet-cache-',
-              onSelected: (v) => magnet.cacheLimitGiB = v,
+              onSelected: (v) {
+                magnet.cacheLimitGiB = v;
+                unawaited(_evictMagnetCache());
+              },
             ),
           ),
+          _magnetCacheRow(context),
         ],
       ),
     ];
+  }
+
+  Widget _magnetCacheRow(BuildContext context) {
+    final size = ref.watch(magnetCacheSizeProvider);
+    return SbSettingRow(
+      debugLabel: 'magnet-cache-clear',
+      title: '磁力缓存',
+      subtitle: switch (size) {
+        AsyncData(:final value) when value > 0 => '已占用 ${magnetSize(value)}',
+        AsyncData() => '没有缓存',
+        AsyncError() => '读取不到缓存大小',
+        _ => '正在计算缓存大小…',
+      },
+      trailing: const SbValueTrailing('清空', chevron: false),
+      onPressed: () => _clearMagnetCache(context),
+    );
+  }
+
+  Future<void> _evictMagnetCache() async {
+    try {
+      await ref.read(magnetStreamServiceProvider).evict();
+    } catch (_) {}
+    if (mounted) ref.invalidate(magnetCacheSizeProvider);
+  }
+
+  Future<void> _clearMagnetCache(BuildContext context) async {
+    final ok = await showSbConfirm(
+      context,
+      title: '清空磁力缓存？',
+      lead: '看过的磁力片子要重新下载才能播放。',
+      confirmLabel: '清空',
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    final service = ref.read(magnetStreamServiceProvider);
+    var cleared = false;
+    try {
+      cleared = await service.clearCache();
+    } catch (_) {
+      cleared = false;
+    }
+    if (!mounted) return;
+    ref.invalidate(magnetCacheSizeProvider);
+    SbToast.show(
+      cleared ? '磁力缓存已清空' : '正在播放磁力资源，退出播放后再清空',
+      icon: Icons.cleaning_services_outlined,
+    );
   }
 }
 

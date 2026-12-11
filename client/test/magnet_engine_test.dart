@@ -1,0 +1,1002 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/magnet/magnet_cache.dart';
+import 'package:streambox/data/magnet/magnet_file_pick.dart';
+import 'package:streambox/data/magnet/magnet_models.dart';
+import 'package:streambox/data/magnet/magnet_stream_service.dart';
+import 'package:streambox/data/magnet/rqbit/rqbit_client.dart';
+import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
+import 'package:streambox/data/private_media/relay.dart';
+
+const _hash = 'a3b4136a174e30b121a6bb6ab75b577ea7eda5f3';
+const _other = '0123456789abcdef0123456789abcdef01234567';
+const _gib = 1 << 30;
+
+RqbitFile _f(int i, String path, int length, {bool padding = false}) =>
+    RqbitFile(index: i, path: path, length: length, padding: padding);
+
+String _auth(String user, String pass) =>
+    'Basic ${base64.encode(utf8.encode('$user:$pass'))}';
+
+/// 一次请求
+class _Req {
+  _Req(this.method, this.uri, this.auth, this.body, this.type);
+
+  final String method;
+  final Uri uri;
+  final String? auth;
+  final List<int> body;
+  final String? type;
+
+  List<String> get segs => uri.pathSegments;
+  Map<String, String> get query => uri.queryParameters;
+  String get path => '/${segs.join('/')}';
+}
+
+/// 本机假 rqbit：按 9.1.0 实测的接口回应
+class _FakeRqbit {
+  _FakeRqbit._(this._server, this.password) {
+    _server.listen(_handle);
+  }
+
+  static Future<_FakeRqbit> start({String password = 'pw'}) async =>
+      _FakeRqbit._(
+        await HttpServer.bind(InternetAddress.loopbackIPv4, 0),
+        password,
+      );
+
+  final HttpServer _server;
+  final String password;
+  final requests = <_Req>[];
+  List<Map<String, Object?>> files = [
+    {
+      'name': 'Show.S01E01.1080p.mkv',
+      'components': ['Show', 'Show.S01E01.1080p.mkv'],
+      'length': 900,
+    },
+    {
+      'name': 'Show.S01E02.1080p.mkv',
+      'components': ['Show', 'Show.S01E02.1080p.mkv'],
+      'length': 1000,
+    },
+  ];
+  Duration addDelay = Duration.zero;
+  int addStatus = 200;
+  String state = 'live';
+  final metadata = Uint8List.fromList(utf8.encode('d4:infod4:name4:showee'));
+
+  RqbitEndpoint get endpoint => RqbitEndpoint(
+    base: Uri.parse('http://127.0.0.1:${_server.port}/'),
+    authorization: _auth('streambox', password),
+  );
+
+  Iterable<_Req> named(String last) =>
+      requests.where((r) => r.segs.isNotEmpty && r.segs.last == last);
+
+  Iterable<_Req> get adds =>
+      requests.where((r) => r.method == 'POST' && r.path == '/torrents');
+
+  Future<void> close() => _server.close(force: true);
+
+  Future<void> _handle(HttpRequest req) async {
+    final body = await req.fold<List<int>>([], (a, b) => a..addAll(b));
+    final r = _Req(
+      req.method,
+      req.uri,
+      req.headers.value('authorization'),
+      body,
+      req.headers.contentType?.mimeType,
+    );
+    requests.add(r);
+    final res = req.response;
+    Future<void> json(Object v, [int status = 200]) async {
+      res.statusCode = status;
+      res.headers.contentType = ContentType.json;
+      res.write(jsonEncode(v));
+      await res.close();
+    }
+
+    Future<void> error(String text, int status, [String kind = 'internal']) =>
+        json({
+          'error_kind': kind,
+          'human_readable': text,
+          'status': status,
+          'status_text': '',
+        }, status);
+
+    if (r.auth != endpoint.authorization) {
+      res.statusCode = 401;
+      res.headers.set('www-authenticate', 'Basic realm="API"');
+      await res.close();
+      return;
+    }
+    final s = r.segs;
+    if (s.isEmpty) {
+      return json({'server': 'rqbit', 'version': '9.1.0'});
+    }
+    if (r.method == 'POST' && r.path == '/torrents') {
+      if (addDelay > Duration.zero) await Future<void>.delayed(addDelay);
+      if (addStatus != 200) {
+        return error('error decoding torrent: invalid value', addStatus);
+      }
+      final listOnly = r.query['list_only'] == 'true';
+      return json({
+        'id': listOnly ? null : 0,
+        'details': {
+          'info_hash': _hash.toUpperCase(),
+          'name': 'Show',
+          'output_folder': r.query['output_folder'] ?? '/tmp',
+          'files': files,
+        },
+        'seen_peers': ['1.2.3.4:6881', '5.6.7.8:51413'],
+      });
+    }
+    if (s.length >= 3 && s[0] == 'torrents' && s[1] == _hash) {
+      switch (s[2]) {
+        case 'update_only_files' || 'forget' || 'delete':
+          return json({});
+        case 'start':
+          if (state == 'live') return error('torrent is already live', 400);
+          state = 'live';
+          return json({});
+        case 'pause':
+          if (state == 'paused') return error('torrent is already paused', 400);
+          state = 'paused';
+          return json({});
+        case 'metadata':
+          res.headers.contentType = ContentType.binary;
+          res.add(metadata);
+          return res.close();
+        case 'stats':
+          return json({
+            'state': state,
+            'file_progress': [900, 250],
+            'error': null,
+            'progress_bytes': 1150,
+            'total_bytes': 1900,
+            'finished': false,
+            'live': state != 'live'
+                ? null
+                : {
+                    'snapshot': {
+                      'peer_stats': {'live': 12, 'seen': 80},
+                    },
+                    'download_speed': {
+                      'mbps': 2.5,
+                      'human_readable': '2.50 MiB/s',
+                    },
+                  },
+          });
+        case 'stream':
+          final range = req.headers.value('range');
+          res.statusCode = range == null ? 200 : 206;
+          res.headers.set('accept-ranges', 'bytes');
+          if (range != null) res.headers.set('content-range', 'bytes 0-3/10');
+          res.add(utf8.encode('abcd'));
+          return res.close();
+      }
+    }
+    return error('torrent not found', 404, 'torrent_not_found');
+  }
+}
+
+/// 假的磁力引擎：直接指向假 rqbit
+class _FakeEngine implements MagnetEngine {
+  _FakeEngine(this.endpoint);
+
+  final RqbitEndpoint endpoint;
+  MagnetEngineException? error;
+  bool _running = false;
+  int shutdowns = 0;
+
+  @override
+  bool get available => true;
+
+  @override
+  bool get running => _running;
+
+  @override
+  Future<RqbitEndpoint> ensureStarted() async {
+    if (error != null) throw error!;
+    _running = true;
+    return endpoint;
+  }
+
+  @override
+  Future<void> shutdown() async {
+    shutdowns++;
+    _running = false;
+  }
+}
+
+/// 假的 rqbit 子进程
+class _FakeProcess implements Process {
+  _FakeProcess({this.server});
+
+  final HttpServer? server;
+  final _exit = Completer<int>();
+  final _out = StreamController<List<int>>();
+  final _err = StreamController<List<int>>();
+  final signals = <ProcessSignal>[];
+
+  @override
+  final int pid = 424242;
+
+  @override
+  Future<int> get exitCode => _exit.future;
+
+  @override
+  Stream<List<int>> get stdout => _out.stream;
+
+  @override
+  Stream<List<int>> get stderr => _err.stream;
+
+  @override
+  IOSink get stdin => throw UnimplementedError();
+
+  void say(String line) => _err.add(utf8.encode('$line\n'));
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    signals.add(signal);
+    exit(0);
+    return true;
+  }
+
+  void exit(int code) {
+    if (_exit.isCompleted) return;
+    unawaited(server?.close(force: true));
+    unawaited(_out.close());
+    unawaited(_err.close());
+    _exit.complete(code);
+  }
+}
+
+/// 假的启动器：按参数在指定端口起一个只会回答 `GET /` 的服务器
+class _Starter {
+  final calls = <(String, List<String>, Map<String, String>)>[];
+  final processes = <_FakeProcess>[];
+
+  /// 前几次启动直接崩溃
+  int crashes = 0;
+  int helloStatus = 200;
+
+  Future<Process> call(
+    String exe,
+    List<String> args,
+    Map<String, String> env,
+  ) async {
+    calls.add((exe, args, env));
+    if (crashes > 0) {
+      crashes--;
+      final p = _FakeProcess();
+      processes.add(p);
+      scheduleMicrotask(() {
+        p.say('Error: address already in use');
+        p.exit(1);
+      });
+      return p;
+    }
+    final addr = args[args.indexOf('--http-api-listen-addr') + 1];
+    final port = int.parse(addr.split(':').last);
+    final expected =
+        'Basic ${base64.encode(utf8.encode(env['RQBIT_HTTP_BASIC_AUTH_USERPASS']!))}';
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+    server.listen((req) async {
+      final res = req.response;
+      if (req.headers.value('authorization') != expected) {
+        res.statusCode = 401;
+      } else if (helloStatus != 200) {
+        res.statusCode = helloStatus;
+      } else {
+        res.headers.contentType = ContentType.json;
+        res.write(jsonEncode({'server': 'rqbit', 'version': '9.1.0'}));
+      }
+      await res.close();
+    });
+    final p = _FakeProcess(server: server);
+    processes.add(p);
+    return p;
+  }
+}
+
+void main() {
+  late Directory tmp;
+
+  setUp(() async {
+    tmp = await Directory.systemTemp.createTemp('magnet_engine_test');
+  });
+
+  tearDown(() async {
+    if (await tmp.exists()) await tmp.delete(recursive: true);
+  });
+
+  group('选文件', () {
+    final pack = [
+      _f(0, 'Show/Show.S01E01.1080p.mkv', 900 << 20),
+      _f(1, 'Show/Show.S01E02.1080p.mkv', 950 << 20),
+      _f(2, 'Show/Show.S01E10.1080p.mkv', 980 << 20),
+      _f(3, 'Show/Sample/show.sample.mkv', 30 << 20),
+      _f(4, 'Show/Show.S01E02.chs.ass', 80 << 10),
+      _f(5, 'Show/.pad/0', 1000, padding: true),
+    ];
+
+    test('索引给的文件大小对得上就用它，对不上按集号重新挑', () {
+      final hint = MagnetFileHint(
+        index: 1,
+        path: 'Show.S01E02.1080p.mkv',
+        size: 950 << 20,
+      );
+      expect(pickMagnetFile(pack, hint: hint, season: 1, episode: 2), 1);
+      final wrong = MagnetFileHint(index: 0, path: 'x', size: 1);
+      expect(pickMagnetFile(pack, hint: wrong, season: 1, episode: 2), 1);
+      final padding = MagnetFileHint(index: 5, path: 'x');
+      expect(pickMagnetFile(pack, hint: padding, season: 1, episode: 10), 2);
+    });
+
+    test('按集号认：S01E02、第2集、[02]、EP02，集号前缀不会误认', () {
+      expect(pickMagnetFile(pack, season: 1, episode: 2), 1);
+      expect(pickMagnetFile(pack, season: 1, episode: 1), 0);
+      expect(pickMagnetFile(pack, season: 1, episode: 3), isNull);
+      // 文件名写的是第 2 季：不算第 1 季的
+      expect(
+        pickMagnetFile(
+          [
+            _f(0, 'Show.S02E01.mkv', 1 << 30),
+            _f(1, 'Show.S02E02.mkv', 1 << 30),
+          ],
+          season: 1,
+          episode: 2,
+        ),
+        isNull,
+      );
+      for (final name in [
+        '某剧 第2集.mp4',
+        '[字幕组][某剧][02][1080P].mkv',
+        'Show EP02.mkv',
+        'Show - 02 [1080p].mkv',
+      ]) {
+        final files = [
+          _f(0, name, 1 << 30),
+          _f(1, name.replaceAll('2', '3'), 1 << 30),
+        ];
+        expect(pickMagnetFile(files, episode: 2), 0, reason: name);
+      }
+      expect(
+        pickMagnetFile([
+          _f(0, 'Show.E12.mkv', 1 << 30),
+          _f(1, 'Show.E01.mkv', 1 << 30),
+        ], episode: 1),
+        1,
+      );
+    });
+
+    test('电影挑最大的视频，排除样片；单个正片的单集资源直接用', () {
+      final movie = [
+        _f(0, 'Movie/movie-sample.mkv', 50 << 20),
+        _f(1, 'Movie/Movie.2024.2160p.mkv', 20 << 30),
+        _f(2, 'Movie/Movie.2024.nfo', 2000),
+      ];
+      expect(pickMagnetFile(movie), 1);
+      expect(
+        pickMagnetFile([
+          _f(0, 'Show.Special.mkv', 1 << 30),
+          _f(1, 'readme.txt', 10),
+        ], episode: 7),
+        0,
+      );
+    });
+
+    test('只有光盘结构时不挑', () {
+      final disc = [
+        _f(0, 'Movie/BDMV/STREAM/00001.m2ts', 30 << 30),
+        _f(1, 'Movie/BDMV/index.bdmv', 100),
+      ];
+      expect(isDiscLayout(disc), isTrue);
+      expect(isDiscLayout(pack), isFalse);
+      expect(pickMagnetFile([_f(0, 'Movie.iso', 40 << 30)]), isNull);
+      expect(isDiscLayout([_f(0, 'Movie.iso', 40 << 30)]), isTrue);
+    });
+  });
+
+  group('缓存', () {
+    Future<void> fill(String hash, int bytes, DateTime used) async {
+      final dir = Directory('${tmp.path}/$hash')..createSync();
+      final f = File('${dir.path}/video.mkv');
+      final raf = f.openSync(mode: FileMode.write)..truncateSync(bytes);
+      raf.closeSync();
+      final mark = File('${dir.path}/.streambox-used')..writeAsStringSync('x');
+      mark.setLastModifiedSync(used);
+    }
+
+    test('超过上限时先挑最久没看的，正在播的不动；只认 infohash 目录', () async {
+      final cache = MagnetCache(() async => tmp);
+      final now = DateTime.now();
+      await fill(_hash, 600, now.subtract(const Duration(days: 3)));
+      await fill(_other, 600, now.subtract(const Duration(days: 1)));
+      Directory('${tmp.path}/not-a-hash').createSync();
+      File('${tmp.path}/not-a-hash/big').writeAsBytesSync(List.filled(5000, 0));
+
+      final entries = await cache.entries();
+      expect(entries.map((e) => e.infoHash).toSet(), {_hash, _other});
+      expect(await cache.size(), greaterThanOrEqualTo(1200));
+      expect(await cache.overflow(limitBytes: 5000), isEmpty);
+      expect(await cache.overflow(limitBytes: 1000), [_hash]);
+      expect(await cache.overflow(limitBytes: 1000, keep: {_hash}), [_other]);
+      expect(await cache.overflow(limitBytes: 0), [_hash, _other]);
+
+      await cache.remove(_hash);
+      expect(Directory('${tmp.path}/$_hash').existsSync(), isFalse);
+      await cache.remove('../not-a-hash');
+      expect(Directory('${tmp.path}/not-a-hash').existsSync(), isTrue);
+    });
+
+    test('种子文件存下来，下次直接用', () async {
+      final cache = MagnetCache(() async => Directory('${tmp.path}/root'));
+      expect(await cache.torrentFile(_hash), isNull);
+      await cache.saveTorrentFile(_hash, Uint8List.fromList([1, 2, 3]));
+      expect(await cache.torrentFile(_hash), [1, 2, 3]);
+      final before = DateTime.now().subtract(const Duration(seconds: 2));
+      await cache.touch(_hash);
+      final used = (await cache.entries()).single.used;
+      expect(used.isAfter(before), isTrue);
+    });
+  });
+
+  group('rqbit 接口', () {
+    late _FakeRqbit rq;
+    late RqbitClient client;
+
+    setUp(() async {
+      rq = await _FakeRqbit.start();
+      client = RqbitClient(rq.endpoint);
+    });
+    tearDown(() => rq.close());
+
+    test('添加磁力：认证、查询参数、文件列表和节点', () async {
+      final t = await client.add(
+        magnet: 'magnet:?xt=urn:btih:$_hash',
+        outputFolder: '/tmp/a b',
+        onlyFile: 1,
+        initialPeers: const ['1.1.1.1:1'],
+        timeout: const Duration(seconds: 5),
+      );
+      expect(t.infoHash, _hash);
+      expect(t.files.map((f) => f.path), [
+        'Show/Show.S01E01.1080p.mkv',
+        'Show/Show.S01E02.1080p.mkv',
+      ]);
+      expect(t.files[1].index, 1);
+      expect(t.seenPeers, hasLength(2));
+      final r = rq.adds.single;
+      expect(r.auth, rq.endpoint.authorization);
+      expect(utf8.decode(r.body), 'magnet:?xt=urn:btih:$_hash');
+      expect(r.query, {
+        'overwrite': 'true',
+        'output_folder': '/tmp/a b',
+        'only_files': '1',
+        'initial_peers': '1.1.1.1:1',
+      });
+    });
+
+    test('添加种子文件内容', () async {
+      await client.add(
+        torrent: Uint8List.fromList([100, 101]),
+        listOnly: true,
+        timeout: const Duration(seconds: 5),
+      );
+      final r = rq.adds.single;
+      expect(r.body, [100, 101]);
+      expect(r.type, 'application/x-bittorrent');
+      expect(r.query['list_only'], 'true');
+    });
+
+    test('下载情况：速度单位是 MiB/s，暂停时没有 live', () async {
+      final s = await client.stats(_hash);
+      expect(s.state, 'live');
+      expect(s.livePeers, 12);
+      expect(s.seenPeers, 80);
+      expect(s.downloadSpeed, 2.5 * 1024 * 1024);
+      expect(s.fileBytes(1), 250);
+      expect(s.fileBytes(9), 0);
+      rq.state = 'paused';
+      final p = await client.stats(_hash);
+      expect(p.livePeers, isNull);
+      expect(p.downloadSpeed, isNull);
+    });
+
+    test('已经暂停 / 已经在下载 / 没有这个种子都不算错', () async {
+      await client.start(_hash);
+      await client.pause(_hash);
+      await client.pause(_hash);
+      await client.forget(_other);
+      await client.delete(_other);
+      expect(rq.named('pause'), hasLength(2));
+    });
+
+    test('错误：rqbit 的说明、404、认证不对、超时', () async {
+      rq.addStatus = 400;
+      await expectLater(
+        client.add(magnet: 'x', timeout: const Duration(seconds: 5)),
+        throwsA(
+          isA<RqbitException>()
+              .having((e) => e.status, 'status', 400)
+              .having((e) => e.message, 'message', contains('decoding')),
+        ),
+      );
+      await expectLater(
+        client.stats(_other),
+        throwsA(isA<RqbitException>().having((e) => e.notFound, 'nf', true)),
+      );
+      final wrong = RqbitClient(
+        RqbitEndpoint(
+          base: rq.endpoint.base,
+          authorization: _auth('streambox', 'nope'),
+        ),
+      );
+      await expectLater(
+        wrong.hello(),
+        throwsA(isA<RqbitException>().having((e) => e.status, 's', 401)),
+      );
+      rq
+        ..addStatus = 200
+        ..addDelay = const Duration(seconds: 2);
+      await expectLater(
+        client.add(magnet: 'x', timeout: const Duration(milliseconds: 200)),
+        throwsA(isA<RqbitException>().having((e) => e.timeout, 't', true)),
+      );
+    });
+
+    test('中转带上认证读流，播放器只看到本机令牌地址', () async {
+      final media = client.streamUri(_hash, 1);
+      expect(media.path, '/torrents/$_hash/stream/1');
+      final relay = await PrivateRelay.start(rq.endpoint.base, media, {
+        'authorization': rq.endpoint.authorization,
+      });
+      addTearDown(relay.close);
+      expect(relay.uri.userInfo, isEmpty);
+      expect(relay.uri.toString(), isNot(contains('torrents')));
+      final http = HttpClient();
+      addTearDown(http.close);
+      final req = await http.getUrl(relay.uri);
+      req.headers.set('range', 'bytes=0-3');
+      final res = await req.close();
+      final body = await res.fold<List<int>>([], (a, b) => a..addAll(b));
+      expect(res.statusCode, 206);
+      expect(utf8.decode(body), 'abcd');
+      final hit = rq.named('1').single;
+      expect(hit.auth, rq.endpoint.authorization);
+    });
+  });
+
+  group('rqbit 子进程', () {
+    RqbitProcess make(_Starter starter, {bool found = true}) => RqbitProcess(
+      downloads: () async => Directory('${tmp.path}/downloads'),
+      state: () async => Directory('${tmp.path}/state'),
+      locate: () => found ? File('${tmp.path}/rqbit') : null,
+      start: starter.call,
+      supported: true,
+      readyTimeout: const Duration(seconds: 2),
+    );
+
+    test('随机端口和口令只经环境变量传，准备好后返回地址，并发启动只起一个', () async {
+      final starter = _Starter();
+      final engine = make(starter);
+      expect(engine.available, isTrue);
+      final (a, b) = await (
+        engine.ensureStarted(),
+        engine.ensureStarted(),
+      ).wait;
+      expect(identical(a, b), isTrue);
+      expect(starter.calls, hasLength(1));
+      expect(engine.running, isTrue);
+      final (exe, args, env) = starter.calls.single;
+      expect(exe, '${tmp.path}/rqbit');
+      expect(args.join(' '), contains('--http-api-listen-addr 127.0.0.1:'));
+      expect(
+        args,
+        containsAll(['--disable-upnp-port-forward', '--disable-lsd']),
+      );
+      expect(args.sublist(args.length - 4), [
+        'server',
+        'start',
+        '--disable-persistence',
+        '${tmp.path}/downloads',
+      ]);
+      expect(
+        args.join(' '),
+        isNot(contains(env['RQBIT_HTTP_BASIC_AUTH_USERPASS']!.split(':').last)),
+      );
+      expect(env['RQBIT_HTTP_BASIC_AUTH_USERPASS'], startsWith('streambox:'));
+      expect(a.base.host, '127.0.0.1');
+      expect(Directory('${tmp.path}/downloads').existsSync(), isTrue);
+      if (Platform.isMacOS) {
+        final pid = jsonDecode(
+          File('${tmp.path}/state/rqbit.pid').readAsStringSync(),
+        );
+        expect(pid['pid'], 424242);
+      }
+
+      expect(identical(await engine.ensureStarted(), a), isTrue);
+      await engine.shutdown();
+      expect(engine.running, isFalse);
+      expect(starter.processes.single.signals, [ProcessSignal.sigterm]);
+      expect(File('${tmp.path}/state/rqbit.pid').existsSync(), isFalse);
+
+      // 关掉后再用：重新启动，换一个口令
+      final c = await engine.ensureStarted();
+      expect(c.authorization, isNot(a.authorization));
+      await engine.shutdown();
+    });
+
+    test('启动时崩溃换端口重试，三次都崩溃时报错带最后一行输出', () async {
+      final starter = _Starter()..crashes = 2;
+      final engine = make(starter);
+      await engine.ensureStarted();
+      expect(starter.calls, hasLength(3));
+      await engine.shutdown();
+
+      final always = _Starter()..crashes = 3;
+      await expectLater(
+        make(always).ensureStarted(),
+        throwsA(
+          isA<MagnetEngineException>()
+              .having((e) => e.kind, 'kind', MagnetEngineError.crashed)
+              .having(
+                (e) => e.message,
+                'msg',
+                contains('address already in use'),
+              ),
+        ),
+      );
+    });
+
+    test('半路退出后标记为没在运行，下次重新启动', () async {
+      final starter = _Starter();
+      final engine = make(starter);
+      await engine.ensureStarted();
+      starter.processes.single.exit(9);
+      await pumpEventQueue();
+      expect(engine.running, isFalse);
+      await engine.ensureStarted();
+      expect(starter.calls, hasLength(2));
+      await engine.shutdown();
+    });
+
+    test('一直没准备好：结束进程并报错；没有程序、平台不支持时说明原因', () async {
+      final starter = _Starter()..helloStatus = 503;
+      await expectLater(
+        make(starter).ensureStarted(),
+        throwsA(
+          isA<MagnetEngineException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetEngineError.notReady,
+          ),
+        ),
+      );
+      expect(starter.processes.single.signals, [ProcessSignal.sigkill]);
+
+      final missing = make(_Starter(), found: false);
+      expect(missing.available, isFalse);
+      await expectLater(
+        missing.ensureStarted(),
+        throwsA(
+          isA<MagnetEngineException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetEngineError.missing,
+          ),
+        ),
+      );
+      final unsupported = RqbitProcess(
+        downloads: () async => tmp,
+        state: () async => tmp,
+        locate: () => File('${tmp.path}/rqbit'),
+        supported: false,
+      );
+      expect(unsupported.available, isFalse);
+      await expectLater(
+        unsupported.ensureStarted(),
+        throwsA(
+          isA<MagnetEngineException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetEngineError.unsupported,
+          ),
+        ),
+      );
+    });
+
+    test('macOS：上次留下的 pid 文件问不通时只删文件', () async {
+      if (!Platform.isMacOS) return;
+      final dir = Directory('${tmp.path}/state')..createSync();
+      final pidFile = File('${dir.path}/rqbit.pid')
+        ..writeAsStringSync(
+          jsonEncode({
+            'pid': 999999,
+            'base': 'http://127.0.0.1:1/',
+            'auth': 'Basic x',
+          }),
+        );
+      final engine = make(_Starter());
+      await engine.ensureStarted();
+      final pid = jsonDecode(pidFile.readAsStringSync());
+      expect(pid['pid'], 424242);
+      await engine.shutdown();
+    });
+  });
+
+  group('边下边播服务', () {
+    late _FakeRqbit rq;
+    late _FakeEngine engine;
+    late MagnetCache cache;
+    late int limit;
+
+    MagnetStreamService make({
+      Duration metadataTimeout = const Duration(seconds: 5),
+      Duration idleShutdown = const Duration(minutes: 10),
+    }) {
+      final s = MagnetStreamService(
+        engine: engine,
+        cache: cache,
+        cacheLimit: () => limit,
+        metadataTimeout: metadataTimeout,
+        idleShutdown: idleShutdown,
+      );
+      addTearDown(s.dispose);
+      return s;
+    }
+
+    MagnetSource source({
+      MagnetFileHint? file,
+      bool disc = false,
+    }) => MagnetSource(
+      infoHash: _hash,
+      magnet:
+          'magnet:?xt=urn:btih:$_hash&dn=Show&tr=udp%3A%2F%2F192.168.1.2%3A80',
+      title: 'Show S01',
+      file: file,
+      disc: disc,
+    );
+
+    setUp(() async {
+      rq = await _FakeRqbit.start();
+      engine = _FakeEngine(rq.endpoint);
+      cache = MagnetCache(() async => Directory('${tmp.path}/downloads'));
+      limit = 10 * _gib;
+    });
+    tearDown(() => rq.close());
+
+    test('索引给了文件：直接添加只下这个文件，存下种子文件', () async {
+      final service = make();
+      final stages = <MagnetPrepareStage>[];
+      final stream = await service.prepare(
+        source(
+          file: const MagnetFileHint(
+            index: 1,
+            path: 'Show.S01E02.1080p.mkv',
+            size: 1000,
+          ),
+        ),
+        season: 1,
+        episode: 2,
+        onStage: stages.add,
+      );
+      expect(stages, [MagnetPrepareStage.engine, MagnetPrepareStage.metadata]);
+      expect(stream.fileIndex, 1);
+      expect(stream.fileLength, 1000);
+      expect(stream.media.path, '/torrents/$_hash/stream/1');
+      expect(stream.headers, {'authorization': rq.endpoint.authorization});
+      final add = rq.adds.single;
+      expect(add.query['only_files'], '1');
+      expect(add.query['output_folder'], '${tmp.path}/downloads/$_hash');
+      // 局域网 tracker 去掉了
+      expect(utf8.decode(add.body), isNot(contains('192.168')));
+      expect(
+        jsonDecode(utf8.decode(rq.named('update_only_files').single.body)),
+        {
+          'only_files': [1],
+        },
+      );
+      expect(rq.named('start'), hasLength(1));
+      expect(service.active, {_hash});
+      await pumpEventQueue();
+      expect(await cache.torrentFile(_hash), rq.metadata);
+    });
+
+    test('没给文件：先只取列表挑好集再添加，带上找到的节点；下次用缓存的种子文件', () async {
+      final service = make();
+      final stream = await service.prepare(source(), season: 1, episode: 1);
+      expect(stream.fileIndex, 0);
+      final [list, add] = rq.adds.toList();
+      expect(list.query['list_only'], 'true');
+      expect(list.query.containsKey('output_folder'), isFalse);
+      expect(add.query['only_files'], '0');
+      expect(add.query['initial_peers'], '1.2.3.4:6881,5.6.7.8:51413');
+      await pumpEventQueue();
+      await service.release(stream);
+      expect(rq.named('pause'), hasLength(1));
+
+      rq.requests.clear();
+      final again = await service.prepare(source(), season: 1, episode: 2);
+      expect(again.fileIndex, 1);
+      for (final r in rq.adds) {
+        expect(r.body, rq.metadata);
+        expect(r.type, 'application/x-bittorrent');
+      }
+      // 之前暂停了：要继续下载
+      expect(rq.state, 'live');
+      expect(rq.named('metadata'), isEmpty);
+    });
+
+    test('种子里没有这一集、原盘、链接无效：不添加，说明原因', () async {
+      final service = make();
+      await expectLater(
+        service.prepare(source(), season: 1, episode: 5),
+        throwsA(
+          isA<MagnetPrepareException>()
+              .having((e) => e.kind, 'kind', MagnetPrepareFailure.noFile)
+              .having((e) => e.message, 'msg', contains('第 5 集')),
+        ),
+      );
+      expect(rq.adds.single.query['list_only'], 'true');
+      await expectLater(
+        service.prepare(source(disc: true)),
+        throwsA(
+          isA<MagnetPrepareException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetPrepareFailure.disc,
+          ),
+        ),
+      );
+      await expectLater(
+        service.prepare(
+          const MagnetSource(infoHash: _hash, magnet: 'http://x', title: 'x'),
+        ),
+        throwsA(
+          isA<MagnetPrepareException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetPrepareFailure.badLink,
+          ),
+        ),
+      );
+      rq.files = [
+        {
+          'name': '00001.m2ts',
+          'components': ['M', 'BDMV', 'STREAM', '00001.m2ts'],
+          'length': 5,
+        },
+      ];
+      await expectLater(
+        service.prepare(source()),
+        throwsA(
+          isA<MagnetPrepareException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetPrepareFailure.disc,
+          ),
+        ),
+      );
+      expect(service.active, isEmpty);
+    });
+
+    test('取不到元数据、rqbit 报错、引擎起不来：分开报', () async {
+      rq.addDelay = const Duration(seconds: 2);
+      final service = make(metadataTimeout: const Duration(milliseconds: 200));
+      final hinted = source(
+        file: const MagnetFileHint(index: 1, path: 'x', size: 1000),
+      );
+      await expectLater(
+        service.prepare(hinted, season: 1, episode: 2),
+        throwsA(
+          isA<MagnetPrepareException>()
+              .having((e) => e.kind, 'kind', MagnetPrepareFailure.noMetadata)
+              .having((e) => e.message, 'msg', contains('元数据')),
+        ),
+      );
+      // 已经交给 rqbit 的要停下
+      await pumpEventQueue();
+      expect(rq.named('pause'), hasLength(1));
+
+      rq
+        ..addDelay = Duration.zero
+        ..addStatus = 400;
+      await expectLater(
+        service.prepare(source()),
+        throwsA(
+          isA<MagnetPrepareException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetPrepareFailure.rejected,
+          ),
+        ),
+      );
+      engine.error = const MagnetEngineException(
+        MagnetEngineError.missing,
+        '这个安装包缺少磁力播放组件',
+      );
+      await expectLater(
+        service.prepare(source()),
+        throwsA(
+          isA<MagnetPrepareException>()
+              .having((e) => e.kind, 'kind', MagnetPrepareFailure.engine)
+              .having((e) => e.message, 'msg', contains('缺少')),
+        ),
+      );
+    });
+
+    test('取消：抛出取消，已经交给 rqbit 的停下来', () async {
+      rq.addDelay = const Duration(milliseconds: 500);
+      final service = make();
+      final cancel = CancelToken();
+      final future = service.prepare(
+        source(file: const MagnetFileHint(index: 0, path: 'x')),
+        season: 1,
+        episode: 1,
+        cancel: cancel,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      cancel.cancel();
+      await expectLater(
+        future,
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.type,
+            'type',
+            DioExceptionType.cancel,
+          ),
+        ),
+      );
+      await pumpEventQueue();
+      expect(rq.named('pause'), hasLength(1));
+      expect(service.active, isEmpty);
+    });
+
+    test('放手：暂停、淘汰超限的旧缓存；都不播了过一会儿关掉引擎', () async {
+      final service = make(idleShutdown: const Duration(milliseconds: 100));
+      final old = Directory('${tmp.path}/downloads/$_other')
+        ..createSync(recursive: true);
+      File('${old.path}/v.mkv').writeAsBytesSync(List.filled(4000, 1));
+      File('${old.path}/.streambox-used')
+        ..writeAsStringSync('x')
+        ..setLastModifiedSync(DateTime(2020));
+
+      final a = await service.prepare(source(), season: 1, episode: 1);
+      final b = await service.prepare(source(), season: 1, episode: 2);
+      limit = 1000;
+      await service.release(a);
+      // 另一集还在播：不暂停，正在播的不删
+      expect(rq.named('pause'), isEmpty);
+      expect(old.existsSync(), isFalse);
+      expect(Directory('${tmp.path}/downloads/$_hash').existsSync(), isTrue);
+      expect(await service.clearCache(), isFalse);
+
+      await service.release(b);
+      expect(rq.named('pause'), hasLength(1));
+      expect(engine.shutdowns, 0);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(engine.shutdowns, 1);
+
+      expect(await service.clearCache(), isTrue);
+      expect(await cache.entries(), isEmpty);
+    });
+
+    test('又开始播时取消关引擎', () async {
+      final service = make(idleShutdown: const Duration(milliseconds: 100));
+      final a = await service.prepare(source(), season: 1, episode: 1);
+      await service.release(a);
+      final b = await service.prepare(source(), season: 1, episode: 1);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(engine.shutdowns, 0);
+      await service.release(b);
+    });
+  });
+}
