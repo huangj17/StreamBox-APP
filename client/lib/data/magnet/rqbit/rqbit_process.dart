@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'rqbit_client.dart';
+import 'rqbit_trackers.dart';
 
 /// 磁力引擎为什么用不了
 enum MagnetEngineError {
@@ -84,7 +85,10 @@ Future<Process> _startProcess(
 ///
 /// - 只听 127.0.0.1 的随机端口，随机 Basic 认证（只经环境变量传给它）。
 /// - 不做会话持久化（App 自己管缓存目录，再添加时 rqbit 会校验已下载的部分），
-///   不做 UPnP 端口映射和局域网广播，上传限速 1 MB/s。
+///   不做局域网广播，上传限速 1 MB/s。
+/// - 起播快一些：在路由器上用 UPnP 映射节点端口（内网里的节点也能连进来，
+///   引擎关掉时撤掉），每个种子都多问一组公共 tracker（[rqbitPublicTrackers]，
+///   写在 state 目录的 `trackers.txt`，写不了就不带）。
 /// - stdout / stderr 一直读着（不读满了会卡住 rqbit），只留最后 50 行用来报错。
 /// - macOS：上次 App 崩溃留下的 rqbit 用 pid 文件里的凭据确认是自己的再结束；
 ///   Windows：启动后交给 runner 放进 Job Object，App 退出时系统一起结束它。
@@ -197,11 +201,21 @@ class RqbitProcess implements MagnetEngine {
     if (Platform.isMacOS) await _reapStale(pidFile);
     final out = await downloads();
     await out.create(recursive: true);
+    final trackers = File('${dir.path}${Platform.pathSeparator}trackers.txt');
+    final withTrackers = await _writeQuietly(
+      trackers,
+      '${rqbitPublicTrackers.join('\n')}\n',
+    );
 
     MagnetEngineException? last;
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
-        return await _spawn(bin, out, pidFile);
+        return await _spawn(
+          bin,
+          out,
+          pidFile,
+          trackers: withTrackers ? trackers : null,
+        );
       } on MagnetEngineException catch (e) {
         // 端口刚好被别人占了之类：换个端口再试
         last = e;
@@ -211,7 +225,12 @@ class RqbitProcess implements MagnetEngine {
     throw last!;
   }
 
-  Future<RqbitEndpoint> _spawn(File bin, Directory out, File pidFile) async {
+  Future<RqbitEndpoint> _spawn(
+    File bin,
+    Directory out,
+    File pidFile, {
+    File? trackers,
+  }) async {
     final api = await _freePort();
     final peer = await _freePort();
     final random = Random.secure();
@@ -231,8 +250,8 @@ class RqbitProcess implements MagnetEngine {
       '127.0.0.1:$api',
       '--listen-port',
       '$peer',
-      '--disable-upnp-port-forward',
       '--disable-lsd',
+      if (trackers != null) ...['--trackers-filename', trackers.path],
       '--ratelimit-upload',
       '$uploadLimit',
       'server',
@@ -406,9 +425,12 @@ class RqbitProcess implements MagnetEngine {
     } catch (_) {}
   }
 
-  static Future<void> _writeQuietly(File f, String text) async {
+  static Future<bool> _writeQuietly(File f, String text) async {
     try {
       await f.writeAsString(text, flush: true);
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 }
