@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -53,13 +54,20 @@ final magnetPlayerEngineFactoryProvider = Provider(
 /// 起播和播放中的几个时限（测试里缩短）。都按秒计，跟着播放器每秒一次的
 /// 检查走。
 class MagnetPlayerTimeouts {
-  const MagnetPlayerTimeouts({this.noPeers = 45, this.firstFrame = 150});
+  const MagnetPlayerTimeouts({
+    this.noPeers = 45,
+    this.firstFrame = 150,
+    this.stallHint = 30,
+  });
 
   /// 取到元数据后这么久一个节点都没连上：这条资源没人做种
   final int noPeers;
 
   /// 起播前这么久没有下载到新数据
   final int firstFrame;
+
+  /// 播放中连续缓冲这么久：提示可以换资源
+  final int stallHint;
 }
 
 /// 这一次尝试（一条资源、一集）
@@ -72,6 +80,12 @@ class _Session {
   final cancel = CancelToken();
   final listeners = <StreamSubscription<dynamic>>[];
   final mediaReady = Completer<void>();
+
+  /// 从开始这次尝试算起（起播用了多久，回传给索引）
+  final clock = Stopwatch()..start();
+
+  /// 这次尝试已经回传过的结果（同一个结果只报一次）
+  final reported = <MagnetOutcome>{};
   MagnetStream? stream;
   MagnetRelay? relay;
   VideoEngine? engine;
@@ -82,6 +96,9 @@ class _Session {
   /// 打开以来、准备好流以来、上次下载到新数据以来各过了几秒
   int age = 0, sincePrepared = 0, sinceGrowth = 0;
   int downloaded = 0;
+
+  /// 播放中连续缓冲了几秒（卡住提示）
+  int stalledFor = 0;
 
   Duration position = Duration.zero, duration = Duration.zero;
   Duration? seekAnchor;
@@ -188,6 +205,16 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   bool _sourcesLoaded = false;
   int _current = 0;
 
+  /// 这一集试过、不行的资源 → 简短原因（换资源面板里显示）
+  final _failed = <String, String>{};
+
+  /// 这一轮自动试到第几条（用户自己点的从 1 开始；资源不行时自动换下一条，
+  /// 最多试 [_maxTries] 条）
+  int _tries = 1;
+  static const _maxTries = 3;
+  String? _appVersion;
+  late final MagnetIndexApi? _api;
+
   // 倍速、音量跟着播放器走，换集后保留
   double _speed = 1, _volume = 1;
 
@@ -213,6 +240,12 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     _showing.add(this);
     _service = ref.read(magnetStreamServiceProvider);
     _progress = ref.read(magnetProgressStoreProvider);
+    _api = ref.read(magnetIndexApiProvider);
+    unawaited(
+      ref
+          .read(magnetAppVersionProvider.future)
+          .then((v) => _appVersion = v, onError: (_) => null),
+    );
     WidgetsBinding.instance.addObserver(this);
     _awake(true);
     unawaited(_open());
@@ -223,13 +256,15 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     unawaited(PlatformService.setKeepScreenOn(on));
   }
 
+  /// 下一帧把焦点给 [node]；它这一帧没有显示出来（比如还在打开时没有按钮），
+  /// 焦点放在根上，按键（返回、菜单键换资源）照样由播放器处理
   void _focusAfter(FocusNode node, int generation) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted &&
-          !_exiting &&
-          generation == _generation &&
-          node.context?.mounted == true) {
+      if (!mounted || _exiting || generation != _generation) return;
+      if (node.context?.mounted == true) {
         node.requestFocus();
+      } else if (!_root.hasFocus) {
+        _root.requestFocus();
       }
     });
   }
@@ -252,8 +287,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     final s = _session;
     _session = null;
     if (s != null) {
-      if (s.started) unawaited(_saveProgress(s));
-      _finished = s.finish(_service);
+      // 先记下进度再收尾：换资源时新的那条从这里接着播
+      _finished = (s.started ? _saveProgress(s) : Future<void>.value()).then(
+        (_) => s.finish(_service),
+      );
     }
     return _finished;
   }
@@ -263,7 +300,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   /// 这一集的资源：挑好的那条（只对详情页点的那一集）、上次播的那条排在前面
   Future<List<MagnetSource>> _loadSources(int? episode) async {
-    final api = ref.read(magnetIndexApiProvider);
+    final api = _api;
     if (api == null) {
       throw const MagnetIndexException('磁力播放没有启用');
     }
@@ -286,7 +323,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     return out;
   }
 
-  Future<void> _open() async {
+  /// 打开（重新打开）正在选中的这一集、这一条资源。[fallback]：上一条不行，
+  /// 自动换到这一条
+  Future<void> _open({bool fallback = false}) async {
+    _tries = fallback ? _tries + 1 : 1;
     final previous = _retire();
     final generation = _generation;
     bool current() =>
@@ -311,6 +351,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         _sourcesFor = episode;
         _sourcesLoaded = true;
         _current = 0;
+        _failed.clear();
       } on MagnetIndexException catch (e) {
         if (current()) _fail('取不到资源列表：${e.message}');
         return;
@@ -397,7 +438,16 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       s.position = target;
       startup.arm(target);
     } on MagnetPrepareException catch (e) {
-      if (current()) _fail(e.message);
+      if (!current()) return;
+      final (short, outcome) = switch (e.kind) {
+        MagnetPrepareFailure.noMetadata => ('没取到元数据', MagnetOutcome.noMetadata),
+        MagnetPrepareFailure.noFile => ('没有这一集的文件', null),
+        MagnetPrepareFailure.disc => ('是光盘原盘', null),
+        MagnetPrepareFailure.badLink => ('链接无效', null),
+        MagnetPrepareFailure.rejected => ('引擎处理不了', null),
+        MagnetPrepareFailure.engine => ('', null),
+      };
+      _fail(e.message, short: short.isEmpty ? null : short, outcome: outcome);
     } on DioException catch (e) {
       if (e.type == DioExceptionType.cancel) return;
       if (current()) _fail('磁力引擎出错');
@@ -418,8 +468,24 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         mounted && !_exiting && _foreground && generation == _generation;
     s.listeners.addAll([
       engine.errorStream.listen((_) {
-        if (_session == s) _fail(_decodeError);
+        if (_session == s) {
+          _fail(
+            _decodeError,
+            short: '解码失败',
+            outcome: MagnetOutcome.decodeError,
+          );
+        }
       }),
+      if (engine case final AudioPresence presence)
+        presence.audioPresenceStream.listen((has) {
+          if (has || _session != s || !current()) return;
+          _report(s, MagnetOutcome.noAudio);
+          SbToast.show(
+            _sources.length > 1 ? '这条资源没有声音，可以按菜单键换资源' : '这条资源没有声音',
+            icon: Icons.volume_off_rounded,
+            tone: SbTone.warn,
+          );
+        }),
       engine.durationStream.listen((d) {
         if (!current() || d <= Duration.zero) return;
         if (!s.mediaReady.isCompleted) s.mediaReady.complete();
@@ -474,6 +540,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   void _onStarted(_Session s, int generation) {
     s.started = true;
     _replayFromStart = false;
+    _failed.remove(s.source.infoHash);
+    _report(s, MagnetOutcome.started);
     _save = Timer.periodic(const Duration(seconds: 10), (_) {
       if (s == _session && !s.paused) unawaited(_saveProgress(s));
     });
@@ -514,12 +582,32 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       final t = widget.timeouts;
       final peers = s.stats?.livePeers ?? 0;
       if (peers == 0 && s.downloaded == 0 && s.sincePrepared >= t.noPeers) {
-        _fail('等了 ${t.noPeers} 秒一个节点都没有连上：这条资源可能没人做种了');
+        _fail(
+          '等了 ${t.noPeers} 秒一个节点都没有连上：这条资源可能没人做种了',
+          short: '连不上节点',
+          outcome: MagnetOutcome.stalled,
+        );
         return;
       }
       if (s.sinceGrowth >= t.firstFrame) {
-        _fail('下载停住了：${t.firstFrame} 秒没有新的数据');
+        _fail(
+          '下载停住了：${t.firstFrame} 秒没有新的数据',
+          short: '下载停住了',
+          outcome: MagnetOutcome.stalled,
+        );
         return;
+      }
+    }
+    if (s.started) {
+      // 播放中卡住：只提示，不自动换（换了要从头等元数据）
+      s.stalledFor = _buffering && !s.paused ? s.stalledFor + 1 : 0;
+      if (s.stalledFor == widget.timeouts.stallHint) {
+        _report(s, MagnetOutcome.stalled);
+        SbToast.show(
+          _sources.length > 1 ? '下载太慢，卡住了：可以按菜单键换资源' : '下载太慢，卡住了',
+          icon: Icons.hourglass_bottom_rounded,
+          tone: SbTone.warn,
+        );
       }
     }
     if (!s.started || _controls) setState(() {});
@@ -635,11 +723,76 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     unawaited(_open());
   }
 
-  void _fail(String message) {
+  /// 这次尝试不行。资源本身的问题（[short] 不为空：没元数据、没节点、
+  /// 停住、解码失败……）起播前自动换一条没试过的，一轮最多试 [_maxTries] 条；
+  /// 引擎、索引、中转出错直接停在错误页。
+  void _fail(String message, {String? short, MagnetOutcome? outcome}) {
+    final s = _session;
+    if (s != null) {
+      if (outcome != null) _report(s, outcome);
+      if (short != null) _failed[s.source.infoHash] = short;
+    }
     _closeLayers();
+    if (short != null && s != null && !s.started && _tries < _maxTries) {
+      final next = _nextUntried();
+      if (next != null) {
+        SbToast.show(
+          '这条资源$short，换下一条试试',
+          icon: Icons.swap_horiz_rounded,
+          tone: SbTone.neutral,
+        );
+        _current = next;
+        unawaited(_open(fallback: true));
+        return;
+      }
+    }
     unawaited(_retire());
     setState(() => _error = message);
     _focusAfter(_retry, _generation);
+  }
+
+  /// 下一条还没试过的资源
+  int? _nextUntried() {
+    for (var i = 0; i < _sources.length; i++) {
+      if (i != _current && !_failed.containsKey(_sources[i].infoHash)) {
+        return i;
+      }
+    }
+    return null;
+  }
+
+  /// 换到第 [i] 条资源（换资源面板里选的）：在播的从当前位置接着播
+  void _chooseSource(int i) {
+    if (_exiting || !_foreground || i < 0 || i >= _sources.length) return;
+    final s = _session;
+    if (i == _current && s != null && _error == null && !_ended) return;
+    _current = i;
+    _ended = false;
+    unawaited(_open());
+  }
+
+  static String get _platform =>
+      defaultTargetPlatform == TargetPlatform.windows ? 'windows' : 'macos';
+
+  /// 告诉索引这条资源能不能播（帮它给资源排序）。同一次尝试同一个结果只报
+  /// 一次，失败不影响播放。
+  void _report(_Session s, MagnetOutcome outcome) {
+    final api = _api;
+    if (api == null || !s.reported.add(outcome)) return;
+    unawaited(
+      api.report(
+        MagnetPlaybackReport(
+          infoHash: s.source.infoHash,
+          outcome: outcome,
+          platform: _platform,
+          fileIndex: s.stream?.fileIndex,
+          startupMs: outcome == MagnetOutcome.started
+              ? s.clock.elapsedMilliseconds
+              : null,
+          appVersion: _appVersion,
+        ),
+      ),
+    );
   }
 
   Duration _bounded(_Session s, Duration target) => target.isNegative
@@ -669,7 +822,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         });
       }
     } catch (_) {
-      if (_session == s) _fail(_decodeError);
+      if (_session == s) {
+        _fail(_decodeError, short: '解码失败', outcome: MagnetOutcome.decodeError);
+      }
     } finally {
       s.seeking = false;
     }
@@ -701,7 +856,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           await s.engine!.play();
         }
       } catch (_) {
-        if (s == _session) _fail(_decodeError);
+        if (s == _session) {
+          _fail(
+            _decodeError,
+            short: '解码失败',
+            outcome: MagnetOutcome.decodeError,
+          );
+        }
       }
     });
   }
@@ -742,7 +903,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   void _scheduleHide() {
     _hide?.cancel();
-    if (_controls && _layers == 0 && _session?.paused == false) {
+    final s = _session;
+    if (_controls && _layers == 0 && s != null && s.started && !s.paused) {
       _hide = Timer(const Duration(seconds: 5), _hideControls);
     }
   }
@@ -797,6 +959,15 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       return KeyEventResult.handled;
     }
     final s = _session;
+    if (SbKeys.isMenu(key) &&
+        (s == null || !s.started) &&
+        !_exiting &&
+        !_ended &&
+        _sources.length > 1) {
+      // 还在打开或者出错了：菜单键直接换资源
+      if (down) unawaited(_openSources());
+      return KeyEventResult.handled;
+    }
     if (s == null || !s.started || _exiting) return KeyEventResult.ignored;
     if (SbKeys.isMenu(key)) {
       if (down) _openSettings();
@@ -934,6 +1105,12 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                                 icon: Icons.refresh_rounded,
                                 focusNode: _retry,
                                 onPressed: _open,
+                              ),
+                            if (!_ended && !_exiting && _sources.length > 1)
+                              SbStateAction(
+                                label: '换资源',
+                                icon: Icons.swap_horiz_rounded,
+                                onPressed: _openSources,
                               ),
                             if (!_exiting)
                               SbStateAction(

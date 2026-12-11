@@ -263,6 +263,11 @@ class SbStateView extends StatelessWidget {
                 children: [
                   for (var i = 0; i < actions.length; i++)
                     SbButton(
+                      // 按钮会随状态增减：带焦点节点的按节点认，前面插进按钮时
+                      // 不会把有焦点的那个换掉（焦点丢到页面外）
+                      key: actions[i].focusNode == null
+                          ? null
+                          : ObjectKey(actions[i].focusNode),
                       label: actions[i].label,
                       icon: actions[i].icon,
                       primary: i == 0,

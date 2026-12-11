@@ -136,16 +136,16 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
 
   // ───────────────────────── 抽屉 ─────────────────────────
 
-  Future<void> _openDrawer(WidgetBuilder builder) async {
+  /// [always]：还在打开、出错时也能开（换资源）
+  Future<void> _openDrawer(WidgetBuilder builder, {bool always = false}) async {
     final s = _session;
-    if (s == null || !s.started || _exiting || _ended || _error != null) {
-      return;
-    }
+    final playing = s != null && s.started && _error == null;
+    if (_exiting || _ended || !(playing || always)) return;
     final origin = _layers == 0 ? FocusManager.instance.primaryFocus : null;
     _hide?.cancel();
     _redraw(() {
       _layers++;
-      _controls = true;
+      if (playing) _controls = true;
     });
     try {
       await showSbDrawer<void>(
@@ -244,6 +244,14 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
               '第 $_episode 集',
               _openEpisodes,
             ),
+          if (_sources.length > 1)
+            row(
+              'sources',
+              Icons.swap_horiz_rounded,
+              '换资源',
+              magnetSourceTitle(_sources[_current]),
+              _openSources,
+            ),
           row(
             'speed',
             Icons.speed_rounded,
@@ -308,6 +316,46 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
       );
     });
   }
+
+  /// 换资源：这一集的每条资源，标出正在播的、试过不行的
+  Future<void> _openSources() => _openDrawer((ctx) {
+    final s = _session;
+    String status(int i, MagnetSource src) {
+      if (i == _current && _error == null && s != null) {
+        return s.started ? '正在播放' : '正在打开';
+      }
+      final failed = _failed[src.infoHash];
+      if (failed != null) return '不行：$failed';
+      return i == _current ? '刚才试的' : '没试过';
+    }
+
+    return _drawer(
+      title: '换资源',
+      note: [
+        if (_episode != null) '第 $_episode 集',
+        '${_sources.length} 条资源',
+      ].join(' · '),
+      tip: '在播的换过去会从当前位置接着播；新资源要重新取元数据、连节点',
+      rows: [
+        for (final (i, src) in _sources.indexed)
+          SbOptionRow(
+            key: ValueKey('magnet-source-$i'),
+            debugLabel: 'magnetPlayerSource:$i',
+            icon: _failed.containsKey(src.infoHash) && i != _current
+                ? Icons.block_rounded
+                : Icons.movie_outlined,
+            title: magnetSourceTitle(src),
+            subtitle: [
+              status(i, src),
+              magnetSourceDetail(src),
+            ].where((t) => t.isNotEmpty).join(' · '),
+            selected: i == _current,
+            autofocus: i == _current,
+            onPressed: () => _pickAndClose(ctx, () => _chooseSource(i)),
+          ),
+      ],
+    );
+  }, always: true);
 
   void _openSpeed() {
     _openDrawer((ctx) {
@@ -493,6 +541,13 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
               ? '字幕'
               : subtitle.label,
           _openSubtitles,
+        ),
+      if (_sources.length > 1)
+        button(
+          'sources',
+          Icons.swap_horiz_rounded,
+          '换资源',
+          () => unawaited(_openSources()),
         ),
       button('settings', Icons.tune_rounded, '设置', _openSettings),
     ];

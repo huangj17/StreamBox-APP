@@ -21,6 +21,7 @@ import 'package:streambox/features/magnet/magnet_player_screen.dart';
 import 'package:streambox/features/player/engine/video_engine.dart';
 import 'package:streambox/ui/appearance.dart';
 import 'package:streambox/ui/controls.dart';
+import 'package:streambox/ui/overlays.dart';
 
 import 'support/fake_live.dart';
 import 'support/sb_harness.dart';
@@ -54,7 +55,18 @@ class _Index extends MagnetIndexApi {
     3: [_src(_c)],
   };
   final asked = <int?>[];
+  final reports = <MagnetPlaybackReport>[];
   Object? error;
+
+  @override
+  Future<bool> report(MagnetPlaybackReport r) async {
+    reports.add(r);
+    return true;
+  }
+
+  List<(String, String)> get outcomes => [
+    for (final r in reports) (r.infoHash, r.outcome.wire),
+  ];
 
   @override
   Future<MagnetPlaySources> playSources(
@@ -146,7 +158,12 @@ class _Settings extends FakeLiveSettings {
   bool autoNext = true;
 }
 
-class _Engine extends FakeLiveEngine implements AudioTrackControl {
+class _Engine extends FakeLiveEngine
+    implements AudioTrackControl, AudioPresence {
+  final presence = StreamController<bool>.broadcast();
+  @override
+  Stream<bool> get audioPresenceStream => presence.stream;
+
   final subtitleList = StreamController<List<SubtitleChoice>>.broadcast();
   final audioList = StreamController<List<AudioChoice>>.broadcast();
   final currentAudio = StreamController<AudioChoice?>.broadcast();
@@ -200,6 +217,7 @@ class _Engine extends FakeLiveEngine implements AudioTrackControl {
     await currentAudio.close();
     await durations.close();
     await completed.close();
+    await presence.close();
   }
 }
 
@@ -240,6 +258,7 @@ class _Harness {
           magnetIndexApiProvider.overrideWithValue(index),
           magnetStreamServiceProvider.overrideWithValue(service),
           magnetProgressStoreProvider.overrideWith((_) => store),
+          magnetAppVersionProvider.overrideWith((ref) async => '9.9.9'),
           playerSettingsStorageProvider.overrideWithValue(settings),
           magnetPlayerRelayProvider.overrideWithValue((
             base,
@@ -270,6 +289,7 @@ class _Harness {
                       timeouts: const MagnetPlayerTimeouts(
                         noPeers: 5,
                         firstFrame: 8,
+                        stallHint: 3,
                       ),
                     ),
                   ),
@@ -384,8 +404,9 @@ void main() {
     expect(again.service.prepared, [(_c, 2)]);
   });
 
-  testWidgets('连不上节点、下载停住：报原因，重试同一条', (t) async {
+  testWidgets('只有一条资源时连不上节点、下载停住：报原因，重试同一条', (t) async {
     final h = _Harness()..setupEngine = (e) => e.sendMetadata = false;
+    h.index.sources[2] = [_src(_a)];
     await h.open(t, start: false);
     await _seconds(t, 5);
     expect(find.text('无法播放这条资源'), findsOneWidget);
@@ -415,7 +436,9 @@ void main() {
     expect(_textHas('取不到资源列表：索引服务器繁忙，稍后再试'), findsOneWidget);
     expect(h.service.prepared, isEmpty);
 
-    h.index.error = null;
+    h.index
+      ..error = null
+      ..sources[2] = [_src(_a)];
     h.service.failures[_a] = const MagnetPrepareException(
       MagnetPrepareFailure.noMetadata,
       '等了 90 秒还没取到元数据',
@@ -488,6 +511,128 @@ void main() {
     expect(h.service.released, [_a]);
     expect(h.engines.single.disposed, isTrue);
     expect(h.store.get('m2', null, null), isNotNull);
+  });
+
+  group('换资源', () {
+    MagnetPrepareException noMeta() => const MagnetPrepareException(
+      MagnetPrepareFailure.noMetadata,
+      '等了 90 秒还没取到元数据',
+    );
+
+    testWidgets('起播前资源不行自动换下一条；回传每条的结果和起播用时', (t) async {
+      final h = _Harness();
+      h.service.failures[_a] = noMeta();
+      await h.open(t);
+      expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+      expect(SbToast.current.value?.message, '这条资源没取到元数据，换下一条试试');
+      expect(find.text('正在打开磁力资源'), findsNothing);
+      await t.pump();
+      expect(h.index.outcomes, [(_a, 'no_metadata'), (_b, 'started')]);
+      final started = h.index.reports.last;
+      expect(started.startupMs, isNotNull);
+      expect(started.fileIndex, 0);
+      expect(started.appVersion, '9.9.9');
+      expect(started.toJson()['engine'], 'rqbit');
+      SbToast.current.value = null;
+    });
+
+    testWidgets('一轮最多自动试 3 条；错误页换资源能看到每条的情况，选没试过的那条', (t) async {
+      final h = _Harness();
+      final d = 'd' * 40;
+      h.index.sources[2] = [_src(_a), _src(_b), _src(_c), _src(d, '4K')];
+      for (final hash in [_a, _b, _c]) {
+        h.service.failures[hash] = noMeta();
+      }
+      await h.open(t, start: false);
+      expect(h.service.prepared.map((p) => p.$1), [_a, _b, _c]);
+      expect(find.text('无法播放这条资源'), findsOneWidget);
+      expect(find.text('换资源'), findsOneWidget);
+
+      await t.tap(find.text('换资源'));
+      await t.pumpAndSettle();
+      expect(_textHas('不行：没取到元数据'), findsNWidgets(3));
+      expect(_textHas('没试过'), findsOneWidget);
+      await _pick(t, 'magnet-source-3');
+      expect(h.service.prepared.last, (d, 2));
+      await h.advance(t);
+      expect(find.text('无法播放这条资源'), findsNothing);
+      SbToast.current.value = null;
+    });
+
+    testWidgets('引擎出错不换资源，直接停在错误页', (t) async {
+      final h = _Harness();
+      h.service.failures[_a] = const MagnetPrepareException(
+        MagnetPrepareFailure.engine,
+        '这个安装包缺少磁力播放组件',
+      );
+      await h.open(t, start: false);
+      expect(h.service.prepared, [(_a, 2)]);
+      expect(_textHas('缺少磁力播放组件'), findsOneWidget);
+      expect(h.index.reports, isEmpty);
+    });
+
+    testWidgets('起播前解码失败也换下一条，报 decode_error', (t) async {
+      final h = _Harness()..setupEngine = (e) => e.sendMetadata = false;
+      await h.open(t, start: false);
+      h.engines.single.errors.add('bad');
+      await t.pumpAndSettle();
+      expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+      expect(h.index.outcomes, [(_a, 'decode_error')]);
+      SbToast.current.value = null;
+    });
+
+    testWidgets('播放中换资源：从当前位置接着播；卡住、没声音只提示', (t) async {
+      final h = _Harness();
+      await h.open(t);
+      final e = h.engines.single;
+      // 没有音轨
+      e.presence.add(false);
+      await t.pump();
+      expect(SbToast.current.value?.message, '这条资源没有声音，可以按菜单键换资源');
+      // 卡住 3 秒
+      e.buffers.add(true);
+      await _seconds(t, 3);
+      expect(SbToast.current.value?.message, '下载太慢，卡住了：可以按菜单键换资源');
+      expect(h.index.outcomes, [
+        (_a, 'started'),
+        (_a, 'no_audio'),
+        (_a, 'stalled'),
+      ]);
+      e.buffers.add(false);
+      await t.pump();
+      for (final second in [3, 4, 5, 6]) {
+        e.positions.add(_s(second));
+      }
+      await t.pump();
+
+      await _key(t, LogicalKeyboardKey.select);
+      await t.tap(find.byKey(const ValueKey('magnet-player-sources')));
+      await t.pumpAndSettle();
+      expect(_textHas('正在播放'), findsOneWidget);
+      await _pick(t, 'magnet-source-1');
+      expect(h.service.prepared.last, (_b, 2));
+      expect(h.service.released, [_a]);
+      expect(h.engines.last.starts.last, _s(6));
+      expect(h.store.get('m1', 1, 2)!.infoHash, _a);
+      await h.advance(t);
+      expect(h.index.outcomes.last, (_b, 'started'));
+      SbToast.current.value = null;
+    });
+
+    testWidgets('还在打开时菜单键直接换资源', (t) async {
+      final h = _Harness()..service.gate = Completer();
+      await h.open(t, start: false);
+      await _key(t, LogicalKeyboardKey.contextMenu);
+      expect(_textHas('正在打开'), findsWidgets);
+      await _pick(t, 'magnet-source-1');
+      h.service.gate!.complete();
+      await t.pumpAndSettle();
+      expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+      // 打开中的那条还没拿到流：取消后由服务自己收掉，播放器不 release
+      expect(h.service.released, isEmpty);
+      await h.advance(t);
+      expect(h.index.outcomes, [(_b, 'started')]);
+    });
   });
 }
 

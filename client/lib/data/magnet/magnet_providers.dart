@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'magnet_cache.dart';
@@ -53,4 +54,9 @@ final magnetStreamServiceProvider = Provider<MagnetStreamService>((ref) {
 /// 磁力缓存占用（设置页显示；清空后 invalidate）
 final magnetCacheSizeProvider = FutureProvider.autoDispose<int>(
   (ref) => ref.watch(magnetCacheProvider).size(),
+);
+
+/// 回传播放结果时带上的 App 版本
+final magnetAppVersionProvider = FutureProvider<String?>(
+  (ref) async => (await PackageInfo.fromPlatform()).version,
 );
