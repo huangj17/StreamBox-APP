@@ -18,7 +18,6 @@ import '../../data/private_media/models.dart';
 import '../../data/private_media/relay.dart';
 import '../../data/private_media/runtime.dart';
 import '../../data/private_media/store.dart';
-import '../../ui/cards.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
 import '../../ui/focus.dart';
@@ -32,6 +31,7 @@ import '../player/engine/video_engine.dart';
 import '../player/engine/video_engine_factory.dart';
 import '../player/player_buffering.dart';
 import '../player/player_open_ring.dart';
+import '../player/player_seek_bar.dart';
 import 'magnet_play_request.dart';
 import 'magnet_format.dart';
 
@@ -182,6 +182,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   final _play = FocusNode(debugLabel: 'magnetPlayer:play');
   final _retry = FocusNode(debugLabel: 'magnetPlayer:retry');
   final _back = FocusNode(debugLabel: 'magnetPlayer:back');
+  final _seekNode = FocusNode(debugLabel: 'magnetPlayer:seek');
+
+  /// 左右键、快进键、拖动进度条：先预览，松手后才跳转（边下边播，少跳几次
+  /// 就少让引擎改几次下载顺序）
+  late final _seekBar = PlayerSeekController(
+    onCommit: (target) => unawaited(_seekTo(target)),
+  )..addListener(_onSeekPreview);
   _Session? _session;
   Future<void> _finished = Future.value();
   Timer? _tick, _save, _hide, _seekHintTimer;
@@ -295,6 +302,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   }
 
   Future<void> _retire() {
+    _seekBar.cancel();
     ++_generation;
     _tick?.cancel();
     _save?.cancel();
@@ -835,8 +843,14 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   Future<void> _seek(Duration step) async {
     final s = _session;
+    if (s != null) await _seekTo(s.position + step);
+  }
+
+  Future<void> _seekTo(Duration to) async {
+    final s = _session;
     if (s == null || !s.started || s.seeking || !_foreground) return;
-    final target = _bounded(s, s.position + step);
+    final target = _bounded(s, to);
+    if (target == s.position) return;
     s.seeking = true;
     try {
       await s.engine!.seek(target);
@@ -860,6 +874,39 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     } finally {
       s.seeking = false;
     }
+  }
+
+  /// 左右键 / 快进键：预览式快进，按住逐级加速。控件隐藏时唤出控件、焦点
+  /// 放到进度条上。时长还不知道时没法预览，直接跳 10 秒。
+  void _previewSeek(
+    bool forward,
+    LogicalKeyboardKey key, {
+    required bool repeat,
+  }) {
+    final s = _session!;
+    final previewing = _seekBar.step(
+      forward: forward,
+      key: key,
+      repeat: repeat,
+      position: s.position,
+      duration: s.duration,
+    );
+    if (!previewing) {
+      if (s.duration <= Duration.zero) {
+        unawaited(_seek(Duration(seconds: forward ? 10 : -10)));
+      }
+      return;
+    }
+    _hide?.cancel();
+    if (!_controls) {
+      setState(() => _controls = true);
+      _focusAfter(_seekNode, _generation);
+    }
+  }
+
+  /// 预览结束（跳转或取消）后控件照常自动隐藏
+  void _onSeekPreview() {
+    if (!_seekBar.active) _scheduleHide();
   }
 
   void _setUserPaused(bool paused) {
@@ -936,12 +983,18 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   void _scheduleHide() {
     _hide?.cancel();
     final s = _session;
-    if (_controls && _layers == 0 && s != null && s.started && !s.paused) {
+    if (_controls &&
+        _layers == 0 &&
+        !_seekBar.active &&
+        s != null &&
+        s.started &&
+        !s.paused) {
       _hide = Timer(const Duration(seconds: 5), _hideControls);
     }
   }
 
   void _hideControls() {
+    _seekBar.cancel();
     _hide?.cancel();
     _root.requestFocus();
     setState(() => _controls = false);
@@ -968,7 +1021,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   }
 
   void _onBack() {
-    if (_controls && !_exiting && _session?.started == true) {
+    if (_seekBar.active) {
+      // 先只取消预览，控件还在
+      _seekBar.cancel();
+    } else if (_controls && !_exiting && _session?.started == true) {
       _hideControls();
     } else {
       unawaited(_exit());
@@ -978,6 +1034,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   KeyEventResult _key(FocusNode node, KeyEvent event) {
     final key = event.logicalKey;
     final down = event is KeyDownEvent;
+    // 松开快进的键：0.65 秒后才跳转，期间再按继续累加
+    if (event is KeyUpEvent && _seekBar.release(key)) {
+      return KeyEventResult.handled;
+    }
     if (SbKeys.isBack(key) || SbKeys.isBackspace(key)) {
       if (down) _onBack();
       return KeyEventResult.handled;
@@ -1018,20 +1078,30 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }
       return KeyEventResult.handled;
     }
+    // 控件隐藏时左右键快进；按住时唤出的控件还没接过焦点，重复事件也算
+    final arrows = !_controls || _seekBar.holds(key);
     final forward =
         key == LogicalKeyboardKey.mediaFastForward ||
-        (!_controls && key == LogicalKeyboardKey.arrowRight);
+        (arrows && key == LogicalKeyboardKey.arrowRight);
     final rewind =
         key == LogicalKeyboardKey.mediaRewind ||
-        (!_controls && key == LogicalKeyboardKey.arrowLeft);
+        (arrows && key == LogicalKeyboardKey.arrowLeft);
     if (forward || rewind) {
       if (event is! KeyUpEvent) {
-        unawaited(_seek(Duration(seconds: forward ? 10 : -10)));
+        _previewSeek(forward, key, repeat: event is KeyRepeatEvent);
       }
       return KeyEventResult.handled;
     }
     if (!_controls && (SbKeys.isOk(key) || SbKeys.direction(key) != null)) {
       if (event is KeyUpEvent) _showControls();
+      return KeyEventResult.handled;
+    }
+    // 进度条上按下键：回到播放按钮（不按距离挑控件行里的按钮）
+    if (_seekNode.hasFocus && key == LogicalKeyboardKey.arrowDown) {
+      if (down) {
+        _play.requestFocus();
+        _scheduleHide();
+      }
       return KeyEventResult.handled;
     }
     if (down) _scheduleHide();
@@ -1044,7 +1114,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     WidgetsBinding.instance.removeObserver(this);
     _awake(false);
     unawaited(_retire());
-    for (final n in [_root, _back, _retry, _play]) {
+    _seekBar.dispose();
+    for (final n in [_root, _back, _retry, _play, _seekNode]) {
       n.dispose();
     }
     _layerRevision.dispose();
@@ -1236,16 +1307,17 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                                   overflow: TextOverflow.ellipsis,
                                   style: SbText.sub,
                                 ),
-                                const SizedBox(height: 12),
-                                SbProgressBar(
-                                  value: s.duration.inMilliseconds <= 0
-                                      ? 0
-                                      : (s.position.inMilliseconds /
-                                                s.duration.inMilliseconds)
-                                            .clamp(0, 1),
-                                  height: 8,
+                                const SizedBox(height: 1),
+                                PlayerSeekBar(
+                                  controller: _seekBar,
+                                  focusNode: _seekNode,
+                                  position: s.position,
+                                  duration: s.duration,
+                                  onActivate: () =>
+                                      _setUserPaused(!s.userPaused),
+                                  onInteract: _scheduleHide,
                                 ),
-                                const SizedBox(height: 16),
+                                const SizedBox(height: 5),
                                 _actionRow(s),
                               ],
                             ),

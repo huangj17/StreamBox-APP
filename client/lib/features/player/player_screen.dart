@@ -41,6 +41,7 @@ import 'danmaku/danmaku_panel.dart';
 import 'engine/video_engine.dart';
 import 'engine/video_engine_factory.dart';
 import 'player_buffering.dart';
+import 'player_seek_bar.dart';
 import 'playback_error.dart';
 part 'player_widgets.dart';
 part 'player_controls.dart';
@@ -99,9 +100,6 @@ const _introSkipTo = Duration(seconds: 90);
 
 /// 片尾最后 15 秒显示下一集倒计时
 const _outroCountdown = Duration(seconds: 15);
-
-/// 预览式快进松手后多久才真正跳转
-const _seekCommitDelay = Duration(milliseconds: 650);
 
 /// 控件闲置多久自动隐藏
 const _autoHideDelay = Duration(seconds: 5);
@@ -1594,12 +1592,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!repeat || forward != _seekForward) _seekRepeatCount = 0;
     _seekKey = key;
     _seekForward = forward;
-    final step = _seekRepeatCount < 8
-        ? 10
-        : _seekRepeatCount < 20
-        ? 30
-        : 60;
-    _seekRepeatCount++;
+    final step = playerSeekStep(_seekRepeatCount++);
     final target =
         ((_seekPreview ?? _position).inMilliseconds +
                 (forward ? step : -step) * 1000)
@@ -1622,7 +1615,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   void _scheduleCommit() {
     _commitTimer?.cancel();
     if (_seekPreview == null) return;
-    _commitTimer = Timer(_seekCommitDelay, _commitSeek);
+    _commitTimer = Timer(playerSeekCommitDelay, _commitSeek);
   }
 
   void _commitSeek() {

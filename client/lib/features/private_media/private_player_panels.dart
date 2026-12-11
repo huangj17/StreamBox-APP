@@ -60,6 +60,7 @@ extension _PrivatePanels on _PrivatePlayerScreenState {
     }
     // 抽屉关上后焦点回到打开它的按钮
     final origin = _layers == 0 ? FocusManager.instance.primaryFocus : null;
+    _seekBar.cancel();
     _hide?.cancel();
     _redraw(() {
       _layers++;

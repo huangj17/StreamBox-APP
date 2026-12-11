@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,6 +23,7 @@ import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/magnet/magnet_play_request.dart';
 import 'package:streambox/features/magnet/magnet_player_screen.dart';
 import 'package:streambox/features/player/engine/video_engine.dart';
+import 'package:streambox/features/player/player_seek_bar.dart';
 import 'package:streambox/ui/appearance.dart';
 import 'package:streambox/ui/controls.dart';
 import 'package:streambox/ui/overlays.dart';
@@ -549,6 +551,63 @@ void main() {
     expect(h.service.released, [_a]);
     expect(h.engines.single.disposed, isTrue);
     expect(h.store.get('m2')?.kind, MediaKind.movie);
+  });
+
+  testWidgets('进度条：遥控器按住预览、松手才跳；鼠标悬停看时间、点哪跳哪、拖动松手才跳', (t) async {
+    final h = _Harness();
+    await h.open(t, media: _movie);
+    final e = h.engines.single;
+    final at = e.starts.single + _s(2);
+    String? focus() => FocusManager.instance.primaryFocus?.debugLabel;
+
+    // 控件隐藏时按住右键：唤出控件、焦点到进度条，只移动预览点
+    await t.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    await t.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    expect(focus(), 'magnetPlayer:seek');
+    expect(find.text('前进 0:20'), findsOneWidget);
+    expect(e.seeks, isEmpty);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump(const Duration(milliseconds: 700));
+    expect(e.seeks.single, at + _s(20));
+    await t.pumpAndSettle();
+
+    // 鼠标悬停：气泡显示那一点的时间（40 分钟的片子，正中间是 20:00）
+    final rect = t.getRect(find.byType(PlayerSeekBar));
+    Offset x(double f) => Offset(rect.left + rect.width * f, rect.center.dy);
+    final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: x(.5) - const Offset(0, 300));
+    await mouse.moveTo(x(.5));
+    await t.pump();
+    expect(find.text('20:00'), findsOneWidget);
+    expect(e.seeks.length, 1, reason: '悬停不跳转');
+    await mouse.moveTo(x(.5) - const Offset(0, 300));
+    await t.pumpAndSettle();
+    expect(find.text('20:00'), findsNothing);
+
+    // 点哪跳哪
+    await mouse.moveTo(x(.75));
+    await mouse.down(x(.75));
+    await mouse.up();
+    await t.pump();
+    expect(e.seeks.last, const Duration(minutes: 30));
+
+    // 拖动时只预览，松手才跳转
+    await mouse.down(x(.25));
+    await t.pump();
+    await mouse.moveTo(x(.4));
+    await t.pump();
+    await mouse.moveTo(x(.5));
+    await t.pump();
+    expect(e.seeks.length, 2);
+    expect(find.text('20:00'), findsOneWidget);
+    await mouse.up();
+    await t.pump();
+    expect(e.seeks.length, 3);
+    expect(e.seeks.last, const Duration(minutes: 20));
+    await mouse.removePointer();
+    await t.pumpAndSettle();
   });
 
   group('换资源', () {

@@ -505,6 +505,27 @@ void main() {
     expect(find.text('95%'), findsOneWidget);
   });
 
+  testWidgets('鼠标悬停在时间轴上显示那一点的时间，移到两边的时间上不显示', (tester) async {
+    await pumpPlayer(tester);
+    final timeline = find.byKey(const ValueKey('player-timeline'));
+    final center = tester.getCenter(timeline);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: center - const Offset(0, 300));
+    await mouse.moveTo(center);
+    await tester.pump();
+    // 90 分钟的片子，轨道正中间是 45:00；当前在 10:00.5
+    expect(find.text('45:00'), findsOneWidget);
+    expect(find.text('前进 34:59'), findsOneWidget);
+    await mouse.moveTo(
+      tester.getRect(timeline).centerLeft + const Offset(20, 0),
+    );
+    await settle(tester);
+    expect(find.text('45:00'), findsNothing);
+    expect(engine.seeks, isEmpty, reason: '悬停不跳转');
+    await mouse.removePointer();
+    await settle(tester);
+  });
+
   testWidgets('回车退出播放后松键不会触发详情页继续观看', (tester) async {
     await pumpPlayer(tester, startAtDetails: true, ready: false, groups: 1);
     expect(focus(), 'detail-play');

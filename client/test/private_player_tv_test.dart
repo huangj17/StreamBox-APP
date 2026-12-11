@@ -264,6 +264,8 @@ class _Harness {
   }
 }
 
+String? _focus() => FocusManager.instance.primaryFocus?.debugLabel;
+
 Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyEvent(key);
   await tester.pumpAndSettle();
@@ -590,17 +592,25 @@ void main() {
     await t.pump(_s(10));
     expect(h.store.checkpoints.single.$2.position, _s(50));
     expect(h.adapter.events.first, (ReportEvent.start, _s(48), false));
-    await _key(t, LogicalKeyboardKey.arrowRight);
-    expect(engine.seeks.last, _s(60));
-    await _key(t, LogicalKeyboardKey.select);
-    expect(
-      FocusManager.instance.primaryFocus?.debugLabel,
-      'privatePlayer:play',
-    );
+    // 控件隐藏时右键先预览：唤出控件、焦点到进度条，松手 0.65 秒后才跳转
+    await t.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(_focus(), 'privatePlayer:seek');
+    expect(find.text('前进 0:10'), findsOneWidget);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump(const Duration(milliseconds: 400));
+    expect(engine.seeks, isEmpty, reason: '松手后 0.65 秒内还能继续累加');
+    await t.pump(const Duration(milliseconds: 300));
+    expect(engine.seeks.single, _s(60));
+    await t.pumpAndSettle();
+    // 进度条上没有在预览时 OK 是暂停
     await _key(t, LogicalKeyboardKey.select);
     expect(engine.pauseCount, 1);
     expect(h.adapter.events.last, (ReportEvent.progress, _s(60), true));
-    // 控件展开时左右键是在按钮间移动，OK 才实际快退。
+    // 下键回到播放按钮；控件展开时左右键是在按钮间移动，OK 才实际快退。
+    await _key(t, LogicalKeyboardKey.arrowDown);
+    expect(_focus(), 'privatePlayer:play');
     await _key(t, LogicalKeyboardKey.arrowRight);
     await _key(t, LogicalKeyboardKey.select);
     expect(engine.seeks.last, _s(50));
@@ -613,6 +623,59 @@ void main() {
     expect(h.adapter.events.last, (ReportEvent.stop, _s(50), true));
     expect(h.closedRelays, 1);
     expect(engine.disposed, isTrue);
+  });
+
+  testWidgets('遥控器按住快进逐级加速，松手才跳一次；返回键先只取消预览', (t) async {
+    final h = _Harness();
+    await h.open(t);
+    final engine = h.engines.single;
+    expect(engine.seeks, isEmpty);
+    await t.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    for (var i = 0; i < 9; i++) {
+      await t.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight);
+      await t.pump(const Duration(milliseconds: 40));
+    }
+    // 前 8 步每步 10 秒，之后每步 30 秒
+    expect(find.text('前进 2:20'), findsOneWidget);
+    expect(_focus(), 'privatePlayer:seek');
+    await t.pump(const Duration(seconds: 6));
+    expect(engine.seeks, isEmpty, reason: '按住多久都不跳转');
+    expect(find.text('前进 2:20'), findsOneWidget, reason: '预览时控件不自动隐藏');
+    await t.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump(const Duration(milliseconds: 700));
+    expect(engine.seeks.single, _s(74 + 140));
+    await t.pumpAndSettle();
+    expect(find.text('前进 2:20'), findsNothing);
+
+    // 预览中按返回：只取消预览，控件和焦点还在；仍按着的键松开也不跳转
+    await t.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+    await t.pump();
+    expect(find.text('后退 0:10'), findsOneWidget);
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(find.text('后退 0:10'), findsNothing);
+    expect(_focus(), 'privatePlayer:seek');
+    await t.sendKeyRepeatEvent(LogicalKeyboardKey.arrowLeft);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
+    await t.pump(const Duration(seconds: 1));
+    expect(engine.seeks.length, 1);
+
+    // 播放按钮上按上键回到进度条，OK 暂停
+    await _key(t, LogicalKeyboardKey.arrowDown);
+    expect(_focus(), 'privatePlayer:play');
+    await _key(t, LogicalKeyboardKey.arrowUp);
+    expect(_focus(), 'privatePlayer:seek');
+    await _key(t, LogicalKeyboardKey.select);
+    expect(engine.pauseCount, 1);
+
+    // 快进键在按钮上也能用，焦点不动
+    await _key(t, LogicalKeyboardKey.arrowDown);
+    await t.sendKeyDownEvent(LogicalKeyboardKey.mediaFastForward);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.mediaFastForward);
+    await t.pump();
+    expect(_focus(), 'privatePlayer:play');
+    await t.pump(const Duration(milliseconds: 700));
+    expect(engine.seeks.last, _s(74 + 140 + 10));
   });
 
   for (final (kind, position) in [

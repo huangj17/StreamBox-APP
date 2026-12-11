@@ -142,6 +142,7 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
     final playing = s != null && s.started && _error == null;
     if (_exiting || _ended || !(playing || always)) return;
     final origin = _layers == 0 ? FocusManager.instance.primaryFocus : null;
+    _seekBar.cancel();
     _hide?.cancel();
     _redraw(() {
       _layers++;

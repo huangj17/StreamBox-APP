@@ -367,7 +367,8 @@ extension _PlayerControls on _PlayerScreenState {
 
 /// 时间轴（`.tl`）：64 高玻璃胶囊，左边当前时间，右边剩余时间，中间白色
 /// 进度轨道（8px，聚焦 12px）。聚焦时出现圆点；预览快进时上方冒出时间气泡。
-/// 鼠标 / 触屏：点哪跳哪，拖动预览、松手跳转。
+/// 鼠标 / 触屏：点哪跳哪，拖动预览、松手跳转；鼠标悬停在轨道上时气泡显示
+/// 那一点的时间。
 class _PlayerTimeline extends StatefulWidget {
   const _PlayerTimeline({
     required this.focusNode,
@@ -407,6 +408,12 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
 
   /// 预览刚开始：气泡直接出现在圆点上方，不从上一次的位置滑过来
   bool _bubbleJump = true;
+
+  /// 鼠标悬停在轨道上的横坐标（时间轴内）
+  double? _hoverX;
+
+  /// 气泡上一次的位置：淡出时留在原地
+  double _bubbleX = 0;
   late final AnimationController _nudge = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 260),
@@ -430,6 +437,7 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
       SbFocusRegistry.attach(widget.focusNode, this);
     }
     _bubbleJump = old.preview == null && widget.preview != null;
+    if (!widget.progress.hasKnownDuration) _hoverX = null;
   }
 
   @override
@@ -470,6 +478,10 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
     return ((dx - widget.railInset) / rail).clamp(0.0, 1.0);
   }
 
+  /// 鼠标在轨道上（两边的时间不算，多留圆点半径）
+  bool _onRail(double dx, double width) =>
+      dx >= widget.railInset - 11 && dx <= width - widget.railInset + 11;
+
   @override
   Widget build(BuildContext context) {
     final p = widget.progress;
@@ -491,7 +503,16 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
         final width = constraints.maxWidth;
         final railWidth = math.max(0.0, width - widget.railInset * 2);
         final knobX = widget.railInset + railWidth * shown;
-        final delta = preview == null ? Duration.zero : preview - p.position;
+        final hoverX = preview == null && known ? _hoverX : null;
+        final hover = hoverX == null ? null : _fraction(hoverX, width);
+        final hoverAt = hover == null
+            ? null
+            : Duration(
+                milliseconds: (hover * p.duration.inMilliseconds).round(),
+              );
+        final target = preview ?? hoverAt;
+        final delta = target == null ? Duration.zero : target - p.position;
+        if (target != null) _bubbleX = hoverX ?? knobX;
         return Stack(
           clipBehavior: Clip.none,
           children: [
@@ -511,69 +532,89 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
                   slider: true,
                   label: '播放进度',
                   value: format(preview ?? p.position),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: known
-                        ? (d) => widget.onTapSeek(
-                            _fraction(d.localPosition.dx, width),
-                          )
+                  child: MouseRegion(
+                    cursor: known
+                        ? SystemMouseCursors.click
+                        : MouseCursor.defer,
+                    onHover: known
+                        ? (e) {
+                            final x = e.localPosition.dx;
+                            final next = _onRail(x, width) ? x : null;
+                            if (next != _hoverX) {
+                              setState(() => _hoverX = next);
+                            }
+                          }
                         : null,
-                    onHorizontalDragStart: known
-                        ? (d) => widget.onDrag(
-                            _fraction(d.localPosition.dx, width),
-                          )
-                        : null,
-                    onHorizontalDragUpdate: known
-                        ? (d) => widget.onDrag(
-                            _fraction(d.localPosition.dx, width),
-                          )
-                        : null,
-                    onHorizontalDragEnd: known
-                        ? (_) => widget.onDragEnd()
-                        : null,
-                    child: SbFocusScale(
-                      focused: _focused,
-                      scale: 1.015,
-                      child: Glass(
-                        key: const ValueKey('player-timeline'),
-                        height: 64,
-                        radius: 32,
-                        over: GlassOver.video,
-                        padding: EdgeInsets.symmetric(horizontal: widget.padX),
-                        child: Center(
-                          child: Row(
-                            children: [
-                              SizedBox(
-                                width: widget.timeWidth,
-                                child: Text(
-                                  format(p.position),
-                                  maxLines: 1,
-                                  style: timeStyle,
+                    onExit: (_) {
+                      if (_hoverX != null) setState(() => _hoverX = null);
+                    },
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTapUp: known
+                          ? (d) => widget.onTapSeek(
+                              _fraction(d.localPosition.dx, width),
+                            )
+                          : null,
+                      onHorizontalDragStart: known
+                          ? (d) => widget.onDrag(
+                              _fraction(d.localPosition.dx, width),
+                            )
+                          : null,
+                      onHorizontalDragUpdate: known
+                          ? (d) => widget.onDrag(
+                              _fraction(d.localPosition.dx, width),
+                            )
+                          : null,
+                      onHorizontalDragEnd: known
+                          ? (_) => widget.onDragEnd()
+                          : null,
+                      child: SbFocusScale(
+                        focused: _focused,
+                        scale: 1.015,
+                        child: Glass(
+                          key: const ValueKey('player-timeline'),
+                          height: 64,
+                          radius: 32,
+                          over: GlassOver.video,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: widget.padX,
+                          ),
+                          child: Center(
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: widget.timeWidth,
+                                  child: Text(
+                                    format(p.position),
+                                    maxLines: 1,
+                                    style: timeStyle,
+                                  ),
                                 ),
-                              ),
-                              SizedBox(width: widget.gap),
-                              Expanded(
-                                child: _Rail(
-                                  played: played,
-                                  buffered: buffered,
-                                  shown: shown,
-                                  focused: _focused,
-                                  previewing: preview != null,
+                                SizedBox(width: widget.gap),
+                                Expanded(
+                                  child: PlayerSeekRail(
+                                    played: played,
+                                    buffered: buffered,
+                                    shown: shown,
+                                    focused: _focused || hover != null,
+                                    previewing: preview != null,
+                                    hover: hover,
+                                  ),
                                 ),
-                              ),
-                              SizedBox(width: widget.gap),
-                              SizedBox(
-                                width: widget.timeWidth,
-                                child: Text(
-                                  known
-                                      ? '-${format(p.duration - p.position)}'
-                                      : '时长未知',
-                                  maxLines: 1,
-                                  textAlign: TextAlign.right,
-                                  style: timeStyle,
+                                SizedBox(width: widget.gap),
+                                SizedBox(
+                                  width: widget.timeWidth,
+                                  child: Text(
+                                    known
+                                        ? '-${format(p.duration - p.position)}'
+                                        : '时长未知',
+                                    maxLines: 1,
+                                    textAlign: TextAlign.right,
+                                    style: timeStyle,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -582,18 +623,18 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
                 ),
               ),
             ),
-            // 预览气泡：时间 + 前进 / 后退多少
+            // 预览气泡：时间 + 前进 / 后退多少（悬停时紧跟鼠标）
             AnimatedPositioned(
-              duration: _bubbleJump
+              duration: _bubbleJump || hoverX != null
                   ? Duration.zero
                   : context.sbDur(const Duration(milliseconds: 300)),
               curve: SbMotion.expoOut,
-              left: knobX - _Bubble.width / 2,
+              left: _bubbleX - PlayerSeekBubble.width / 2,
               bottom: 64 + 18,
               child: IgnorePointer(
-                child: _Bubble(
-                  visible: preview != null,
-                  time: format(preview ?? p.position),
+                child: PlayerSeekBubble(
+                  visible: target != null,
+                  time: format(target ?? p.position),
                   delta: delta.isNegative
                       ? '后退 ${format(-delta)}'
                       : '前进 ${format(delta)}',
@@ -603,181 +644,6 @@ class _PlayerTimelineState extends State<_PlayerTimeline>
           ],
         );
       },
-    );
-  }
-}
-
-/// 进度轨道：底 .18 白、已缓冲 .26 白、已播放纯白（带光晕）、预览段 .5 白、圆点
-class _Rail extends StatelessWidget {
-  const _Rail({
-    required this.played,
-    required this.buffered,
-    required this.shown,
-    required this.focused,
-    required this.previewing,
-  });
-
-  final double played;
-  final double buffered;
-  final double shown;
-  final bool focused;
-  final bool previewing;
-
-  @override
-  Widget build(BuildContext context) {
-    final dur = context.sbDur(SbMotion.focus);
-    final h = focused ? 12.0 : 8.0;
-    return LayoutBuilder(
-      builder: (context, c) {
-        final w = c.maxWidth;
-        final lo = math.min(played, shown);
-        final hi = math.max(played, shown);
-        return SizedBox(
-          height: 30,
-          child: Stack(
-            clipBehavior: Clip.none,
-            alignment: Alignment.centerLeft,
-            children: [
-              AnimatedContainer(
-                duration: dur,
-                curve: SbMotion.spring,
-                height: h,
-                decoration: BoxDecoration(
-                  color: const Color(0x2EFFFFFF),
-                  borderRadius: BorderRadius.circular(h / 2),
-                ),
-              ),
-              AnimatedContainer(
-                duration: dur,
-                curve: SbMotion.spring,
-                height: h,
-                width: w * buffered,
-                decoration: BoxDecoration(
-                  color: const Color(0x42FFFFFF),
-                  borderRadius: BorderRadius.circular(h / 2),
-                ),
-              ),
-              AnimatedContainer(
-                duration: dur,
-                curve: SbMotion.spring,
-                height: h,
-                width: w * played,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(h / 2),
-                  boxShadow: const [
-                    BoxShadow(color: Color(0x66FFFFFF), blurRadius: 16),
-                  ],
-                ),
-              ),
-              if (previewing)
-                Positioned(
-                  left: w * lo,
-                  width: w * (hi - lo),
-                  child: AnimatedContainer(
-                    duration: dur,
-                    curve: SbMotion.spring,
-                    height: h,
-                    decoration: BoxDecoration(
-                      color: const Color(0x80FFFFFF),
-                      borderRadius: BorderRadius.circular(h / 2),
-                    ),
-                  ),
-                ),
-              Positioned(
-                left: w * shown - 11,
-                child: AnimatedScale(
-                  scale: previewing
-                      ? 1.3
-                      : focused
-                      ? 1
-                      : 0,
-                  duration: dur,
-                  curve: SbMotion.spring,
-                  child: Container(
-                    width: 22,
-                    height: 22,
-                    decoration: const BoxDecoration(
-                      color: Colors.white,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Color(0x66000000),
-                          offset: Offset(0, 2),
-                          blurRadius: 10,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// 预览气泡（`.bubble`）。片源没有缩略图，只显示目标时间和前进 / 后退多少。
-class _Bubble extends StatelessWidget {
-  const _Bubble({
-    required this.visible,
-    required this.time,
-    required this.delta,
-  });
-
-  static const width = 240.0;
-
-  final bool visible;
-  final String time;
-  final String delta;
-
-  @override
-  Widget build(BuildContext context) {
-    final dur = context.sbDur(const Duration(milliseconds: 320));
-    return AnimatedOpacity(
-      opacity: visible ? 1 : 0,
-      duration: dur,
-      child: AnimatedSlide(
-        offset: visible ? Offset.zero : const Offset(0, .15),
-        duration: dur,
-        curve: SbMotion.expoOut,
-        child: AnimatedScale(
-          scale: visible ? 1 : .8,
-          alignment: Alignment.bottomCenter,
-          duration: dur,
-          curve: visible ? SbMotion.backOut : Curves.easeIn,
-          child: Glass(
-            width: width,
-            radius: 28,
-            over: GlassOver.video,
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 14),
-            child: Center(
-              heightFactor: 1,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    time,
-                    maxLines: 1,
-                    style: SbText.h3.copyWith(fontSize: 34),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    delta,
-                    maxLines: 1,
-                    style: SbText.sub.copyWith(
-                      color: SbColors.text2,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
