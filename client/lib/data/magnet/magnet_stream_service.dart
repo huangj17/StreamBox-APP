@@ -98,6 +98,9 @@ class MagnetStreamService {
   final RqbitClient Function(RqbitEndpoint) _client;
 
   final _active = <String, int>{};
+
+  /// 最近放手的种子：淘汰时也留着（刚看到一半，马上可能接着看）
+  String? _lastReleased;
   RqbitClient? _rq;
   RqbitEndpoint? _rqFor;
   Timer? _idle;
@@ -122,7 +125,6 @@ class MagnetStreamService {
     void Function(MagnetPrepareStage stage)? onStage,
     CancelToken? cancel,
   }) async {
-    _idle?.cancel();
     final hash = source.infoHash;
     final magnet = MagnetLink.sanitize(source.magnet, hash);
     if (magnet == null) {
@@ -137,6 +139,10 @@ class MagnetStreamService {
         '这条资源是光盘原盘，没法边下边播',
       );
     }
+    // 链接本身不行时上面直接抛：空闲关引擎的计时不受影响
+    _idle?.cancel();
+    // 又要播它了：别再去暂停它
+    _strays.remove(hash)?.cancel();
     onStage?.call(MagnetPrepareStage.engine);
     final RqbitEndpoint ep;
     try {
@@ -144,6 +150,9 @@ class MagnetStreamService {
     } on MagnetEngineException catch (e) {
       _scheduleIdle();
       throw MagnetPrepareException(MagnetPrepareFailure.engine, e.message);
+    } catch (_) {
+      _scheduleIdle();
+      rethrow;
     }
     final client = _clientFor(ep);
     // 种子已经交给 rqbit 了：失败或取消时要让它停下来（别的地方正在播它时不动）
@@ -154,19 +163,30 @@ class MagnetStreamService {
       final cached = await cache.torrentFile(hash);
       onStage?.call(MagnetPrepareStage.metadata);
 
-      final hint = source.file;
-      final RqbitTorrent torrent;
-      final int pick;
+      var hint = source.file;
+      RqbitTorrent? hinted;
       if (cached == null && hint != null) {
         // 索引已经知道是哪个文件：直接添加，只下这个文件
         added = true;
-        torrent = await _add(
-          client,
-          magnet: magnet,
-          folder: folder.path,
-          onlyFile: hint.index,
-          cancel: cancel,
-        );
+        try {
+          hinted = await _add(
+            client,
+            magnet: magnet,
+            folder: folder.path,
+            onlyFile: hint.index,
+            cancel: cancel,
+          );
+        } on MagnetPrepareException catch (e) {
+          // rqbit 不认这个文件序号（索引算序号时没算填充文件之类）：
+          // 不用这个提示，退回先列文件再挑
+          if (e.kind != MagnetPrepareFailure.rejected) rethrow;
+          hint = null;
+        }
+      }
+      final RqbitTorrent torrent;
+      final int pick;
+      if (hinted != null) {
+        torrent = hinted;
         pick = _pick(torrent.files, hint, season, episode);
       } else {
         // 先只取文件列表（有缓存的种子文件时立刻就有），挑好文件再添加
@@ -227,10 +247,40 @@ class MagnetStreamService {
     } catch (_) {
       if (added && !_active.containsKey(hash)) {
         unawaited(_quietly(() => client.pause(hash)));
+        _pauseLater(client, hash);
       }
       _scheduleIdle();
       rethrow;
     }
+  }
+
+  final _strays = <String, Timer>{};
+
+  /// 添加超时或取消时，rqbit 可能还在后台取元数据，取到后照样把种子加进来
+  /// 开始下载：3 分钟内每 5 秒看一眼，出现了就暂停（这时没有在播它）
+  void _pauseLater(RqbitClient client, String hash) {
+    _strays.remove(hash)?.cancel();
+    var left = 36;
+    late final Timer timer;
+    void stop() {
+      timer.cancel();
+      if (identical(_strays[hash], timer)) _strays.remove(hash);
+    }
+
+    timer = Timer.periodic(const Duration(seconds: 5), (_) async {
+      if (--left < 0 || !engine.running || _active.containsKey(hash)) {
+        stop();
+        return;
+      }
+      try {
+        final present = (await client.list()).contains(hash);
+        // 等回应时又开始播它了（计时已取消）：不动
+        if (!present || !timer.isActive || _active.containsKey(hash)) return;
+        stop();
+        await client.pause(hash);
+      } catch (_) {}
+    });
+    _strays[hash] = timer;
   }
 
   /// rqbit 的报错：超时 = 没取到元数据；它回了错误码 = 这条资源它处理不了；
@@ -330,10 +380,18 @@ class MagnetStreamService {
       _active[hash] = left;
     } else {
       _active.remove(hash);
+      _lastReleased = hash;
+      int? downloaded;
       if (engine.running) {
-        await _quietly(() => _clientFor(stream.endpoint).pause(hash));
+        final client = _clientFor(stream.endpoint);
+        try {
+          // 还在校验时数字不准（偏小），不记
+          final st = await client.stats(hash);
+          if (!st.initializing) downloaded = st.progressBytes;
+        } catch (_) {}
+        await _quietly(() => client.pause(hash));
       }
-      await cache.touch(hash);
+      await cache.touch(hash, downloaded: downloaded);
     }
     await evict();
     _scheduleIdle();
@@ -352,7 +410,7 @@ class MagnetStreamService {
   Future<void> evict() async {
     final over = await cache.overflow(
       limitBytes: cacheLimit(),
-      keep: _active.keys.toSet(),
+      keep: {..._active.keys, ?_lastReleased},
     );
     await _drop(over);
   }
@@ -383,5 +441,11 @@ class MagnetStreamService {
     } catch (_) {}
   }
 
-  void dispose() => _idle?.cancel();
+  void dispose() {
+    _idle?.cancel();
+    for (final t in _strays.values) {
+      t.cancel();
+    }
+    _strays.clear();
+  }
 }

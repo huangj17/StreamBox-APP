@@ -3,11 +3,13 @@ import 'dart:typed_data';
 
 /// 边下边播的缓存：`<根目录>/<infohash>/`，每个种子一个目录（rqbit 的
 /// output_folder）。目录里另放两个小文件：
-/// - `.streambox-used`：修改时间 = 最近一次播放（按它淘汰）；
+/// - `.streambox-used`：修改时间 = 最近一次播放（按它淘汰）；第二行是放手时
+///   rqbit 报的已下载字节数；
 /// - `.streambox.torrent`：种子文件（下次不用再等元数据）。
 ///
-/// 大小按文件长度算：rqbit 预先把文件建成完整长度（稀疏文件），没下载的部分
-/// 也算在内，所以淘汰会偏早一些，不会偏晚。
+/// 大小优先用记下的已下载字节数：rqbit 把文件建成完整长度（稀疏文件），按
+/// 文件长度算会把没下载的部分也算进去。没记过时才按文件长度算（偏大，淘汰
+/// 偏早，不会偏晚）。
 class MagnetCache {
   MagnetCache(this._root);
 
@@ -33,13 +35,27 @@ class MagnetCache {
     return dir;
   }
 
-  /// 记一下刚用过
-  Future<void> touch(String infoHash) async {
+  /// 记一下刚用过；[downloaded]：rqbit 报的已下载字节数（不给时留着上次记的）
+  Future<void> touch(String infoHash, {int? downloaded}) async {
     try {
       final dir = await folderFor(infoHash);
       final f = File(_join(dir.path, _usedName));
-      await f.writeAsString('${DateTime.now().toUtc().toIso8601String()}\n');
+      final bytes = downloaded ?? await _recorded(f);
+      await f.writeAsString(
+        '${DateTime.now().toUtc().toIso8601String()}\n${bytes ?? ''}\n',
+      );
     } catch (_) {}
+  }
+
+  /// `.streambox-used` 第二行记的已下载字节数
+  static Future<int?> _recorded(File f) async {
+    try {
+      if (!await f.exists()) return null;
+      final lines = await f.readAsLines();
+      return lines.length > 1 ? int.tryParse(lines[1].trim()) : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<Uint8List?> torrentFile(String infoHash) async {
@@ -70,19 +86,27 @@ class MagnetCache {
       final name = e.path.split(Platform.pathSeparator).last;
       if (!_hash.hasMatch(name)) continue;
       var bytes = 0;
+      int? recorded;
       DateTime? used;
       try {
         await for (final f in e.list(recursive: true, followLinks: false)) {
           if (f is! File) continue;
           final stat = await f.stat();
-          if (f.path.endsWith(_usedName)) used = stat.modified;
+          if (f.path.endsWith(_usedName)) {
+            used = stat.modified;
+            recorded = await _recorded(f);
+          }
           bytes += stat.size;
         }
         used ??= (await e.stat()).modified;
       } catch (_) {
         continue;
       }
-      out.add((infoHash: name, bytes: bytes, used: used));
+      out.add((
+        infoHash: name,
+        bytes: recorded == null ? bytes : (recorded < bytes ? recorded : bytes),
+        used: used,
+      ));
     }
     return out;
   }

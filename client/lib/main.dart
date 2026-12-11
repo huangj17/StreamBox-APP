@@ -16,6 +16,7 @@ import 'data/local/danmaku_settings.dart';
 import 'data/magnet/magnet_progress_store.dart';
 import 'data/magnet/magnet_providers.dart';
 import 'data/magnet/magnet_settings.dart';
+import 'data/magnet/rqbit/rqbit_process.dart';
 import 'data/local/app_settings_storage.dart';
 import 'data/local/source_storage.dart';
 import 'data/local/history_storage.dart';
@@ -178,6 +179,11 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _updateCatalogActivity(force: true);
+      // 上次崩溃留下的磁力引擎（macOS）：现在就结束，别一直在后台做种
+      if (MagnetSupport.platformSupported) {
+        final engine = ref.read(magnetEngineProvider);
+        if (engine is RqbitProcess) unawaited(engine.reapStale());
+      }
       // Only record update availability; never interrupt navigation or playback.
       unawaited(ref.read(appUpdateProvider.notifier).check());
     });

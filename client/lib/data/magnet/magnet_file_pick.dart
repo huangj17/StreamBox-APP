@@ -70,24 +70,21 @@ int? pickMagnetFile(
 
 bool _matches(String path, int? season, int episode) {
   final name = path.split('/').last;
-  final e = '0*$episode';
-  if (season != null) {
-    final se = RegExp(
-      '(^|[^a-z0-9])s0*$season[ ._-]?e$e(?![0-9])',
-      caseSensitive: false,
-    );
-    if (se.hasMatch(name)) return true;
-    // 文件名里写了别的季：不算
-    final other = RegExp(
-      r'(^|[^a-z0-9])s(\d{1,2})[ ._-]?e\d',
-      caseSensitive: false,
-    ).firstMatch(name);
-    if (other != null && int.parse(other.group(2)!) != season) return false;
+  // 文件名里写了 S01E05：只按它认，别的数字（5.1 声道、年份）不看
+  final marked = RegExp(
+    r'(^|[^a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,4})(?![0-9])',
+    caseSensitive: false,
+  ).firstMatch(name);
+  if (marked != null) {
+    return (season == null || int.parse(marked.group(2)!) == season) &&
+        int.parse(marked.group(3)!) == episode;
   }
+  final e = '0*$episode';
   final patterns = [
     RegExp('(^|[^a-z0-9])e(p)?$e(?![0-9])', caseSensitive: false),
     RegExp('第$e[集话話]'),
-    RegExp('[\\[【(（ ._-]$e[\\]】)） ._-]'),
+    // 前面紧挨着数字的不算（DDP5.1、AAC2.0 这类）
+    RegExp('(?<![0-9])[\\[【(（ ._-]$e[\\]】)） ._-]'),
     RegExp('(^|[^0-9])$e[ ._-]?(end|完)', caseSensitive: false),
   ];
   return patterns.any((p) => p.hasMatch(name));

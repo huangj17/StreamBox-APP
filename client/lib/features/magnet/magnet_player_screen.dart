@@ -422,7 +422,19 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }
 
       final start = resumeAt();
-      await engine.open(relay.uri.toString(), start: start);
+      try {
+        await engine.open(relay.uri.toString(), start: start);
+      } catch (_) {
+        // 和播放中报错一样：算这条资源解码失败（起播前会换下一条）
+        if (current()) {
+          _fail(
+            _decodeError,
+            short: '解码失败',
+            outcome: MagnetOutcome.decodeError,
+          );
+        }
+        return;
+      }
       if (!current()) return;
       if (_speed != 1) await _bestEffort(() => engine.setRate(_speed));
       if (_volume != 1) await _bestEffort(() => engine.setVolume(_volume));
@@ -565,11 +577,12 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           if (s != _session) return;
           s.stats = stats;
           final have = stats.fileBytes(stream.fileIndex);
-          // 校验已缓存的部分时不算停住
+          // 校验已缓存的部分时不算停住，也还没开始连节点
           if (have > s.downloaded || stats.initializing) {
             s.downloaded = have;
             s.sinceGrowth = 0;
           }
+          if (stats.initializing) s.sincePrepared = 0;
         } catch (_) {
           // 引擎一时没回：下一秒再问
         } finally {

@@ -124,6 +124,7 @@ class RqbitProcess implements MagnetEngine {
   Process? _process;
   RqbitEndpoint? _endpoint;
   Future<RqbitEndpoint>? _starting;
+  Future<void>? _reaping;
   final _log = ListQueue<String>();
 
   @override
@@ -142,7 +143,38 @@ class RqbitProcess implements MagnetEngine {
     return _starting ??= _launch().whenComplete(() => _starting = null);
   }
 
+  /// App 启动时调用一次（macOS）：上次崩溃留下的 rqbit 马上结束，不等到下次
+  /// 磁力播放。
+  Future<void> reapStale() => _reaping ??= () async {
+    if (!_supported || !Platform.isMacOS) return;
+    try {
+      final dir = await state();
+      // 已经在启动了：启动时自己会清
+      if (_process != null || _starting != null) return;
+      await _reapStale(File('${dir.path}${Platform.pathSeparator}rqbit.pid'));
+    } catch (_) {}
+  }();
+
+  /// 启动出的非预期错误（沙盒不让运行、目录建不了……）也算引擎的问题
   Future<RqbitEndpoint> _launch() async {
+    try {
+      return await _launchChecked();
+    } on MagnetEngineException {
+      rethrow;
+    } catch (e) {
+      final why = switch (e) {
+        ProcessException(:final message) => message,
+        FileSystemException(:final message) => message,
+        _ => '',
+      };
+      throw MagnetEngineException(
+        MagnetEngineError.crashed,
+        why.isEmpty ? '磁力引擎启动失败' : '磁力引擎启动失败：$why',
+      );
+    }
+  }
+
+  Future<RqbitEndpoint> _launchChecked() async {
     if (!_supported) {
       throw const MagnetEngineException(
         MagnetEngineError.unsupported,
@@ -161,6 +193,7 @@ class RqbitProcess implements MagnetEngine {
     final dir = await state();
     await dir.create(recursive: true);
     final pidFile = File('${dir.path}${Platform.pathSeparator}rqbit.pid');
+    await _reaping;
     if (Platform.isMacOS) await _reapStale(pidFile);
     final out = await downloads();
     await out.create(recursive: true);
@@ -355,10 +388,15 @@ class RqbitProcess implements MagnetEngine {
         .timeout(const Duration(milliseconds: 1500), onTimeout: () => false);
     if (!done) process.kill(ProcessSignal.sigkill);
     if (Platform.isMacOS) {
+      // 关的时候可能已经又启动了一个（写了它自己的 pid）：只删写着这个进程的
       final dir = await state();
-      await _deleteQuietly(
-        File('${dir.path}${Platform.pathSeparator}rqbit.pid'),
-      );
+      final pidFile = File('${dir.path}${Platform.pathSeparator}rqbit.pid');
+      try {
+        final json = jsonDecode(await pidFile.readAsString());
+        if (json is Map && json['pid'] == process.pid) {
+          await _deleteQuietly(pidFile);
+        }
+      } catch (_) {}
     }
   }
 
