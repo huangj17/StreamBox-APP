@@ -4,13 +4,13 @@
 
 ## 下载
 
-当前版本 **v0.9.1**（[更新内容](CHANGELOG.md#v091--2026-12-08)）：
+当前版本 **v0.10.0**（[更新内容](CHANGELOG.md#v0100--2026-12-11)）：
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| Android TV / Android 手机 | [StreamBox-v0.9.1-android.apk](https://github.com/huangj17/StreamBox-APP/releases/download/v0.9.1/StreamBox-v0.9.1-android.apk) | 安装后可在「设置 → 关于 → 软件更新」在线升级 |
-| Windows | [StreamBox-v0.9.1-windows.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.9.1/StreamBox-v0.9.1-windows.zip) | 解压后运行 `streambox.exe`；「软件更新」检查到新版本时会打开下载页面 |
-| macOS | [StreamBox-v0.9.1-macos.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.9.1/StreamBox-v0.9.1-macos.zip) | 未经 Apple 公证，首次打开被拦截时，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
+| Android TV / Android 手机 | [StreamBox-v0.10.0-android.apk](https://github.com/huangj17/StreamBox-APP/releases/download/v0.10.0/StreamBox-v0.10.0-android.apk) | 安装后可在「设置 → 关于 → 软件更新」在线升级 |
+| Windows | [StreamBox-v0.10.0-windows.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.10.0/StreamBox-v0.10.0-windows.zip) | 解压后运行 `streambox.exe`；「软件更新」检查到新版本时会打开下载页面 |
+| macOS | [StreamBox-v0.10.0-macos.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.10.0/StreamBox-v0.10.0-macos.zip) | 未经 Apple 公证，首次打开被拦截时，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
 
 历史版本见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
@@ -19,8 +19,9 @@
 - **液态玻璃界面**：顶部玻璃导航统一首页、片库、直播、我的、搜索、设置六个分区，焦点停在分区上即切换；页面背景跟随焦点换成当前片子的剧照。
 - **首页与详情**：主推区、继续观看和分类内容行；详情页按需跨站搜索同名片源，播放出错自动换线路或站点并说明原因。
 - **聚合搜索**：拼音首字母键盘、「大家都在搜」和扫码用手机输入；Android 支持遥控器语音键或键盘上的「语音输入」语音搜索。
-- **遥控播放**：底部集中显示时间轴和常用操作，选集、线路、音轨、字幕和弹幕在侧栏；左右键调整进度，松手自动跳转。
+- **遥控播放**：底部集中显示时间轴和常用操作，选集、线路、音轨、字幕和弹幕在侧栏；左右键调整进度（按住加速），松手自动跳转；电脑上进度条可以拖动。
 - **私人媒体服务器**：WebDAV、Emby、Jellyfin 作为配置源接入；使用时首页、片库、搜索和「我的」都换成服务器的内容，播放进度以服务器为准。
+- **磁力索引（电脑版）**：macOS 和 Windows 可以把影视索引站作为片源，边下边播其中的磁力资源；资源不行时自动换下一条，进度记在本机。
 - **电视直播**：频道列表加右侧预览，确认键全屏播放；有节目单时显示正在播出和后面两档。直播源在「设置 → 直播源」单独管理，点播换成私人服务器时直播照常可看。
 - **片源管理**：「设置 → 配置源」按公共片源和每个私人服务器分页；确认片源行即可设置首页、启停片源或重新检测。健康检测最多 6 个片源同时进行，完成即补位，单源 12 秒超时，并显示接口和起播耗时。
 
