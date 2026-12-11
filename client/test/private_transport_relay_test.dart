@@ -741,6 +741,13 @@ void main() {
         () => createPrivateVideoEngine(hardwareDecode: true, sessionUri: base),
         throwsFormatException,
       );
+      // 磁力用同一种令牌地址：不是中转发的地址一律不认，别的平台直接报错
+      expect(
+        () => createMagnetVideoEngine(hardwareDecode: true, sessionUri: base),
+        Platform.isMacOS || Platform.isWindows
+            ? throwsFormatException
+            : throwsUnsupportedError,
+      );
       // Revoke while open() is yielding to dispose its previous controller.
       final opening = engine.open(url);
       final closing = relay.close();

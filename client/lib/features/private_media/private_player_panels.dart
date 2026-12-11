@@ -4,11 +4,10 @@ part of 'private_player_screen.dart';
 /// 从「播放设置」进入的子菜单叠在上面，返回键回到播放设置；选中某一项后一次
 /// 关掉整组抽屉。和公共播放器（`player_panels.dart`）同一套样式。
 
-const _privateSpeeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const _privateSpeeds = playerSpeeds;
 const _privatePickCloseDelay = Duration(milliseconds: 160);
 
-String _privateSpeedLabel(double s) =>
-    s == s.truncateToDouble() ? '${s.toStringAsFixed(1)}×' : '$s×';
+String _privateSpeedLabel(double s) => playerSpeedLabel(s);
 
 /// 「第 3 集」；没有集数时用文件名 / 集名
 String _privateEpisodeName(PrivateItem e) =>
@@ -405,7 +404,7 @@ extension _PrivatePanels on _PrivatePlayerScreenState {
         ),
       ],
       Text(
-        '${_PrivatePlayerScreenState._clock(s.position)}  /  ${s.duration > Duration.zero ? _PrivatePlayerScreenState._clock(s.duration) : '时长未知'}',
+        '${playerClock(s.position)}  /  ${s.duration > Duration.zero ? playerClock(s.duration) : '时长未知'}',
         style: SbText.sub,
       ),
     ];
@@ -483,57 +482,4 @@ enum _OpenStage {
   /// 走到 [ceiling] 大概要多久
   final int millis;
   final String label;
-}
-
-/// 打开时代替图标圆的百分比进度环。换集、重试会换一个 key，从 0 开始。
-class _OpenProgress extends StatefulWidget {
-  const _OpenProgress({super.key, required this.stage});
-  final _OpenStage stage;
-
-  @override
-  State<_OpenProgress> createState() => _OpenProgressState();
-}
-
-class _OpenProgressState extends State<_OpenProgress>
-    with SingleTickerProviderStateMixin {
-  late final _c = AnimationController(vsync: this);
-  bool _started = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (_started) return;
-    _started = true;
-    _walk();
-  }
-
-  @override
-  void didUpdateWidget(_OpenProgress old) {
-    super.didUpdateWidget(old);
-    if (old.stage != widget.stage) _walk();
-  }
-
-  void _walk() {
-    final stage = widget.stage;
-    if (_c.value >= stage.ceiling) return;
-    unawaited(
-      _c.animateTo(
-        stage.ceiling,
-        duration: context.sbDur(Duration(milliseconds: stage.millis)),
-        curve: Curves.easeOutCubic,
-      ),
-    );
-  }
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AnimatedBuilder(
-    animation: _c,
-    builder: (_, _) => SbProgressRing(value: _c.value),
-  );
 }

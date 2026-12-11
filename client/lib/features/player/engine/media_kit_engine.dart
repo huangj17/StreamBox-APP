@@ -13,9 +13,13 @@ import 'video_engine.dart';
 ///
 /// 修复了旧代码 `vo: null` 的 bug（`vo=null` 是"禁用视频输出"而非"软解"）。
 /// 现在 `vo` 固定为 `gpu`，硬解由 libmpv 属性 `hwdec` 控制。
-class MediaKitEngine implements VideoEngine, AudioTrackControl {
+class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   final bool hardwareDecode;
   final PlaybackTarget target;
+
+  /// libmpv 等网络数据的上限。磁力的流在等数据块时连接一直开着、不回数据，
+  /// 要放宽很多。
+  final Duration networkTimeout;
 
   late final Player _player;
   late final VideoController _controller;
@@ -58,6 +62,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
 
   final _audioTracksCtrl = StreamController<List<AudioChoice>>.broadcast();
   final _currentAudioCtrl = StreamController<AudioChoice?>.broadcast();
+  final _audioPresenceCtrl = StreamController<bool>.broadcast();
   // 音轨 id → 原始 AudioTrack（setAudioTrack 需要原始对象）
   Map<String, AudioTrack> _audioById = const {};
   List<AudioChoice> _audioChoices = const [];
@@ -69,6 +74,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
   MediaKitEngine({
     required this.hardwareDecode,
     this.target = const PlaybackTarget.public(),
+    this.networkTimeout = const Duration(seconds: 10),
   }) {
     _player = Player(
       // bufferSize 对应 libmpv 的 demuxer-max-bytes/back-bytes，必须构造时传入
@@ -103,11 +109,11 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
   Future<void> _applyCacheTuning() async {
     final native = _player.platform;
     if (native is! NativePlayer) return;
-    const props = {
+    final props = {
       // 显式设防止未来升级变 yes（yes 会等缓存填满才起播，拖慢首帧）
       'cache-pause-initial': 'no',
       // media_kit 默认 5s，HLS master 握手慢时易误判
-      'network-timeout': '10',
+      'network-timeout': '${networkTimeout.inSeconds}',
       // 软解时多线程加速（默认 1）；hwdec=auto-safe 时影响小
       'vd-lavc-threads': '4',
     };
@@ -184,10 +190,12 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
             detail: audioDetail(t.codec, t.channelscount),
           ),
       ]);
+      // 文件打开后（有了真正的视频轨）才能判断有没有音轨
+      if (tracks.video.any((t) => t.id != 'auto' && t.id != 'no')) {
+        _audioPresenceCtrl.add(audio.isNotEmpty);
+      }
       // 只有一条音轨时没得选，播放器隐藏入口
-      _audioTracksCtrl.add(
-        _audioChoices.length > 1 ? _audioChoices : const [],
-      );
+      _audioTracksCtrl.add(_audioChoices.length > 1 ? _audioChoices : const []);
       unawaited(_publishAudio());
     });
 
@@ -226,7 +234,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
     final revision = ++_audioRevision;
     var id = _player.state.track.audio.id;
     final native = _player.platform;
-    if ((id == 'auto' || !_audioById.containsKey(id)) && native is NativePlayer) {
+    if ((id == 'auto' || !_audioById.containsKey(id)) &&
+        native is NativePlayer) {
       try {
         final actual = await native.getProperty('current-tracks/audio/id');
         if (actual.isNotEmpty) id = actual;
@@ -365,6 +374,9 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
   }
 
   @override
+  Stream<bool> get audioPresenceStream => _audioPresenceCtrl.stream.distinct();
+
+  @override
   Stream<List<AudioChoice>> get audioTracksStream => _audioTracksCtrl.stream;
 
   @override
@@ -421,6 +433,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl {
     await _currentSubtitleCtrl.close();
     await _audioTracksCtrl.close();
     await _currentAudioCtrl.close();
+    await _audioPresenceCtrl.close();
     await _player.dispose();
   }
 }

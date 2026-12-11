@@ -12,7 +12,6 @@ import '../../data/private_media/models.dart';
 import '../../data/private_media/playback_sync.dart';
 import '../../data/private_media/relay.dart';
 import '../../data/private_media/runtime.dart';
-import '../../ui/appearance.dart';
 import '../../ui/cards.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -29,6 +28,7 @@ import '../player/danmaku/danmaku_panel.dart';
 import '../player/engine/video_engine.dart';
 import '../player/engine/video_engine_factory.dart';
 import '../player/player_buffering.dart';
+import '../player/player_open_ring.dart';
 
 part 'private_player_panels.dart';
 
@@ -840,12 +840,6 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     super.dispose();
   }
 
-  static String _clock(Duration d) {
-    final seconds = (d.inSeconds % 60).toString().padLeft(2, '0');
-    if (d.inHours == 0) return '${d.inMinutes}:$seconds';
-    return '${d.inHours}:${(d.inMinutes % 60).toString().padLeft(2, '0')}:$seconds';
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = _session;
@@ -886,9 +880,12 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                         child: SbStateView(
                           key: ValueKey((_error != null, _ended, _exiting)),
                           leading: opening
-                              ? _OpenProgress(
+                              ? PlayerOpenRing(
                                   key: ValueKey(_generation),
-                                  stage: _stage,
+                                  ceiling: _stage.ceiling,
+                                  duration: Duration(
+                                    milliseconds: _stage.millis,
+                                  ),
                                 )
                               : null,
                           detail: opening ? _stage.label : null,
@@ -959,7 +956,10 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
                             horizontal: 28,
                             vertical: 12,
                           ),
-                          child: Text(_clock(s.position), style: SbText.h3),
+                          child: Text(
+                            playerClock(s.position),
+                            style: SbText.h3,
+                          ),
                         ),
                       ),
                     ),

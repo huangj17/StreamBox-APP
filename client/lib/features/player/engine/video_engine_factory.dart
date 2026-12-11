@@ -39,3 +39,20 @@ VideoEngine createPrivateVideoEngine({
   }
   return NativeEngine(target: target);
 }
+
+/// 磁力：只在 macOS / Windows，播放器经本机中转读 rqbit 的流（令牌地址固定在
+/// [PlaybackTarget.privateSession]）。rqbit 等数据块时连接开着不回数据，
+/// libmpv 的网络超时放宽到 120 秒；别的平台直接报错。
+VideoEngine createMagnetVideoEngine({
+  required bool hardwareDecode,
+  required Uri sessionUri,
+}) {
+  if (!(Platform.isMacOS || Platform.isWindows)) {
+    throw UnsupportedError('磁力播放只支持 macOS 和 Windows');
+  }
+  return MediaKitEngine(
+    hardwareDecode: hardwareDecode,
+    target: PlaybackTarget.privateSession(sessionUri),
+    networkTimeout: const Duration(seconds: 120),
+  );
+}

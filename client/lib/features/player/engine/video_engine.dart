@@ -65,6 +65,12 @@ class AudioChoice {
 }
 
 /// 能切音轨的引擎。不是每个引擎都支持，播放器用 `is` 判断后再显示入口。
+/// 能报告片源有没有音轨的引擎（磁力资源偶尔只有画面）
+abstract interface class AudioPresence {
+  /// 文件打开、知道有哪些轨道后发出：true = 有音轨
+  Stream<bool> get audioPresenceStream;
+}
+
 abstract interface class AudioTrackControl {
   /// 片源里的音轨。只有一条或取不到时为空列表。
   Stream<List<AudioChoice>> get audioTracksStream;
