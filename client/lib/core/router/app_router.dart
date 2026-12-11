@@ -17,7 +17,7 @@ import '../../features/home/home_screen.dart';
 import '../../features/library/library_screen.dart';
 import '../../features/live/live_screen.dart';
 import '../../features/live/live_subscriptions_screen.dart';
-import '../../features/magnet/magnet_detail_rows.dart';
+import '../../features/magnet/magnet_play_request.dart';
 import '../../features/magnet/magnet_player_screen.dart';
 import '../../features/mine/mine_screen.dart';
 import '../../features/player/player_screen.dart';
@@ -46,7 +46,6 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
       '/detail',
       '/aggregate-detail',
       '/player',
-      '/magnet-player',
       '/category',
       '/source',
     }.contains(state.uri.path)) {
@@ -207,14 +206,20 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
       },
     ),
     GoRoute(
-      // 磁力：只在电脑上、用着公共片源时（上面的 redirect 已经挡住私人模式）
+      // 磁力：只在电脑上、正用着请求里的那个磁力索引片源时（公共片源和别的
+      // 私人片源下都进不去）
       path: '/magnet-player',
       redirect: (context, state) {
-        final supported = ProviderScope.containerOf(
-          context,
-          listen: false,
-        ).read(magnetSupportedProvider);
-        return supported && state.extra is MagnetPlayRequest ? null : '/';
+        final container = ProviderScope.containerOf(context, listen: false);
+        final request = state.extra;
+        final active = container.read(activePrivateConnectionProvider);
+        final ok =
+            container.read(magnetSupportedProvider) &&
+            request is MagnetPlayRequest &&
+            active != null &&
+            active.kind == PrivateKind.magnet &&
+            active.id == request.connection.id;
+        return ok ? null : '/';
       },
       pageBuilder: (context, state) => sbPage(
         state,

@@ -10,11 +10,14 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../core/platform/platform_service.dart';
 import '../../data/magnet/magnet_index_api.dart';
 import '../../data/magnet/magnet_models.dart';
-import '../../data/magnet/magnet_progress_store.dart';
 import '../../data/magnet/magnet_providers.dart';
+import '../../data/magnet/magnet_source_adapter.dart' show magnetEpisodeNote;
 import '../../data/magnet/magnet_stream_service.dart';
 import '../../data/magnet/rqbit/rqbit_client.dart';
+import '../../data/private_media/models.dart';
 import '../../data/private_media/relay.dart';
+import '../../data/private_media/runtime.dart';
+import '../../data/private_media/store.dart';
 import '../../ui/cards.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
@@ -29,7 +32,7 @@ import '../player/engine/video_engine.dart';
 import '../player/engine/video_engine_factory.dart';
 import '../player/player_buffering.dart';
 import '../player/player_open_ring.dart';
-import 'magnet_detail_rows.dart' show MagnetPlayRequest;
+import 'magnet_play_request.dart';
 import 'magnet_format.dart';
 
 part 'magnet_player_panels.dart';
@@ -213,7 +216,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   int _tries = 1;
   static const _maxTries = 3;
   String? _appVersion;
-  late final MagnetIndexApi? _api;
+
+  /// 片源的索引接口（片源已经换走时为 null）
+  late final Future<MagnetIndexApi?> _api;
 
   // 倍速、音量跟着播放器走，换集后保留
   double _speed = 1, _volume = 1;
@@ -229,7 +234,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   // 关播放器（dispose）时还要用：先拿好，那时 ref 已经不能用了
   late final MagnetStreamService _service;
-  late final MagnetProgressStore _progress;
+
+  /// 进度记在片源的本机播放记录里（继续观看、详情页都看它）
+  late final PrivateStore _store;
+  late final StateController<int> _revision;
 
   /// 给 `magnet_player_panels.dart` 里的扩展用
   void _redraw([VoidCallback? change]) => setState(change ?? () {});
@@ -239,8 +247,17 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     super.initState();
     _showing.add(this);
     _service = ref.read(magnetStreamServiceProvider);
-    _progress = ref.read(magnetProgressStoreProvider);
-    _api = ref.read(magnetIndexApiProvider);
+    final c = _request.connection;
+    _store = ref.read(privateStoreProvider);
+    _revision = ref.read(privateCatalogRevisionProvider(c.id).notifier);
+    try {
+      _api = privateMagnetOf(
+        ref.read(privateAdapterProvider(c)),
+      ).then((a) => a?.api, onError: (Object _) => null);
+    } catch (_) {
+      // 片源已经换走
+      _api = Future.value();
+    }
     unawaited(
       ref
           .read(magnetAppVersionProvider.future)
@@ -288,24 +305,34 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     _session = null;
     if (s != null) {
       // 先记下进度再收尾：换资源时新的那条从这里接着播
-      _finished = (s.started ? _saveProgress(s) : Future<void>.value()).then(
-        (_) => s.finish(_service),
-      );
+      _finished = (s.started ? _saveProgress(s) : Future<void>.value()).then((
+        _,
+      ) {
+        // 继续观看、详情页的进度跟着更新
+        if (s.started && _revision.mounted) _revision.state++;
+        return s.finish(_service);
+      });
     }
     return _finished;
   }
 
-  MagnetProgress? _progressOf(int? episode) =>
-      _progress.get(_request.media.id, _request.season, episode);
+  /// 本机播放记录里的这一集
+  PrivateItem? _recordOf(int? episode) {
+    final id = _request.record(episode).id;
+    return _store
+        .history(_request.connection.id)
+        .where((i) => i.id == id)
+        .firstOrNull;
+  }
 
   /// 这一集的资源：挑好的那条（只对详情页点的那一集）、上次播的那条排在前面
   Future<List<MagnetSource>> _loadSources(int? episode) async {
-    final api = _api;
+    final api = await _api;
     if (api == null) {
-      throw const MagnetIndexException('磁力播放没有启用');
+      throw const MagnetIndexException('片源已经切换，请重新打开');
     }
     final r = await api.playSources(
-      _request.media.id,
+      _request.media,
       season: _request.season,
       episode: episode,
     );
@@ -315,7 +342,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     }
 
     if (episode == _request.episode) add(_request.preferred);
-    final last = _progressOf(episode)?.infoHash;
+    final last = _recordOf(episode)?.source;
     if (last != null) {
       add(r.items.where((i) => i.infoHash == last).firstOrNull);
     }
@@ -416,9 +443,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       setState(() {});
       Duration resumeAt() {
         if (_replayFromStart) return Duration.zero;
-        final p = _progressOf(episode);
-        if (p == null || p.finished) return Duration.zero;
-        return _bounded(s, Duration(milliseconds: p.positionMs));
+        final p = _recordOf(episode);
+        if (p == null || p.isFinished()) return Duration.zero;
+        return _bounded(s, p.position);
       }
 
       final start = resumeAt();
@@ -628,21 +655,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   Future<void> _saveProgress(_Session s) async {
     if (!s.started || s.position <= Duration.zero) return;
-    final stream = s.stream;
-    await _bestEffort(
-      () => _progress.save(
-        _request.media.id,
-        s.season,
-        s.episode,
-        MagnetProgress(
-          positionMs: s.position.inMilliseconds,
-          durationMs: s.duration.inMilliseconds,
-          updatedAt: DateTime.now(),
-          infoHash: stream?.infoHash,
-          fileIndex: stream?.fileIndex,
-        ),
-      ),
+    final item = _request.record(
+      s.episode,
+      position: s.position,
+      duration: s.duration,
+      source: s.stream?.infoHash ?? s.source.infoHash,
     );
+    await _bestEffort(() => _store.checkpoint(_request.connection.id, item));
   }
 
   void _complete(_Session s) {
@@ -790,21 +809,21 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   /// 告诉索引这条资源能不能播（帮它给资源排序）。同一次尝试同一个结果只报
   /// 一次，失败不影响播放。
   void _report(_Session s, MagnetOutcome outcome) {
-    final api = _api;
-    if (api == null || !s.reported.add(outcome)) return;
+    if (!s.reported.add(outcome)) return;
+    final report = MagnetPlaybackReport(
+      infoHash: s.source.infoHash,
+      outcome: outcome,
+      platform: _platform,
+      fileIndex: s.stream?.fileIndex,
+      startupMs: outcome == MagnetOutcome.started
+          ? s.clock.elapsedMilliseconds
+          : null,
+      appVersion: _appVersion,
+    );
     unawaited(
-      api.report(
-        MagnetPlaybackReport(
-          infoHash: s.source.infoHash,
-          outcome: outcome,
-          platform: _platform,
-          fileIndex: s.stream?.fileIndex,
-          startupMs: outcome == MagnetOutcome.started
-              ? s.clock.elapsedMilliseconds
-              : null,
-          appVersion: _appVersion,
-        ),
-      ),
+      _api.then((api) async {
+        await api?.report(report);
+      }, onError: (Object _) {}),
     );
   }
 
@@ -1033,7 +1052,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   }
 
   String get _title {
-    final name = _request.displayTitle;
+    final name = _request.title;
     final ep = _episode;
     return ep == null ? name : '$name · 第 $ep 集';
   }

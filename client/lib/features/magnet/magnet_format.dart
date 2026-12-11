@@ -45,7 +45,3 @@ String magnetSourceDetail(MagnetSource s) {
     if (!s.metaReady) '待取文件列表',
   ].join(' · ');
 }
-
-/// 选集卡片的说明：「1080P · 中字 · 6 个资源」
-String magnetEpisodeNote(MagnetEpisode e) =>
-    [?_quality(e.best), if (e.hasCnSub) '中字', '${e.sources} 个资源'].join(' · ');

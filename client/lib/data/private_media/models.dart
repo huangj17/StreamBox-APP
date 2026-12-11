@@ -81,13 +81,15 @@ class PrivateItem {
     this.season,
     this.episode,
     this.played = false,
+    this.source,
   });
   final String id, title;
   final MediaKind kind;
   final Uri? image;
   final Duration position, duration;
 
-  // 以下是首页、片库展示用的元数据，只在内存里，不写进收藏和播放记录。
+  // 以下是首页、片库展示用的元数据，只在内存里，不写进收藏和播放记录（封面、
+  // 剧名、季和集例外：继续观看卡片要用，见 [toMap]）。
 
   /// 横版背景图（舞台背景、继续观看卡片）；没有时用 [image]
   final Uri? backdrop;
@@ -106,6 +108,9 @@ class PrivateItem {
 
   /// 服务器记的「已看过」（看完后进度会清零，只看进度认不出来）
   final bool played;
+
+  /// 上次播的那个资源（磁力：种子的 infoHash），续播时先试它
+  final String? source;
 
   /// 看过：服务器标记过，或者进度到了片尾
   bool get watched => played || isFinished();
@@ -138,21 +143,39 @@ class PrivateItem {
     season: season,
     episode: episode,
     played: played,
+    source: source,
   );
+
+  /// 收藏和播放记录。除了编号、名称、进度，还记封面、剧名、季和集（磁力索引
+  /// 的继续观看卡片没有服务器可问），以及上次播的资源。旧记录没有这几项。
   Map<String, dynamic> toMap() => {
     'id': id,
     'title': title,
     'kind': kind.name,
     'position': position.inMilliseconds,
     'duration': duration.inMilliseconds,
+    'image': ?image?.toString(),
+    'seriesName': ?seriesName,
+    'season': ?season,
+    'episode': ?episode,
+    'source': ?source,
   };
-  factory PrivateItem.fromMap(Map m) => PrivateItem(
-    id: m['id'],
-    title: m['title'],
-    kind: MediaKind.values.byName(m['kind']),
-    position: Duration(milliseconds: m['position'] ?? 0),
-    duration: Duration(milliseconds: m['duration'] ?? 0),
-  );
+  factory PrivateItem.fromMap(Map m) {
+    T? opt<T>(String key) => m[key] is T ? m[key] as T : null;
+    final image = opt<String>('image');
+    return PrivateItem(
+      id: m['id'],
+      title: m['title'],
+      kind: MediaKind.values.byName(m['kind']),
+      position: Duration(milliseconds: m['position'] ?? 0),
+      duration: Duration(milliseconds: m['duration'] ?? 0),
+      image: image == null ? null : Uri.tryParse(image),
+      seriesName: opt<String>('seriesName'),
+      season: opt<int>('season'),
+      episode: opt<int>('episode'),
+      source: opt<String>('source'),
+    );
+  }
 }
 
 class PrivateStream {

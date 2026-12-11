@@ -13,7 +13,6 @@ import 'core/platform/platform_service.dart';
 import 'data/cover/cover_cache.dart';
 import 'data/cover/providers.dart';
 import 'data/local/danmaku_settings.dart';
-import 'data/magnet/magnet_progress_store.dart';
 import 'data/magnet/magnet_providers.dart';
 import 'data/magnet/magnet_settings.dart';
 import 'data/magnet/rqbit/rqbit_process.dart';
@@ -80,7 +79,6 @@ void main() async {
   final privateStore = PrivateStore();
   late final DanmakuSettings danmakuSettings;
   late final MagnetSettings magnetSettings;
-  late final MagnetProgressStore magnetProgress;
 
   await Future.wait([
     sourceStorage.init(),
@@ -94,11 +92,6 @@ void main() async {
     privateStore.init(),
     DanmakuSettings.open().then((s) => danmakuSettings = s),
     MagnetSettings.open().then((s) => magnetSettings = s),
-    // 磁力播放只在电脑上有：其他平台不建这个盒子
-    (MagnetSupport.platformSupported
-            ? MagnetProgressStore.open()
-            : Future.value(MagnetProgressStore.memory()))
-        .then((s) => magnetProgress = s),
   ]);
 
   // 限制内存中图片缓存（默认 100MB / 1000 张，降至 50MB / 200 张以控制内存）
@@ -120,7 +113,6 @@ void main() async {
         privateStoreProvider.overrideWithValue(privateStore),
         danmakuSettingsProvider.overrideWith((_) => danmakuSettings),
         magnetSettingsProvider.overrideWith((_) => magnetSettings),
-        magnetProgressStoreProvider.overrideWith((_) => magnetProgress),
       ],
       child: const StreamBoxApp(),
     ),

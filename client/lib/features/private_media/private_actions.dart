@@ -43,7 +43,12 @@ Future<void> _playFrom(
   PrivateItem item,
   FocusNode? origin, {
   List<PrivateItem> episodes = const [],
+  MagnetSource? preferred,
 }) async {
+  if (connection.kind == PrivateKind.magnet) {
+    await _playMagnet(context, connection, item, origin, preferred: preferred);
+    return;
+  }
   if (PrivatePlayerScreen.showing) return;
   final PrivatePlayback target = (
     connection: connection,
@@ -52,6 +57,86 @@ Future<void> _playFrom(
   );
   await context.push('/private-player', extra: target);
   _restoreFocus(origin);
+}
+
+/// 正在取这一集的资源信息（连按两下只开一个播放器）
+bool _magnetOpening = false;
+
+/// 磁力索引片源：电影或一集进磁力播放器（选集、上下集用这一季有资源的集）。
+/// [preferred]：「选择资源」里挑好的那条，先试它。
+Future<void> _playMagnet(
+  BuildContext context,
+  PrivateConnection connection,
+  PrivateItem item,
+  FocusNode? origin, {
+  MagnetSource? preferred,
+}) async {
+  if (MagnetPlayerScreen.showing || _magnetOpening) return;
+  final container = ProviderScope.containerOf(context, listen: false);
+  if (!container.read(magnetEngineAvailableProvider)) {
+    SbToast.show(
+      kDebugMode
+          ? '没有找到 rqbit：先在 client/ 下运行 tool/fetch_rqbit.sh，再重新构建'
+          : '这个安装包缺少磁力播放组件，请重新下载安装最新版本',
+      icon: Icons.info_outline_rounded,
+      tone: SbTone.warn,
+    );
+    return;
+  }
+  _magnetOpening = true;
+  MagnetPlayRequest? request;
+  try {
+    final adapter = await privateMagnetOf(
+      container.read(privateAdapterProvider(connection)),
+    );
+    if (adapter != null) {
+      request = await magnetPlayRequestFor(
+        adapter,
+        connection,
+        item,
+        preferred: preferred,
+      );
+    }
+  } catch (_) {
+    request = null;
+  } finally {
+    _magnetOpening = false;
+  }
+  if (!context.mounted) return;
+  if (request == null) {
+    SbToast.show(
+      '取不到这部片子的资源信息，请检查索引服务器',
+      icon: Icons.error_outline,
+      tone: SbTone.bad,
+    );
+    return;
+  }
+  await context.push('/magnet-player', extra: request);
+  _restoreFocus(origin);
+}
+
+/// 磁力索引片源里一部电影或一集的「选择资源」：挑一条直接播
+void _chooseMagnetSource(
+  BuildContext context,
+  PrivateConnection connection,
+  PrivateItem item,
+) {
+  final id = MagnetItemId.parse(item.id);
+  if (id == null || id.isSeason) return;
+  final origin = FocusManager.instance.primaryFocus;
+  unawaited(
+    showMagnetSourcesSheet(
+      context,
+      (
+        connection: connection,
+        media: id.media,
+        season: id.season,
+        episode: id.episode,
+      ),
+      onPick: (s) =>
+          unawaited(_playFrom(context, connection, item, origin, preferred: s)),
+    ),
+  );
 }
 
 /// OK（首页、片库的私人片子）：在当前分区里打开下一层，目录是海报网格，其他
@@ -192,6 +277,13 @@ Future<void> showPrivateTitleMenu(
           debugLabel: 'menu-info',
           onSelected: () => showPrivateDetails(context, ref, title),
         ),
+        if (connection.kind == PrivateKind.magnet)
+          SbMenuItem(
+            icon: Icons.swap_horiz_rounded,
+            title: '选择资源',
+            debugLabel: 'menu-sources',
+            onSelected: () => _chooseMagnetSource(context, connection, item),
+          ),
       ] else
         SbMenuItem(
           icon: Icons.folder_open_rounded,

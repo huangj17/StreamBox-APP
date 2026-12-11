@@ -10,13 +10,16 @@ import 'package:streambox/data/cover/providers.dart';
 import 'package:streambox/data/magnet/magnet_cache.dart';
 import 'package:streambox/data/magnet/magnet_index_api.dart';
 import 'package:streambox/data/magnet/magnet_models.dart';
-import 'package:streambox/data/magnet/magnet_progress_store.dart';
 import 'package:streambox/data/magnet/magnet_providers.dart';
+import 'package:streambox/data/magnet/magnet_source_adapter.dart';
 import 'package:streambox/data/magnet/magnet_stream_service.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_client.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
+import 'package:streambox/data/private_media/models.dart';
+import 'package:streambox/data/private_media/runtime.dart';
+import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
-import 'package:streambox/features/magnet/magnet_detail_rows.dart';
+import 'package:streambox/features/magnet/magnet_play_request.dart';
 import 'package:streambox/features/magnet/magnet_player_screen.dart';
 import 'package:streambox/features/player/engine/video_engine.dart';
 import 'package:streambox/ui/appearance.dart';
@@ -29,8 +32,35 @@ import 'support/sb_harness.dart';
 Duration _s(int seconds) => Duration(seconds: seconds);
 final _a = 'a' * 40, _b = 'b' * 40, _c = 'c' * 40;
 final _loopback = Uri.parse('http://127.0.0.1:12345/session');
-const _show = MagnetMedia(id: 'm1', title: '某剧', movie: false);
-const _movie = MagnetMedia(id: 'm2', title: '某电影', movie: true);
+typedef _Media = ({String id, String title, bool movie});
+const _Media _show = (id: 'm1', title: '某剧', movie: false);
+const _Media _movie = (id: 'm2', title: '某电影', movie: true);
+final _index = PrivateConnection(
+  id: 'idx',
+  name: '索引',
+  kind: PrivateKind.magnet,
+  base: Uri.parse('https://index.test'),
+);
+
+/// 片源的本机播放记录（内存里）
+class _Records extends PrivateStore {
+  final items = <PrivateItem>[];
+  final saved = <String>[];
+
+  PrivateItem? get(String id) => items.where((i) => i.id == id).firstOrNull;
+
+  @override
+  List<PrivateItem> history(String id) => List.unmodifiable(items);
+
+  @override
+  Future<void> checkpoint(String id, PrivateItem item) async {
+    saved.add(id);
+    items
+      ..removeWhere((i) => i.id == item.id)
+      ..insert(0, item);
+  }
+}
+
 const _eps = [
   MagnetEpisode(episode: 1, sources: 2, best: '1080P'),
   MagnetEpisode(episode: 2, sources: 2, best: '1080P'),
@@ -224,7 +254,7 @@ class _Engine extends FakeLiveEngine
 class _Harness {
   final index = _Index();
   final service = _Service();
-  final store = MagnetProgressStore.memory();
+  final store = _Records();
   final settings = _Settings();
   final engines = <_Engine>[];
   final relays = <(Uri, Uri, Map<String, String>)>[];
@@ -233,15 +263,16 @@ class _Harness {
 
   Future<void> open(
     WidgetTester t, {
-    MagnetMedia media = _show,
+    _Media media = _show,
     int? episode = 2,
     MagnetSource? preferred,
     bool start = true,
   }) async {
     useTvScreen(t);
     final request = MagnetPlayRequest(
-      media: media,
-      displayTitle: media.title,
+      connection: _index,
+      media: media.id,
+      title: media.title,
       season: media.movie ? null : 1,
       episode: media.movie ? null : episode,
       episodes: media.movie ? const [] : _eps,
@@ -255,9 +286,11 @@ class _Harness {
           appearanceProvider.overrideWith(
             (ref) => AppearanceNotifier(null)..setReduceMotion(true),
           ),
-          magnetIndexApiProvider.overrideWithValue(index),
+          privateAdapterProvider(
+            _index,
+          ).overrideWith((_) => MagnetIndexAdapter(_index, api: index)),
+          privateStoreProvider.overrideWithValue(store),
           magnetStreamServiceProvider.overrideWithValue(service),
-          magnetProgressStoreProvider.overrideWith((_) => store),
           magnetAppVersionProvider.overrideWith((ref) async => '9.9.9'),
           playerSettingsStorageProvider.overrideWithValue(settings),
           magnetPlayerRelayProvider.overrideWithValue((
@@ -382,15 +415,14 @@ void main() {
 
   testWidgets('先试挑好的资源；没挑时先试上次播的那条，从上次的位置接着播', (t) async {
     final h = _Harness();
-    await h.store.save(
-      'm1',
-      1,
-      2,
-      MagnetProgress(
-        positionMs: 90000,
-        durationMs: 2400000,
-        updatedAt: DateTime(2026),
-        infoHash: _b,
+    h.store.items.add(
+      PrivateItem(
+        id: 'm1:1:2',
+        title: '第 2 集',
+        kind: MediaKind.episode,
+        position: _s(90),
+        duration: const Duration(minutes: 40),
+        source: _b,
       ),
     );
     await h.open(t);
@@ -458,9 +490,15 @@ void main() {
     expect(h.index.asked, [2, 3]);
     expect(h.service.prepared.last, (_c, 3));
     expect(h.service.released, [_a]);
-    final saved = h.store.get('m1', 1, 2)!;
-    expect(saved.infoHash, _a);
-    expect(saved.positionMs, greaterThan(0));
+    // 进度记在片源的本机播放记录里：继续观看卡片要的封面、剧名、季和集都有
+    final saved = h.store.get('m1:1:2')!;
+    expect(saved.source, _a);
+    expect(saved.position, greaterThan(Duration.zero));
+    expect(
+      (saved.kind, saved.title, saved.seriesName, saved.season, saved.episode),
+      (MediaKind.episode, '第 2 集', '某剧', 1, 2),
+    );
+    expect(h.store.saved.toSet(), {'idx'});
     await h.advance(t);
 
     await _key(t, LogicalKeyboardKey.contextMenu);
@@ -510,7 +548,7 @@ void main() {
     expect(find.text('打开磁力'), findsOneWidget);
     expect(h.service.released, [_a]);
     expect(h.engines.single.disposed, isTrue);
-    expect(h.store.get('m2', null, null), isNotNull);
+    expect(h.store.get('m2')?.kind, MediaKind.movie);
   });
 
   group('换资源', () {
@@ -613,7 +651,7 @@ void main() {
       expect(h.service.prepared.last, (_b, 2));
       expect(h.service.released, [_a]);
       expect(h.engines.last.starts.last, _s(6));
-      expect(h.store.get('m1', 1, 2)!.infoHash, _a);
+      expect(h.store.get('m1:1:2')!.source, _a);
       await h.advance(t);
       expect(h.index.outcomes.last, (_b, 'started'));
       SbToast.current.value = null;

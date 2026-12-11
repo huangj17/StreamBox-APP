@@ -41,8 +41,7 @@ import 'package:streambox/features/source/providers/source_provider.dart';
 import 'package:streambox/features/source/source_manage_page.dart';
 import 'package:streambox/features/update/app_update_controller.dart';
 import 'package:streambox/main.dart';
-import 'package:streambox/data/magnet/magnet_models.dart';
-import 'package:streambox/features/magnet/magnet_detail_rows.dart';
+import 'package:streambox/features/magnet/magnet_play_request.dart';
 import 'package:streambox/features/magnet/magnet_player_screen.dart';
 import 'package:streambox/ui/backdrop.dart';
 import 'package:streambox/ui/root.dart';
@@ -830,6 +829,18 @@ void main() {
       expect(f.path, '/', reason: path);
       f.expectPrivate('A', '/');
     }
+    // 磁力播放器只给磁力索引片源：Jellyfin 账号拿着自己的连接也进不去
+    await f.go(
+      tester,
+      '/magnet-player',
+      extra: MagnetPlayRequest(
+        connection: f.accounts.connections.first,
+        media: 'm',
+        title: '某剧',
+      ),
+    );
+    expect(f.path, '/');
+    f.expectPrivate('A', '/');
     // 直播源设置不跟着点播片源走：用着私人服务器也能打开
     await f.go(tester, '/live/subscriptions');
     expect(f.path, '/live/subscriptions');
@@ -898,12 +909,19 @@ void main() {
     expect(f.path, '/');
     expect(find.byType(HomeScreen), findsOneWidget);
     expect(f.media['A']!.played, isEmpty);
-    // 磁力播放器：参数不对、或者不是电脑（测试默认是 Android）都回首页
+    // 磁力播放器只给正在用的磁力索引片源：公共片源下（参数不对、不是电脑）
+    // 都回首页
     for (final extra in <Object?>[
       null,
-      const MagnetPlayRequest(
-        media: MagnetMedia(id: 'm', title: '某剧', movie: true),
-        displayTitle: '某剧',
+      MagnetPlayRequest(
+        connection: PrivateConnection(
+          id: 'idx',
+          name: '索引',
+          kind: PrivateKind.magnet,
+          base: Uri.parse('http://192.168.1.10:4000'),
+        ),
+        media: 'm',
+        title: '某剧',
       ),
     ]) {
       await f.go(tester, '/magnet-player', extra: extra);

@@ -1,16 +1,19 @@
 import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:streambox/data/magnet/magnet_index_api.dart';
+import 'package:streambox/data/magnet/magnet_providers.dart';
 import 'package:streambox/data/magnet/magnet_source_adapter.dart';
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/magnet/magnet_play_request.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/ui/root.dart';
 import 'package:streambox/ui/shell.dart';
@@ -86,11 +89,22 @@ Map<String, Object?> _detail(
   'backfill': {'state': backfill},
 };
 
+/// 进了磁力播放器的请求
+MagnetPlayRequest? _played;
+
 Future<void> _pump(WidgetTester t, _Index index) async {
   useTvScreen(t);
+  _played = null;
   final router = GoRouter(
     initialLocation: '/library',
     routes: [
+      GoRoute(
+        path: '/magnet-player',
+        builder: (_, s) {
+          final r = _played = s.extra! as MagnetPlayRequest;
+          return Center(child: Text('磁力播放 ${r.title} ${r.episode}'));
+        },
+      ),
       ShellRoute(
         pageBuilder: (_, s, child) =>
             sbPage(s, SbShell(location: s.uri.path, child: child)),
@@ -120,6 +134,7 @@ Future<void> _pump(WidgetTester t, _Index index) async {
             ),
           ),
         ),
+        magnetEngineAvailableProvider.overrideWithValue(true),
         historyStorageProvider.overrideWithValue(home.FakeHistory([])),
         favoriteStorageProvider.overrideWithValue(home.FakeFavorites()),
       ],
@@ -191,6 +206,78 @@ void main() {
     expect(find.text('01'), findsOneWidget);
     expect(find.text('第 1 集'), findsWidgets);
     expect(find.text('6 个资源 · 1080P · 中字'), findsOneWidget);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('播放进磁力播放器，带上这一季有资源的集；菜单里选资源后先试那条', (t) async {
+    final index = _Index();
+    index.routes['/api/v1/media/list'] = (_) => {
+      'items': [_card('s1', '漫长的季节')],
+      'total': 1,
+    };
+    index.routes['/api/v1/media/s1'] = (_) =>
+        _detail('s1', '漫长的季节', magnets: 9);
+    index.routes['/api/v1/media/s1/episodes'] = (_) => {
+      'seasons': [
+        {
+          'season': 1,
+          'name': '第一季',
+          'episodes': [
+            for (final e in [1, 2, 3])
+              {'episode': e, 'sources': 3, 'best': '1080P', 'hasCnSub': false},
+          ],
+          'packs': 0,
+        },
+      ],
+    };
+    index.routes['/api/v1/media/s1/play-sources'] = (u) => {
+      'media': {'id': 's1', 'title': '漫长的季节', 'mediaType': 'TV'},
+      'season': 1,
+      'episode': int.parse(u.queryParameters['episode']!),
+      'items': [
+        for (final g in ['甲组', '乙组'])
+          {
+            'resourceId': g,
+            'infoHash': (g == '甲组' ? 'a' : 'b') * 40,
+            'magnet': 'magnet:?xt=urn:btih:${(g == '甲组' ? 'a' : 'b') * 40}',
+            'title': 'S01E02 1080p',
+            'group': g,
+            'resolution': '1080P',
+            'meta': 'ok',
+          },
+      ],
+    };
+    await _pump(t, index);
+    await _openFirst(t);
+    expect(find.text('播放'), findsOneWidget);
+
+    await t.sendKeyEvent(LogicalKeyboardKey.select);
+    await t.pumpAndSettle();
+    expect(find.text('磁力播放 漫长的季节 1'), findsOneWidget);
+    expect(_played!.connection, same(_magnet));
+    expect(
+      (_played!.media, _played!.season, _played!.preferred),
+      ('s1', 1, null),
+    );
+    expect(_played!.episodes.map((e) => e.episode), [1, 2, 3]);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+
+    // 第 2 集上按菜单键：选择资源，挑第二条
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await t.pumpAndSettle();
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pumpAndSettle();
+    expect(home.focusLabel, 'private-episode-1');
+    await t.sendKeyEvent(LogicalKeyboardKey.contextMenu);
+    await t.pumpAndSettle();
+    await t.tap(find.text('选择资源'));
+    await t.pumpAndSettle();
+    expect(find.text('第 2 集 · 选择资源'), findsOneWidget);
+    await t.tap(find.text('1080P · 乙组'));
+    await t.pumpAndSettle();
+    expect(find.text('磁力播放 漫长的季节 2'), findsOneWidget);
+    expect(_played!.preferred?.group, '乙组');
     expect(t.takeException(), isNull);
   });
 

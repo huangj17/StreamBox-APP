@@ -124,13 +124,13 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
 
   /// 选集里每一集的小字：资源情况、看过 / 看到哪
   String _episodeNote(MagnetEpisode e) {
-    final p = _progressOf(e.episode);
+    final p = _recordOf(e.episode);
     return [
       magnetEpisodeNote(e),
-      if (p != null && p.finished)
+      if (p != null && p.isFinished())
         '看过'
-      else if (p != null && p.positionMs > 0)
-        '看到 ${playerClock(Duration(milliseconds: p.positionMs))}',
+      else if (p != null && p.position > Duration.zero)
+        '看到 ${playerClock(p.position)}',
     ].join(' · ');
   }
 

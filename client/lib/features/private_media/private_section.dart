@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/router/locations.dart';
+import '../../data/magnet/magnet_models.dart' show MagnetSource;
+import '../../data/magnet/magnet_providers.dart';
 import '../../data/magnet/magnet_source_adapter.dart';
 import '../../data/models/video_item.dart';
 import '../../data/private_media/models.dart';
@@ -29,6 +32,9 @@ import '../home/home_screen.dart';
 import '../library/library_data.dart';
 import '../library/library_grid.dart';
 import '../magnet/magnet_backfill.dart';
+import '../magnet/magnet_play_request.dart';
+import '../magnet/magnet_player_screen.dart';
+import '../magnet/magnet_sources_sheet.dart';
 import '../search/search_screen.dart';
 import '../shared/title_page.dart';
 import 'private_library_screen.dart';
