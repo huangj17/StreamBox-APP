@@ -35,7 +35,7 @@
 			<true/>
 		</dict>
 		<key>NSLocalNetworkUsageDescription</key>
-		<string>访问你添加的局域网片源和私人媒体服务器，以浏览目录和播放视频。</string>
+		<string>访问你添加的局域网片源和私人媒体服务器，以浏览目录和播放视频；查找同一 Wi-Fi 里的电视并把视频投屏过去。</string>
 		<key>UIApplicationSceneManifest</key>
 		<dict>
 			<key>UIApplicationSupportsMultipleScenes</key>

@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../core/image/image_cache_manager.dart';
 import '../../core/platform/platform_service.dart';
+import '../../data/cast/cast_settings.dart';
 import '../../data/cover/providers.dart';
 import '../../data/danmaku/danmaku_api.dart' show DanmakuServer;
 import '../../data/local/danmaku_settings.dart';

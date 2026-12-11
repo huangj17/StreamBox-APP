@@ -29,6 +29,9 @@ import '../player/engine/video_engine_factory.dart';
 import '../player/player_buffering.dart';
 import '../player/player_open_ring.dart';
 import '../player/player_seek_bar.dart';
+import '../player/playback_takeover.dart';
+import '../cast/cast_control_screen.dart';
+import 'private_cast_queue.dart';
 
 part 'private_player_panels.dart';
 
@@ -225,7 +228,16 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       _seekHint = false;
   bool _buffering = false;
   bool _ended = false, _replayFromStart = false;
+
+  // 投屏中：本机会话已经结束，前后台切换不重新打开
+  bool _casting = false;
+
+  // 电视上收到投屏时还没开始放：开始放时马上停下
+  bool _pauseOnStart = false;
   String? _error;
+
+  /// 投屏回来：下一次打开从电视停下的地方接着放（只用一次）
+  Duration? _resumeOverride;
 
   /// 打开到了哪一步（加载界面的百分比跟着它走）
   _OpenStage _stage = _OpenStage.preparing;
@@ -261,6 +273,8 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       api: ref.read(danmakuApiProvider),
     )..addListener(_onDanmaku);
     ref.listenManual(danmakuApiProvider, (_, api) => _danmaku.api = api);
+    // 电视上收到投屏：先停下这里，原生播放器也放掉
+    ref.listenManual(playbackTakeoverProvider, (_, _) => _yieldToCast());
     unawaited(_open());
   }
 
@@ -323,6 +337,8 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   Future<void> _open() async {
     final previous = _retire();
     final generation = _generation;
+    final override = _resumeOverride;
+    _resumeOverride = null;
     bool current() =>
         mounted && !_exiting && _foreground && generation == _generation;
     setState(() {
@@ -437,6 +453,10 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
             setState(() {});
             _syncDanmakuClock();
             _focusAfter(_root, generation);
+            if (_pauseOnStart) {
+              _pauseOnStart = false;
+              _parkForCast(s);
+            }
           }
           if (p == Duration.zero && s.position > Duration.zero) return;
           // A decoder may still deliver its cached pre-seek position (often 0)
@@ -485,7 +505,8 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
           ? Duration.zero
           : _bounded(
               s,
-              local?.resumePosition(fallbackDuration: s.duration) ??
+              override ??
+                  local?.resumePosition(fallbackDuration: s.duration) ??
                   stream.position,
             );
       // The decoder starts at the resume point while it loads the file: a
@@ -552,10 +573,77 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     _focusAfter(_play, _generation);
   }
 
+  /// 「投屏」：选好设备后结束本机这一集的会话（上报停止、写进度），由投屏
+  /// 接着上报；退出投屏后从电视停下的集和位置重新打开。
+  Future<void> _openCast() async {
+    final s = _session;
+    if (s == null || _exiting) return;
+    final connection = widget.connection;
+    final store = ref.read(privateStoreProvider);
+    final revision = ref.read(
+      privateCatalogRevisionProvider(connection.id).notifier,
+    );
+    final episodes = _hasEpisodes ? widget.episodes : [_item];
+    final index = _hasEpisodes ? _episodeIndex : 0;
+    final queue = PrivateCastQueue(
+      title: _item.seriesName ?? _item.title,
+      episodes: episodes,
+      adapter: ref.read(privateAdapterProvider(connection)),
+      checkpoint: (it) => store.checkpoint(connection.id, it),
+      refresh: () {
+        if (revision.mounted) revision.state++;
+      },
+    );
+    var handedOver = false;
+    final result = await startCasting(
+      context,
+      queue: queue,
+      index: index,
+      position: s.position,
+      autoNext: ref.read(playerSettingsStorageProvider).autoNext,
+      onPicked: () {
+        handedOver = true;
+        _casting = true;
+        unawaited(_retire());
+        setState(() => _controls = false);
+      },
+    );
+    _casting = false;
+    if (!handedOver || !mounted || _exiting) return;
+    final at = result ?? (index: index, position: s.position);
+    _item = episodes[at.index];
+    _replayFromStart = false;
+    _ended = false;
+    _resumeOverride = at.position;
+    unawaited(_open());
+  }
+
+  /// 电视上收到投屏：停在这里，原生播放器放掉（解码器让给投屏播放页）；
+  /// 还没开始放的，开始时马上停下。按播放继续。
+  void _yieldToCast() {
+    final s = _session;
+    if (s == null || !s.started) {
+      _pauseOnStart = true;
+      return;
+    }
+    _parkForCast(s);
+  }
+
+  void _parkForCast(_Session s) {
+    if (!s.userPaused) _setUserPaused(true);
+    final engine = s.engine;
+    if (engine is! SuspendableEngine) return;
+    final suspendable = engine as SuspendableEngine;
+    s.commands = s.commands.then((_) async {
+      if (s == _session) await _bestEffort(suspendable.suspend);
+    });
+  }
+
   /// 换一集：结束这一集的会话（上报停止、写进度），再打开那一集。
   void _switchEpisode(PrivateItem episode) {
     if (_exiting || !_foreground) return;
     if (episode.id == _item.id && !_ended && _error == null) return;
+    _pauseOnStart = false;
     _item = episode;
     _replayFromStart = false;
     unawaited(_open());
@@ -626,6 +714,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   }
 
   void _fail(String message) {
+    _pauseOnStart = false;
     _closeLayers();
     unawaited(_retire());
     setState(() => _error = message);
@@ -742,7 +831,8 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_exiting) return;
+    // 投屏时本机没有会话：锁屏、最小化回来不能在投屏页下面重新开始放
+    if (_exiting || _casting) return;
     if (state == AppLifecycleState.detached) {
       _foreground = false;
       _awake(false);

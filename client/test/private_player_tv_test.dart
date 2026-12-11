@@ -11,12 +11,16 @@ import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/player/danmaku/danmaku_layer.dart';
+import 'package:streambox/features/cast/cast_control_screen.dart';
+import 'package:streambox/features/cast/cast_picker_sheet.dart';
 import 'package:streambox/features/player/engine/video_engine.dart';
+import 'package:streambox/features/player/playback_takeover.dart';
 import 'package:go_router/go_router.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/ui/controls.dart';
 
+import 'support/fake_cast.dart';
 import 'support/fake_live.dart';
 import 'support/sb_harness.dart';
 
@@ -1077,6 +1081,58 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pumpAndSettle();
+    expect(e.plays, 1);
+    await _key(t, LogicalKeyboardKey.escape);
+    await _key(t, LogicalKeyboardKey.escape);
+  });
+
+  testWidgets('投屏期间锁屏再回来：不在投屏页下面重新开始放，退出投屏才接着放', (t) async {
+    final tv = FakeTv();
+    final h = _Harness()
+      ..extra = [
+        castDiscoveryFactoryProvider.overrideWithValue(
+          () => FakeCastDiscovery([tv.renderer]),
+        ),
+        castControlFactoryProvider.overrideWithValue((_) => tv),
+        // 不真的开局域网中转：投屏页停在「连接失败」就够了
+        castHostProvider.overrideWithValue((_) async => null),
+      ];
+    await h.open(t);
+    h.engines.single.positions.add(_s(90));
+    await t.pump();
+    await _key(t, LogicalKeyboardKey.arrowUp);
+    await t.tap(find.byKey(const ValueKey('private-player-cast')));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(ValueKey('cast-device-${tv.renderer.udn}')));
+    await t.pumpAndSettle();
+    expect(find.byType(CastControlScreen), findsOneWidget);
+    expect(h.relayArgs, hasLength(1));
+
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(h.engines, hasLength(1), reason: '投屏时不能在本机重新打开');
+    expect(h.relayArgs, hasLength(1));
+
+    await t.tap(find.byKey(const ValueKey('cast-exit')));
+    await t.pumpAndSettle();
+    expect(find.byType(CastControlScreen), findsNothing);
+    expect(h.engines, hasLength(2));
+    expect(h.engines.last.starts.single, _s(90));
+  });
+
+  testWidgets('电视上收到投屏时还没开始放：开始放时马上停下', (t) async {
+    final h = _Harness();
+    await h.open(t, advanceClock: false);
+    h.container.read(playbackTakeoverProvider.notifier).state++;
+    await t.pump();
+    final e = h.engines.single;
+    expect(e.pauseCount, 0);
+    await h.advance(t);
+    expect(e.pauseCount, 1);
+    // 按播放继续
+    await _key(t, LogicalKeyboardKey.mediaPlay);
     expect(e.plays, 1);
     await _key(t, LogicalKeyboardKey.escape);
     await _key(t, LogicalKeyboardKey.escape);

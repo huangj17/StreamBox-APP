@@ -9,6 +9,8 @@ import '../../data/models/video_item.dart';
 import '../../data/magnet/magnet_settings.dart';
 import '../../data/private_media/models.dart';
 import '../../data/private_media/runtime.dart';
+import '../platform/platform_service.dart';
+import '../../features/cast/cast_receiver_screen.dart';
 import '../../features/detail/aggregate_detail_screen.dart';
 import '../../features/detail/detail_screen.dart';
 import '../../features/detail/providers/cross_site_provider.dart';
@@ -225,6 +227,11 @@ GoRouter buildAppRouter({String initialLocation = '/'}) => GoRouter(
         state,
         MagnetPlayerScreen(request: state.extra! as MagnetPlayRequest),
       ),
+    ),
+    GoRoute(
+      path: castReceiverLocation,
+      redirect: (_, _) => PlatformService.isTv ? null : '/',
+      pageBuilder: (_, state) => sbPage(state, const CastReceiverScreen()),
     ),
     GoRoute(
       path: '/category',

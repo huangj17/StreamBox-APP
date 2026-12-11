@@ -50,6 +50,29 @@ class PlatformService {
     }
   }
 
+  /// 电视上的投屏接收：Wi-Fi 默认丢掉组播包，收 SSDP 搜索要拿着组播锁。
+  /// 只在 Android 上有效。
+  static Future<void> setMulticastLock(bool enabled) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('multicastLock', {'enabled': enabled});
+    } catch (error) {
+      debugPrint('组播锁设置失败: $error');
+    }
+  }
+
+  /// 设备型号（投屏时显示的名字，比如「MiTV-AXFR0」）；取不到时为 null
+  static Future<String?> deviceName() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final name = await _channel.invokeMethod<String>('deviceName');
+      final trimmed = name?.trim();
+      return trimmed == null || trimmed.isEmpty ? null : trimmed;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static AppPlatform get current {
     if (Platform.isAndroid) {
       return _isAndroidTvCached ? AppPlatform.androidTv : AppPlatform.mobile;

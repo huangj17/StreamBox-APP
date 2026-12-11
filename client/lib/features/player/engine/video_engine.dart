@@ -64,6 +64,19 @@ class AudioChoice {
   int get hashCode => id.hashCode;
 }
 
+/// 能先放掉原生播放器、之后从原来的位置接着放的引擎。电视上收到投屏时，
+/// 暂停的播放器用它把硬件解码器让给投屏播放页（有的电视只能同时开一路）。
+///
+/// 放掉以后画面是黑的；[VideoEngine.play] / [VideoEngine.playOrPause] 从记下
+/// 的位置重新打开，[VideoEngine.seek] 只改记下的位置，[VideoEngine.open] 换片
+/// 时作废。
+abstract interface class SuspendableEngine {
+  Future<void> suspend();
+
+  /// 现在是放掉的状态
+  bool get suspended;
+}
+
 /// 能切音轨的引擎。不是每个引擎都支持，播放器用 `is` 判断后再显示入口。
 /// 能报告片源有没有音轨的引擎（磁力资源偶尔只有画面）
 abstract interface class AudioPresence {

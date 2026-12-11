@@ -436,6 +436,8 @@ extension _PrivatePanels on _PrivatePlayerScreenState {
           _openDanmaku,
         ),
       button('settings', Icons.tune_rounded, '设置', _openSettings),
+      if (!PlatformService.isTv)
+        button('cast', Icons.cast_rounded, '投屏', () => unawaited(_openCast())),
     ];
     List<Widget> spaced(List<Widget> items) => [
       for (final (i, w) in items.indexed) ...[

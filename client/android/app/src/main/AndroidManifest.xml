@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <!-- User-confirmed self updates; APKs are verified in the private cache. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- 电视上的投屏接收：拿组播锁收 SSDP 搜索（只在接收端开着时持有） -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
 
     <!-- Android TV 兼容：声明对 TV 的支持，且不强制要求触摸屏（TV 没有触摸屏） -->
     <uses-feature

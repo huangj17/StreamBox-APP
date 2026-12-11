@@ -22,6 +22,7 @@ import '../home/providers/categories_provider.dart';
 import '../player/engine/video_engine.dart';
 import '../player/engine/video_engine_factory.dart';
 import '../player/player_buffering.dart';
+import '../player/playback_takeover.dart';
 import 'live_catalog.dart';
 import 'live_channel_panel.dart';
 import 'live_choice_dialog.dart';
@@ -194,6 +195,8 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
       (_, next) => _sync(next),
       fireImmediately: true,
     );
+    // 电视上收到投屏：先停下这里
+    ref.listenManual(playbackTakeoverProvider, (_, _) => _yieldToCast());
   }
 
   void _sync(LiveState state) {
@@ -767,9 +770,29 @@ class _LivePlayerScreenState extends ConsumerState<LivePlayerScreen>
 
   /// 暂停 / 继续（播放键、空格、控件条左侧的圆钮）。暂停太久，直播片段
   /// 已经滚出直播窗口：继续时重新连接，回到直播进度。
+  /// 电视上收到投屏：断开直播、放掉播放器（解码器让给投屏播放页）。正在连接
+  /// 的也停下。停在「暂停」，按 OK 重新连这个台。
+  void _yieldToCast() {
+    if (_failed || _playlist == null) return;
+    _generation++;
+    _timeout?.cancel();
+    unawaited(_releaseEngine());
+    setState(() {
+      _loading = false;
+      _paused = true;
+      _pausedAt = ref.read(liveClockProvider)();
+      _surface = null;
+    });
+  }
+
   void _togglePause() {
     final engine = _engine;
-    if (_failed || _loading || engine == null) return;
+    if (_failed || _loading) return;
+    if (engine == null) {
+      // 投屏时放掉了播放器：重新连
+      if (_paused) unawaited(_play(_index));
+      return;
+    }
     final now = ref.read(liveClockProvider)();
     if (_paused) {
       final since = _pausedAt;

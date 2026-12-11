@@ -99,6 +99,95 @@ class UrlPolicy {
     return uri;
   }
 
+  /// 投屏接收端收到的播放地址：公网 HTTP(S)，或者同一局域网里发送端的私网
+  /// IPv4（10 / 172.16–31 / 192.168，发送端的中转）。本机、链路本地、CGNAT、
+  /// 组播等一律拒绝：局域网里谁都能投屏，不能借电视访问它本机的服务。
+  static Uri requireCastUrl(String raw) {
+    final uri = _parse(raw);
+    if (uri.scheme != 'https' && uri.scheme != 'http') {
+      throw const FormatException('投屏地址只允许 HTTP(S) 协议');
+    }
+    final host = uri.host;
+    if (_isLoopbackHost(host) ||
+        (_isPrivateLiteral(host) && !_isLanIPv4(host))) {
+      throw const FormatException('投屏地址不允许访问本机');
+    }
+    return uri;
+  }
+
+  /// [requireCastUrl] 之外再看主机名解析到的地址：每个都不能是本机（回环、
+  /// 这台设备自己的网卡地址）、链路本地、CGNAT、组播，或 IPv4 映射的 IPv6；
+  /// 字面地址也不能是本机网卡地址。[lookup] 和 [ownAddresses] 给测试用。
+  ///
+  /// 播放器自己跟随的跳转、m3u8 里的分片地址不在这里检查（和公共片源的
+  /// 播放一样）。
+  static Future<Uri> requireCastTarget(
+    String raw, {
+    Future<List<InternetAddress>> Function(String host)? lookup,
+    Future<Set<String>> Function()? ownAddresses,
+  }) async {
+    final uri = requireCastUrl(raw);
+    final host = uri.host;
+    final literal = InternetAddress.tryParse(host);
+    final List<InternetAddress> resolved;
+    if (literal != null) {
+      resolved = [literal];
+    } else {
+      try {
+        resolved = await (lookup ?? InternetAddress.lookup)(
+          host,
+        ).timeout(const Duration(seconds: 5));
+      } catch (_) {
+        throw const FormatException('投屏地址解析不到');
+      }
+      if (resolved.isEmpty) throw const FormatException('投屏地址解析不到');
+    }
+    final own = await (ownAddresses ?? _ownAddresses)();
+    for (final a in resolved) {
+      if (own.contains(a.address) || !_castAddressAllowed(a)) {
+        throw const FormatException('投屏地址不允许访问本机');
+      }
+    }
+    return uri;
+  }
+
+  static bool _castAddressAllowed(InternetAddress a) {
+    if (a.type == InternetAddressType.IPv6) {
+      final b = a.rawAddress;
+      // ::ffff:a.b.c.d / ::a.b.c.d：按里面的 IPv4 走不了这一关，直接拒绝
+      if (b.take(10).every((x) => x == 0)) return false;
+    }
+    final host = a.address;
+    return !_isLoopbackHost(host) &&
+        (!_isPrivateLiteral(host) || _isLanIPv4(host));
+  }
+
+  static Future<Set<String>> _ownAddresses() async {
+    try {
+      final nics = await NetworkInterface.list(
+        includeLoopback: true,
+        includeLinkLocal: true,
+      );
+      return {
+        for (final n in nics)
+          for (final a in n.addresses) a.address,
+      };
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  static bool _isLanIPv4(String host) {
+    final address = InternetAddress.tryParse(host);
+    if (address == null || address.type != InternetAddressType.IPv4) {
+      return false;
+    }
+    final [a, b, ...] = address.rawAddress;
+    return a == 10 ||
+        (a == 172 && b >= 16 && b <= 31) ||
+        (a == 192 && b == 168);
+  }
+
   // Only the origin and token path supplied by the native Android host are
   // eligible. Imported configurations cannot grant themselves loopback access.
   static Uri? _androidProxy;

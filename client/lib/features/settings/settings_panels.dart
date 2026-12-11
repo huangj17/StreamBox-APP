@@ -101,6 +101,7 @@ class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
             ),
           ],
         ),
+        if (PlatformService.isTv) ..._castGroup(),
         if (ref.watch(magnetSupportedProvider)) ..._magnetGroup(context),
         const SetGroupTitle('直播'),
         SetGroup(
@@ -134,6 +135,25 @@ class _PlayerPanelState extends ConsumerState<_PlayerPanel> {
 }
 
 extension on _PlayerPanelState {
+  /// 投屏（只在电视上）：允许别的设备投屏过来
+  List<Widget> _castGroup() {
+    final cast = ref.watch(castSettingsProvider);
+    return [
+      const SetGroupTitle('投屏'),
+      SetGroup(
+        children: [
+          SbSettingRow(
+            debugLabel: 'cast-receiver-toggle',
+            title: '允许投屏到这台电视',
+            subtitle: '手机、电脑上投屏时选「StreamBox」开头的这台电视；StreamBox 要开在前台',
+            trailing: SbSwitch(value: cast.receiverEnabled),
+            onPressed: () => cast.receiverEnabled = !cast.receiverEnabled,
+          ),
+        ],
+      ),
+    ];
+  }
+
   /// 磁力（只在电脑上）：缓存上限和清空缓存。索引站在配置源里新增。
   List<Widget> _magnetGroup(BuildContext context) {
     final magnet = ref.watch(magnetSettingsProvider);

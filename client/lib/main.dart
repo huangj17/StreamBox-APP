@@ -9,12 +9,14 @@ import 'package:media_kit/media_kit.dart';
 import 'package:window_manager/window_manager.dart';
 import 'core/theme/app_theme.dart';
 import 'core/router/app_router.dart';
+import 'core/router/locations.dart';
 import 'core/platform/platform_service.dart';
 import 'data/cover/cover_cache.dart';
 import 'data/cover/providers.dart';
 import 'data/local/danmaku_settings.dart';
 import 'data/magnet/magnet_providers.dart';
 import 'data/magnet/magnet_settings.dart';
+import 'data/cast/cast_settings.dart';
 import 'data/magnet/rqbit/rqbit_process.dart';
 import 'data/local/app_settings_storage.dart';
 import 'data/local/source_storage.dart';
@@ -25,6 +27,7 @@ import 'data/local/search_history_storage.dart';
 import 'data/local/live_storage.dart';
 import 'data/private_media/runtime.dart';
 import 'data/private_media/store.dart';
+import 'features/cast/cast_receiver.dart';
 import 'features/live/providers/live_provider.dart';
 import 'features/source/providers/source_provider.dart';
 import 'features/source/providers/source_library_provider.dart';
@@ -79,6 +82,7 @@ void main() async {
   final privateStore = PrivateStore();
   late final DanmakuSettings danmakuSettings;
   late final MagnetSettings magnetSettings;
+  late final CastSettings castSettings;
 
   await Future.wait([
     sourceStorage.init(),
@@ -92,6 +96,7 @@ void main() async {
     privateStore.init(),
     DanmakuSettings.open().then((s) => danmakuSettings = s),
     MagnetSettings.open().then((s) => magnetSettings = s),
+    CastSettings.open().then((s) => castSettings = s),
   ]);
 
   // 限制内存中图片缓存（默认 100MB / 1000 张，降至 50MB / 200 张以控制内存）
@@ -113,6 +118,11 @@ void main() async {
         privateStoreProvider.overrideWithValue(privateStore),
         danmakuSettingsProvider.overrideWith((_) => danmakuSettings),
         magnetSettingsProvider.overrideWith((_) => magnetSettings),
+        castSettingsProvider.overrideWith((_) => castSettings),
+        // 电视上收到投屏时打开投屏播放页
+        castReceiverOpenerProvider.overrideWithValue(
+          () => unawaited(appRouter.push(castReceiverLocation)),
+        ),
       ],
       child: const StreamBoxApp(),
     ),
@@ -171,6 +181,8 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _updateCatalogActivity(force: true);
+      // 电视上的投屏接收：只在前台开着（设置里关掉时接收端自己停）
+      ref.read(castReceiverProvider).setForeground(true);
       // 上次崩溃留下的磁力引擎（macOS）：现在就结束，别一直在后台做种
       if (MagnetSupport.platformSupported) {
         final engine = ref.read(magnetEngineProvider);
@@ -185,6 +197,13 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
     _updateCatalogActivity();
+    // 系统浮层（inactive）不算退到后台，免得正在投屏播放时被关掉
+    ref
+        .read(castReceiverProvider)
+        .setForeground(
+          state == AppLifecycleState.resumed ||
+              state == AppLifecycleState.inactive,
+        );
     if (_foreground) {
       unawaited(ref.read(appUpdateProvider.notifier).resumed());
     }

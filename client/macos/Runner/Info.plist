@@ -23,7 +23,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>访问你添加的局域网片源和私人媒体服务器，以浏览目录和播放视频；磁力播放时请路由器映射端口，让更多节点连进来。</string>
+	<string>访问你添加的局域网片源和私人媒体服务器，以浏览目录和播放视频；查找同一网络里的电视并把视频投屏过去；磁力播放时请路由器映射端口，让更多节点连进来。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

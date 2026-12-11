@@ -34,6 +34,8 @@ import '../player/player_open_ring.dart';
 import '../player/player_seek_bar.dart';
 import 'magnet_play_request.dart';
 import 'magnet_format.dart';
+import '../cast/cast_control_screen.dart';
+import 'magnet_cast_queue.dart';
 
 part 'magnet_player_panels.dart';
 
@@ -697,6 +699,59 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     unawaited(_retire());
     setState(() => _ended = true);
     _focusAfter(_play, _generation);
+  }
+
+  /// 「投屏」：选好设备后结束本机这一集（记下进度），投屏自己向引擎要流；
+  /// 退出投屏后从电视停下的集重新打开（进度已经写进播放记录，从那里接着）。
+  Future<void> _openCast() async {
+    final s = _session;
+    if (s == null || _exiting) return;
+    final episodes = <int?>[
+      if (_hasEpisodes)
+        for (final e in _episodes) e.episode
+      else
+        _episode,
+    ];
+    final index = _hasEpisodes ? _episodeIndex : 0;
+    final queue = MagnetCastQueue(
+      title: _request.title,
+      episodes: episodes,
+      season: _request.season,
+      sourcesFor: _loadSources,
+      service: _service,
+      startEpisode: _episode,
+      startSource: s.source,
+      save: (episode, position, duration, hash) async {
+        await _store.checkpoint(
+          _request.connection.id,
+          _request.record(
+            episode,
+            position: position,
+            duration: duration,
+            source: hash,
+          ),
+        );
+        if (_revision.mounted) _revision.state++;
+      },
+    );
+    var handedOver = false;
+    final result = await startCasting(
+      context,
+      queue: queue,
+      index: index,
+      position: s.position,
+      autoNext: ref.read(playerSettingsStorageProvider).autoNext,
+      onPicked: () {
+        handedOver = true;
+        unawaited(_retire());
+        setState(() => _controls = false);
+      },
+    );
+    if (!handedOver || !mounted || _exiting) return;
+    if (result != null) _episode = episodes[result.index];
+    _replayFromStart = false;
+    _ended = false;
+    unawaited(_open());
   }
 
   /// 换一集：结束这一集（记下进度、让 rqbit 暂停），再查那一集的资源

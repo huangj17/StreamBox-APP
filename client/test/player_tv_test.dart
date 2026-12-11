@@ -20,16 +20,20 @@ import 'package:streambox/data/models/video_item.dart';
 import 'package:streambox/data/models/video_list_result.dart';
 import 'package:streambox/data/models/watch_history.dart';
 import 'package:streambox/data/sources/cms_api.dart';
+import 'package:streambox/features/cast/cast_control_screen.dart';
+import 'package:streambox/features/cast/cast_picker_sheet.dart';
 import 'package:streambox/features/detail/providers/cross_site_provider.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/player/danmaku/danmaku_layer.dart';
 import 'package:streambox/features/player/engine/video_engine.dart';
 import 'package:streambox/features/player/engine/video_engine_factory.dart';
+import 'package:streambox/features/player/playback_takeover.dart';
 import 'package:streambox/features/player/player_screen.dart';
 import 'package:streambox/ui/controls.dart';
 import 'package:streambox/ui/overlays.dart';
 import 'package:streambox/ui/root.dart';
 
+import 'support/fake_cast.dart';
 import 'support/sb_harness.dart';
 
 /// 默认起播位置：10 分钟，已经过了片头（跳过片头只在前 85 秒出现）
@@ -1311,6 +1315,123 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('投屏：选好设备后本机暂停，退出后从电视停下的位置接着放', (tester) async {
+    final tv = FakeTv();
+    await pumpPlayer(
+      tester,
+      overrides: [
+        castDiscoveryFactoryProvider.overrideWithValue(
+          () => FakeCastDiscovery([tv.renderer]),
+        ),
+        castControlFactoryProvider.overrideWithValue((_) => tv),
+        castHostProvider.overrideWithValue((_) async => '192.168.1.5'),
+      ],
+    );
+    await focusAction(tester, 'cast');
+    await key(tester, LogicalKeyboardKey.enter);
+    await tester.tap(find.byKey(ValueKey('cast-device-${tv.renderer.udn}')));
+    await settle(tester);
+    expect(find.byType(CastControlScreen), findsOneWidget);
+    // 公共片源不带请求头：原地址直接给电视
+    expect(tv.calls.take(2), ['setUri https://video.example/0/0.m3u8', 'play']);
+    expect(find.text('测试影片：这是一个较长的名字'), findsOneWidget);
+
+    // 电视开始放后跳到本机看到的位置
+    tv.dur = _length;
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+    expect(tv.calls, contains('seek ${_at.inSeconds}'));
+    tv.pos = const Duration(minutes: 25);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    await tester.tap(find.byKey(const ValueKey('cast-exit')));
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(CastControlScreen), findsNothing);
+    expect(tv.calls, containsAllInOrder(['stop', 'close']));
+    expect(engine.seeks.last, const Duration(minutes: 25));
+    expect(history.saved.last.positionMs, 25 * 60 * 1000);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('投屏：在电视上换了集，退出后本机换到那一集停住，历史不被旧进度盖掉', (tester) async {
+    final tv = FakeTv();
+    await pumpPlayer(
+      tester,
+      overrides: [
+        castDiscoveryFactoryProvider.overrideWithValue(
+          () => FakeCastDiscovery([tv.renderer]),
+        ),
+        castControlFactoryProvider.overrideWithValue((_) => tv),
+        castHostProvider.overrideWithValue((_) async => '192.168.1.5'),
+      ],
+    );
+    await focusAction(tester, 'cast');
+    await key(tester, LogicalKeyboardKey.enter);
+    await tester.tap(find.byKey(ValueKey('cast-device-${tv.renderer.udn}')));
+    await settle(tester);
+    tv.dur = _length;
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    // 在电视上换到第 2 集，放到 7 分钟
+    await tester.tap(find.byKey(const ValueKey('cast-next')));
+    await settle(tester);
+    expect(tv.calls, contains('setUri https://video.example/0/1.m3u8'));
+    tv.dur = _length;
+    tv.pos = const Duration(minutes: 7);
+    await tester.pump(const Duration(seconds: 1));
+    await settle(tester);
+
+    await tester.tap(find.byKey(const ValueKey('cast-exit')));
+    await settle(tester);
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.byType(CastControlScreen), findsNothing);
+    expect(engine.opens.last, 'https://video.example/0/1.m3u8');
+    // 历史是电视上放到的那一集，不是投屏前本机的第 1 集
+    expect(history.saved.last.episodeIndex, 1);
+    expect(history.saved.last.positionMs, 7 * 60 * 1000);
+
+    // 换过去的那一集打开后不自己播，按播放才继续
+    final pauses = engine.pauseCount;
+    engine.duration.add(_length);
+    engine.playing.add(true);
+    await tester.pump();
+    expect(engine.pauseCount, pauses + 1);
+    expect(engine.seeks.last, const Duration(minutes: 7));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('电视上收到投屏：还在打开的这一集也停下，放掉播放器，不报加载超时', (tester) async {
+    await pumpPlayer(tester, ready: false);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(PlayerScreen)),
+    );
+    container.read(playbackTakeoverProvider.notifier).state++;
+    await tester.pump();
+    expect(engine.suspendCount, 1);
+
+    // 打开完成、引擎说开始放了：马上又放掉
+    engine.duration.add(_length);
+    engine.playing.add(true);
+    await tester.pump();
+    expect(engine.suspendCount, 2);
+
+    // 投屏期间停着不算卡住
+    await tester.pump(const Duration(seconds: 31));
+    await settle(tester);
+    expect(find.textContaining('加载超时'), findsNothing);
+
+    // 回来按播放：接着放，不再被拦
+    await key(tester, LogicalKeyboardKey.select);
+    expect(engine.suspended, isFalse);
+    engine.playing.add(true);
+    await tester.pump();
+    expect(engine.suspendCount, 2);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final size in [
     const Size(320, 640),
     const Size(390, 844),
@@ -1369,8 +1490,12 @@ class _History extends HistoryStorage {
   Future<void> save(WatchHistory history) async => saved.add(history);
 }
 
-class _Engine implements VideoEngine, AudioTrackControl {
+class _Engine implements VideoEngine, AudioTrackControl, SuspendableEngine {
   Completer<void>? pendingOpen;
+  var pauseCount = 0;
+  var suspendCount = 0;
+  @override
+  bool suspended = false;
   final audios = StreamController<List<AudioChoice>>.broadcast();
   final currentAudio = StreamController<AudioChoice?>.broadcast();
   final audioCalls = <AudioChoice>[];
@@ -1427,16 +1552,26 @@ class _Engine implements VideoEngine, AudioTrackControl {
 
   @override
   Future<void> play() async {
+    suspended = false;
     playing.add(true);
   }
 
   @override
   Future<void> pause() async {
+    pauseCount++;
+    playing.add(false);
+  }
+
+  @override
+  Future<void> suspend() async {
+    suspendCount++;
+    suspended = true;
     playing.add(false);
   }
 
   @override
   Future<void> playOrPause() async {
+    suspended = false;
     toggleCount++;
     playing.add(toggleCount.isEven);
   }

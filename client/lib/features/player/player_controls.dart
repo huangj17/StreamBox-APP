@@ -274,6 +274,7 @@ extension _PlayerControls on _PlayerScreenState {
         _openDanmaku,
       ),
       'settings' => button(Icons.tune_rounded, '设置', _openSettings),
+      'cast' => round(Icons.cast_rounded, '投屏', _openCast),
       _ => round(
         _isFullscreen
             ? Icons.fullscreen_exit_rounded

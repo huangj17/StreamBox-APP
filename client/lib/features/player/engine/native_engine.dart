@@ -24,7 +24,8 @@ import 'video_engine.dart';
 ///
 /// 内嵌字幕：video_player 同样没有文本轨 API，由 [NativeSubtitles] 通过自己的
 /// 平台通道选轨、取字幕，[SubtitleCueView] 画在画面上。
-class NativeEngine implements VideoEngine, AudioTrackControl {
+class NativeEngine
+    implements VideoEngine, AudioTrackControl, SuspendableEngine {
   NativeEngine({
     this.target = const PlaybackTarget.public(),
     NativeSubtitles? subtitles,
@@ -51,6 +52,13 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
   double _volume = 1.0;
 
   VideoQuality _currentQuality = const VideoQuality.auto();
+
+  // 最近一次打开的地址（切画质后是那一档的地址）和起播位置
+  String _openedUrl = '';
+  Duration _openedStart = Duration.zero;
+
+  // 投屏接管时放掉了原生播放器：记下的地址和位置，播放时从这里重新打开
+  ({String url, Duration position})? _suspended;
 
   // 去重 emit 的上一次值
   bool? _lastPlaying;
@@ -115,6 +123,7 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
   }) async {
     url = target.require(url, headers: headers).toString();
     final generation = ++_openGeneration;
+    _suspended = null;
     _masterUrl = url;
     _masterHeaders = Map.unmodifiable(headers ?? const {});
     _qualityUrlById.clear();
@@ -127,7 +136,7 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
     _subtitles.reset();
 
     // 异步嗅探 HLS 画质列表（不阻塞播放）
-    if (!target.isPrivate) {
+    if (target.probesQualities) {
       unawaited(_probeQualities(url, generation, _masterHeaders));
     }
 
@@ -146,6 +155,8 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
     Map<String, String> headers = const {},
     Duration? resumePosition,
   }) async {
+    _openedUrl = url;
+    _openedStart = resumePosition ?? Duration.zero;
     await _disposeController(keepListeners: true);
     if (_disposed || generation != _openGeneration) return;
     _resetCachedState();
@@ -479,7 +490,46 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
   // ── 动作 ──
 
   @override
+  bool get suspended => _suspended != null;
+
+  @override
+  Future<void> suspend() async {
+    if (_disposed || _suspended != null || _openedUrl.isEmpty) return;
+    final c = _controller;
+    final position = c != null && c.value.isInitialized
+        ? c.value.position
+        : _openedStart;
+    _suspended = (url: _openedUrl, position: position);
+    _desiredPlaying = false;
+    // 还在打开的那次作废（打开完会发现过期，自己释放）
+    _openGeneration++;
+    await _disposeController(keepListeners: true);
+    if (_disposed) return;
+    _resetCachedState();
+    _lastPlaying = false;
+    _lastBuffering = false;
+    _playingCtrl.add(false);
+    _bufferingCtrl.add(false);
+  }
+
+  /// 放掉过：从记下的位置重新打开并播放。返回 false 表示没放掉过。
+  Future<bool> _resumeSuspended() async {
+    final s = _suspended;
+    if (s == null || _disposed) return false;
+    _suspended = null;
+    _desiredPlaying = true;
+    await _openUrl(
+      s.url,
+      generation: ++_openGeneration,
+      headers: _masterHeaders,
+      resumePosition: s.position,
+    );
+    return true;
+  }
+
+  @override
   Future<void> play() async {
+    if (await _resumeSuspended()) return;
     _desiredPlaying = true;
     await _controller?.play();
   }
@@ -492,6 +542,7 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
 
   @override
   Future<void> playOrPause() async {
+    if (await _resumeSuspended()) return;
     final c = _controller;
     if (c == null) return;
     if (c.value.isPlaying) {
@@ -504,7 +555,14 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
   }
 
   @override
-  Future<void> seek(Duration position) async => _controller?.seekTo(position);
+  Future<void> seek(Duration position) async {
+    final s = _suspended;
+    if (s != null) {
+      _suspended = (url: s.url, position: position);
+      return;
+    }
+    await _controller?.seekTo(position);
+  }
 
   @override
   Future<void> setRate(double rate) async {
@@ -546,7 +604,7 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
 
   @override
   Future<void> setQuality(VideoQuality q) async {
-    if (target.isPrivate || q.id == _currentQuality.id) return;
+    if (!target.probesQualities || q.id == _currentQuality.id) return;
     // 保存当前位置 + 播放状态
     final pos = _controller?.value.position ?? Duration.zero;
     final targetUrl = q.isAuto
@@ -556,6 +614,12 @@ class NativeEngine implements VideoEngine, AudioTrackControl {
 
     _currentQuality = q;
     _currentQualityCtrl.add(q);
+    final suspended = _suspended;
+    if (suspended != null) {
+      // 放掉的时候换画质：只记下地址，播放时再打开
+      _suspended = (url: targetUrl, position: suspended.position);
+      return;
+    }
 
     final generation = ++_openGeneration;
     await _openUrl(

@@ -40,7 +40,10 @@ import 'danmaku/danmaku_layer.dart';
 import 'danmaku/danmaku_panel.dart';
 import 'engine/video_engine.dart';
 import 'engine/video_engine_factory.dart';
+import '../cast/cast_control_screen.dart';
 import 'player_buffering.dart';
+import 'player_cast_queue.dart';
+import 'playback_takeover.dart';
 import 'player_seek_bar.dart';
 import 'playback_error.dart';
 part 'player_widgets.dart';
@@ -229,6 +232,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   bool _autoAdvancing = false;
   bool _userPaused = false;
 
+  // 投屏接管：停在这里，加载中的这一集打开后也不自己播，按播放才继续。
+  // [_castRelease]：电视上收到投屏，原生播放器也放掉（把解码器让出去）。
+  bool _castHold = false, _castRelease = false;
+
   // 中央播放 / 暂停提示、音量提示
   int _flashSerial = 0;
   bool _flashPlaying = true;
@@ -272,6 +279,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (_subtitles.isNotEmpty) 'subtitles',
     if (_danmaku.available) 'danmaku',
     'settings',
+    if (!PlatformService.isTv) 'cast',
     if (!PlatformService.isTv) 'fullscreen',
   ];
 
@@ -406,6 +414,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       api: ref.read(danmakuApiProvider),
     )..addListener(_onDanmaku);
     ref.listenManual(danmakuApiProvider, (_, api) => _danmaku.api = api);
+    // 电视上收到投屏：先停下这里，原生播放器也放掉
+    ref.listenManual(
+      playbackTakeoverProvider,
+      (_, _) => _holdForCast(release: true),
+    );
 
     _engine = ref.read(videoEngineFactoryProvider)(
       hardwareDecode: _playerSettings.hardwareDecode,
@@ -452,6 +465,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     });
     _playSub = _engine.playingStream.listen((p) {
       if (!mounted || !_engineHasCurrentMedia) return;
+      // 投屏期间打开完的那一集不播
+      if (p && _castHold) {
+        _parkEngine();
+        return;
+      }
       setState(() => _playing = p);
       _syncDanmakuClock();
       if (p) {
@@ -814,6 +832,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _playCurrentEpisode() async {
     final requestId = ++_playRequestId;
+    _castHold = _castRelease = false;
     final hadMedia = _engineHasCurrentMedia;
     _engineHasCurrentMedia = false;
     _previousPlayableIndex = _findPlayableInDirection(-1);
@@ -885,6 +904,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _engineHasCurrentMedia = true;
       await _engine.open(url, headers: headers);
       if (!mounted || requestId != _playRequestId) return;
+      if (_castHold) _parkEngine();
       _openingEpisode = false;
       _tryResumePosition();
     } catch (error) {
@@ -916,9 +936,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     debugPrint('播放缓存指标: ${_bufferMetrics.snapshot(DateTime.now())}');
   }
 
-  void _switchEpisode(int groupIndex, int episodeIndex) {
+  /// [saveHistory] 为 false：不把正在放的这一集写进历史（投屏回来时，投屏
+  /// 已经写好了电视上放到的那一集）
+  void _switchEpisode(
+    int groupIndex,
+    int episodeIndex, {
+    bool saveHistory = true,
+  }) {
     final hadFocus = _focusedActionId();
-    _saveHistory();
+    if (saveHistory) _saveHistory();
     _resumePositionMs = 0;
     _resumeSeekRequested = false;
     _pendingSwitchToast = null;
@@ -1267,6 +1293,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       _autoAdvancing = false;
       _userPaused = false;
     });
+    _castHold = _castRelease = false;
     _seekTo(Duration.zero);
     _engine.play();
     _showControls(focusTimeline: true);
@@ -1562,6 +1589,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!_engineHasCurrentMedia || _error != null || _ended) return;
     final willPlay = !_playing;
     _userPaused = !willPlay;
+    if (willPlay) _castHold = _castRelease = false;
     _engine.playOrPause();
     setState(() {
       _flashPlaying = willPlay;
@@ -1729,6 +1757,99 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   // ── 历史记录 ──
+
+  // ── 投屏 ──
+
+  Future<PlayableUrl> _castUrl(Episode episode) async {
+    if (!canPlayEpisode(_site, episode)) {
+      throw const FormatException('当前剧集没有可播放的地址');
+    }
+    if (!_site.isJar) return (url: episode.url, headers: episode.headers);
+    final r = await ref
+        .read(cmsApiProvider)
+        .resolvePlayUrl(
+          site: _site,
+          flag: episode.sourceFlag,
+          rawUrl: episode.url,
+        );
+    return (url: r.url, headers: r.headers);
+  }
+
+  /// 投屏期间写进度（电视上放到哪一集、哪个位置）
+  void _saveCastProgress(int index, Duration position, Duration duration) {
+    if (duration <= Duration.zero) return;
+    final group = _groups[_groupIndex];
+    if (index < 0 || index >= group.length) return;
+    _historyStorage.save(
+      WatchHistory(
+        videoId: _videoId,
+        siteKey: _site.key,
+        title: widget.videoTitle,
+        cover: widget.cover,
+        episodeName: group[index].name,
+        episodeIndex: index,
+        groupIndex: _groupIndex,
+        positionMs: position.inMilliseconds,
+        durationMs: duration.inMilliseconds,
+        updatedAt: DateTime.now(),
+        category: _category,
+      ),
+    );
+  }
+
+  /// 投屏接管：本机停下，还在打开的这一集打开后也不播；[release] 时（电视上
+  /// 收到投屏）把原生播放器也放掉，硬件解码器让给投屏播放页。按播放继续。
+  void _holdForCast({bool release = false}) {
+    _castHold = true;
+    _castRelease = _castRelease || release;
+    _userPaused = true;
+    // 停着不算卡住：别在投屏期间报「加载超时」
+    _disarmStuckTimer();
+    _parkEngine();
+  }
+
+  void _parkEngine() {
+    final engine = _engine;
+    if (_castRelease && engine is SuspendableEngine) {
+      final suspendable = engine as SuspendableEngine;
+      unawaited(suspendable.suspend().catchError((Object _) {}));
+      return;
+    }
+    unawaited(engine.pause().catchError((Object _) {}));
+  }
+
+  /// 「投屏」：选好设备后本机暂停，投屏控制页退出时从电视停下的地方接着
+  Future<void> _openCast() async {
+    final queue = PublicCastQueue(
+      title: widget.videoTitle,
+      cover: widget.cover.startsWith('http') ? widget.cover : null,
+      episodes: _groups[_groupIndex],
+      resolveEpisode: _castUrl,
+      save: _saveCastProgress,
+    );
+    final result = await startCasting(
+      context,
+      queue: queue,
+      index: _episodeIndex,
+      position: _position,
+      autoNext: _playerSettings.autoNext,
+      onPicked: _holdForCast,
+    );
+    if (result == null || !mounted) return;
+    if (result.index != _episodeIndex) {
+      // 历史里已经是电视上放到的那一集，不要用本机的旧进度盖掉；换过去后
+      // 停在那个位置，按播放再继续
+      _switchEpisode(_groupIndex, result.index, saveHistory: false);
+      _resumePositionMs = result.position.inMilliseconds;
+      _holdForCast();
+      return;
+    }
+    if (_engineHasCurrentMedia && result.position > Duration.zero) {
+      setState(() => _position = result.position);
+      _expectRecoveryAt(result.position);
+      unawaited(_engine.seek(result.position));
+    }
+  }
 
   void _saveHistory() {
     if (_duration == Duration.zero) return;

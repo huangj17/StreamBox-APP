@@ -6,7 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.TrafficStats
+import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Process
+import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
@@ -18,6 +21,9 @@ import io.flutter.plugins.videoplayer.VideoPlayerPlugin
 
 class MainActivity : FlutterActivity() {
     private var updates: AppUpdateInstaller? = null
+
+    /** 电视上的投屏接收开着时拿着：不然 Wi-Fi 会丢掉 SSDP 组播搜索 */
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     /** 正在等系统语音识别返回的调用（同一时间只有一个） */
     private var voiceResult: MethodChannel.Result? = null
@@ -97,9 +103,39 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(null)
                 }
+                // 投屏接收：开着时拿组播锁，关掉时放开（不计数，重复调用没关系）
+                "multicastLock" -> {
+                    setMulticastLock(call.argument<Boolean>("enabled") ?: false)
+                    result.success(null)
+                }
+                // 投屏时显示的名字：系统设置里的设备名，没有时用型号
+                "deviceName" -> {
+                    val named =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                            Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+                        } else {
+                            null
+                        }
+                    result.success(named?.takeIf { it.isNotBlank() } ?: Build.MODEL)
+                }
                 else -> result.notImplemented()
             }
         }
+    }
+
+    private fun setMulticastLock(enabled: Boolean) {
+        if (!enabled) {
+            multicastLock?.takeIf { it.isHeld }?.release()
+            multicastLock = null
+            return
+        }
+        if (multicastLock?.isHeld == true) return
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        multicastLock =
+            wifi.createMulticastLock("streambox-cast").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
     }
 
     private fun voiceIntent(prompt: String?) =
@@ -140,6 +176,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         voiceResult = null
+        setMulticastLock(false)
         updates?.close()
         updates = null
         super.onDestroy()

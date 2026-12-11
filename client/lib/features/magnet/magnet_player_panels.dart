@@ -551,6 +551,7 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
           () => unawaited(_openSources()),
         ),
       button('settings', Icons.tune_rounded, '设置', _openSettings),
+      button('cast', Icons.cast_rounded, '投屏', () => unawaited(_openCast())),
     ];
     List<Widget> spaced(List<Widget> items) => [
       for (final (i, w) in items.indexed) ...[

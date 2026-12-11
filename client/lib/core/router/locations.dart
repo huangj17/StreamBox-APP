@@ -7,3 +7,6 @@ const privateSourcesLocation = '/settings?source=private';
 
 /// [uri] 是不是 [privateSourcesLocation]
 bool opensPrivateSources(Uri uri) => uri.queryParameters['source'] == 'private';
+
+/// 电视上的投屏播放页（收到投屏时推入，只在电视上放行）
+const castReceiverLocation = '/cast-receiver';

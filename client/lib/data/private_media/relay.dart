@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../lan/phone_input_server.dart';
 import 'transport.dart';
 
 /// One loopback capability for one direct-play resource. No client-supplied
@@ -16,14 +17,21 @@ final class PrivateRelay {
     this._media,
     this._headers,
     this._foreign,
-    this.uri,
-  );
+    this.uri, {
+    bool lan = false,
+    bool allowLoopback = false,
+  }) : _lan = lan,
+       _allowLoopback = allowLoopback;
 
   final HttpServer _server;
   final Uri _base, _media;
   final Map<String, String> _headers;
   final ForeignMediaCheck _foreign;
   final Uri uri;
+
+  /// 投屏用的局域网中转：只接受私网 IPv4 来的连接，不算播放会话
+  final bool _lan;
+  final bool _allowLoopback;
   static final _live = <Uri>{};
   static bool owns(Uri uri) => _live.contains(uri);
 
@@ -63,6 +71,53 @@ final class PrivateRelay {
     _live.add(uri);
     server.listen(relay._accept);
     return relay;
+  }
+
+  /// 投屏：给同一局域网里的电视用的中转。监听所有网卡，对外地址用 [host]
+  /// （和电视同一网段的本机地址）；只接受私网 IPv4 来的连接；不登记成播放
+  /// 会话（[owns] 不认它，本机播放器不能拿它当私人会话）。上游凭据仍只在
+  /// 中转里。[allowLoopback] 只给测试用。
+  static Future<PrivateRelay> startLan(
+    Uri base,
+    Uri media,
+    Map<String, String> headers, {
+    required String host,
+    bool allowLoopback = false,
+    ForeignMediaCheck foreign = PrivateTransport.publicHttps,
+  }) async {
+    PrivateTransport.checkUrl(base, media);
+    final random = Random.secure();
+    final token = base64Url.encode(
+      List.generate(24, (_) => random.nextInt(256)),
+    );
+    final server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+    final uri = Uri(
+      scheme: 'http',
+      host: host,
+      port: server.port,
+      path: '/private-media/$token',
+    );
+    final relay = PrivateRelay._(
+      server,
+      base,
+      media,
+      Map.of(headers),
+      foreign,
+      uri,
+      lan: true,
+      allowLoopback: allowLoopback,
+    );
+    server.listen(relay._accept);
+    return relay;
+  }
+
+  bool _peerAllowed(HttpRequest request) {
+    if (!_lan) return true;
+    final peer = request.connectionInfo?.remoteAddress;
+    if (peer == null) return false;
+    if (peer.isLoopback) return _allowLoopback;
+    return peer.type == InternetAddressType.IPv4 &&
+        PhoneInputServer.isPrivateIPv4(peer.address);
   }
 
   void _accept(HttpRequest request) {
@@ -119,6 +174,7 @@ final class PrivateRelay {
     try {
       final response = request.response;
       if (_closing != null ||
+          !_peerAllowed(request) ||
           request.uri.toString() != uri.path ||
           request.headers.value(HttpHeaders.hostHeader) != uri.authority) {
         response.statusCode = HttpStatus.notFound;
