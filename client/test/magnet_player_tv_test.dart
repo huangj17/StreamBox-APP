@@ -279,6 +279,11 @@ class _Harness {
   final relays = <(Uri, Uri, Map<String, String>)>[];
   var closedRelays = 0;
   void Function(_Engine engine)? setupEngine;
+  MagnetPlayerTimeouts timeouts = const MagnetPlayerTimeouts(
+    noPeers: 5,
+    firstFrame: 8,
+    stallHint: 3,
+  );
 
   Future<void> open(
     WidgetTester t, {
@@ -338,11 +343,7 @@ class _Harness {
                   MaterialPageRoute<void>(
                     builder: (_) => MagnetPlayerScreen(
                       request: request,
-                      timeouts: const MagnetPlayerTimeouts(
-                        noPeers: 5,
-                        firstFrame: 8,
-                        stallHint: 3,
-                      ),
+                      timeouts: timeouts,
                     ),
                   ),
                 ),
@@ -650,6 +651,68 @@ void main() {
       MagnetPrepareFailure.noMetadata,
       '等了 90 秒还没取到元数据',
     );
+
+    testWidgets('自动选源取元数据等 30 秒后切换，最后一条继续等，提前放弃不报失败', (t) async {
+      final h = _Harness()..service.gate = Completer();
+      await h.open(t, start: false);
+      await _seconds(t, 29);
+      expect(h.service.prepared, [(_a, 2)]);
+      await _seconds(t, 32);
+      expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+      expect(h.index.outcomes, isEmpty);
+      h.service.gate!.complete();
+      await t.pumpAndSettle();
+      await h.advance(t);
+      expect(h.index.outcomes, [(_b, 'started')]);
+    });
+
+    testWidgets('手选资源不提前放弃，等待时遥控器仍能返回', (t) async {
+      final h = _Harness()..service.gate = Completer();
+      await h.open(t, preferred: _src(_b), start: false);
+      await _seconds(t, 31);
+      expect(h.service.prepared, [(_b, 2)]);
+      await _key(t, LogicalKeyboardKey.escape);
+      h.service.gate!.complete();
+      await t.pumpAndSettle();
+      expect(find.text('打开磁力'), findsOneWidget);
+      expect(h.index.outcomes, isEmpty);
+    });
+
+    testWidgets('校验缓存不抢切，校验结束后连续 20 秒无节点才切换', (t) async {
+      final h = _Harness()
+        ..timeouts = const MagnetPlayerTimeouts()
+        ..service.now = const RqbitStats(state: 'initializing')
+        ..setupEngine = (e) => e.sendMetadata = false;
+      await h.open(t, start: false);
+      await _seconds(t, 22);
+      h.service.now = const RqbitStats(state: 'live', livePeers: 0);
+      await _seconds(t, 19);
+      expect(h.service.prepared, [(_a, 2)]);
+      await _seconds(t, 1);
+      await t.pumpAndSettle();
+      expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+      expect(h.service.released, [_a]);
+      expect(h.index.outcomes, isEmpty);
+    });
+
+    testWidgets('下载有进展就重计，连着节点但 45 秒没下到数据才提前换源', (t) async {
+      final h = _Harness()
+        ..timeouts = const MagnetPlayerTimeouts()
+        ..service.now = const RqbitStats(state: 'live', livePeers: 2)
+        ..setupEngine = (e) => e.sendMetadata = false;
+      await h.open(t, start: false);
+      await _seconds(t, 40);
+      h.service.now = const RqbitStats(
+        state: 'live',
+        livePeers: 2,
+        fileProgress: [1024],
+      );
+      await _seconds(t, 45);
+      expect(h.service.prepared, [(_a, 2)]);
+      await _seconds(t, 1);
+      await t.pumpAndSettle();
+      expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+    });
 
     testWidgets('起播前资源不行自动换下一条；回传每条的结果和起播用时', (t) async {
       final h = _Harness();

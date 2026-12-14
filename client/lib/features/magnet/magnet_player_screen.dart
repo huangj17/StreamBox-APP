@@ -77,11 +77,17 @@ class MagnetPlayerTimeouts {
 
 /// 这一次尝试（一条资源、一集）
 class _Session {
-  _Session(this.source, this.season, this.episode);
+  _Session(
+    this.source,
+    this.season,
+    this.episode, {
+    required this.fastFallback,
+  });
 
   final MagnetSource source;
   final int? season;
   final int? episode;
+  final bool fastFallback;
   final cancel = CancelToken();
   final listeners = <StreamSubscription<dynamic>>[];
   final mediaReady = Completer<void>();
@@ -101,6 +107,7 @@ class _Session {
   /// 打开以来、准备好流以来、上次下载到新数据以来各过了几秒
   int age = 0, sincePrepared = 0, sinceGrowth = 0;
   int downloaded = 0;
+  int idlePolls = 0, noPeerPolls = 0;
 
   /// 播放中连续缓冲了几秒（卡住提示）
   int stalledFor = 0;
@@ -362,7 +369,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   /// 打开（重新打开）正在选中的这一集、这一条资源。[fallback]：上一条不行，
   /// 自动换到这一条
-  Future<void> _open({bool fallback = false}) async {
+  Future<void> _open({bool fallback = false, bool manual = false}) async {
     _tries = fallback ? _tries + 1 : 1;
     final previous = _retire();
     final generation = _generation;
@@ -402,7 +409,19 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       return;
     }
     final source = _sources[_current.clamp(0, _sources.length - 1)];
-    final s = _Session(source, _request.season, episode);
+    // 手选、续播和最后一次机会保留完整等待时间。只在有可用备选时提前切换。
+    final s = _Session(
+      source,
+      _request.season,
+      episode,
+      fastFallback:
+          !manual &&
+          _tries < _maxTries &&
+          !(episode == _request.episode &&
+              source.infoHash == _request.preferred?.infoHash) &&
+          source.infoHash != _recordOf(episode)?.source &&
+          _nextUntried() != null,
+    );
     _session = s;
     _tick = Timer.periodic(const Duration(seconds: 1), (_) => _onTick(s));
     var decoding = false;
@@ -619,6 +638,14 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           if (s != _session) return;
           s.stats = stats;
           final have = stats.fileBytes(stream.fileIndex);
+          final idle =
+              stats.state == 'live' &&
+              have == s.downloaded &&
+              (stats.downloadSpeed ?? 0) <= 0;
+          s.idlePolls = idle ? s.idlePolls + 1 : 0;
+          s.noPeerPolls = idle && have == 0 && stats.livePeers == 0
+              ? s.noPeerPolls + 1
+              : 0;
           // 校验已缓存的部分时不算停住，也还没开始连节点
           if (have > s.downloaded || stats.initializing) {
             s.downloaded = have;
@@ -627,12 +654,28 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           if (stats.initializing) s.sincePrepared = 0;
         } catch (_) {
           // 引擎一时没回：下一秒再问
+          s.idlePolls = s.noPeerPolls = 0;
         } finally {
           s.polling = false;
         }
       }
     }
     if (s != _session || !mounted) return;
+    if (!s.started && s.fastFallback && _layers == 0) {
+      // 不把提前放弃当作确定失败回传。校验、持续下载和已经开始播放都不抢切。
+      if (stream == null &&
+          _stage == _MagnetStage.metadata &&
+          _stageAge >= 30) {
+        _fail('获取元数据较慢', short: '获取元数据较慢');
+        return;
+      }
+      if (_stage == _MagnetStage.download &&
+          !s.complete &&
+          (s.noPeerPolls >= 20 || s.idlePolls >= 45)) {
+        _fail('等待下载时间过长', short: s.noPeerPolls >= 20 ? '暂时没连上节点' : '下载较慢');
+        return;
+      }
+    }
     if (!s.started && stream != null && !s.complete) {
       final t = widget.timeouts;
       final peers = s.stats?.livePeers ?? 0;
@@ -854,7 +897,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   /// 下一条还没试过的资源
   int? _nextUntried() {
     for (var i = 0; i < _sources.length; i++) {
-      if (i != _current && !_failed.containsKey(_sources[i].infoHash)) {
+      if (i != _current &&
+          !_sources[i].disc &&
+          !_failed.containsKey(_sources[i].infoHash)) {
         return i;
       }
     }
@@ -868,7 +913,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     if (i == _current && s != null && _error == null && !_ended) return;
     _current = i;
     _ended = false;
-    unawaited(_open());
+    unawaited(_open(manual: true));
   }
 
   static String get _platform =>
@@ -1267,7 +1312,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                                 label: '重试',
                                 icon: Icons.refresh_rounded,
                                 focusNode: _retry,
-                                onPressed: _open,
+                                onPressed: () => _open(manual: true),
                               ),
                             if (!_ended && !_exiting && _sources.length > 1)
                               SbStateAction(

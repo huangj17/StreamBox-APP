@@ -68,6 +68,7 @@ class _FakeRqbit {
   ];
   Duration addDelay = Duration.zero;
   int addStatus = 200;
+  int resolveStatus = 200;
 
   /// 用种子文件（不是磁力）添加时回的 infoHash（模拟种子文件对不上）
   String? torrentHash;
@@ -123,6 +124,12 @@ class _FakeRqbit {
     if (s.isEmpty) {
       return json({'server': 'rqbit', 'version': '9.1.0'});
     }
+    if (r.method == 'POST' && r.path == '/torrents/resolve_magnet') {
+      if (resolveStatus != 200) return error('resolve failed', resolveStatus);
+      res.headers.contentType = ContentType.binary;
+      res.add(metadata);
+      return res.close();
+    }
     if (r.method == 'POST' && r.path == '/torrents') {
       if (addDelay > Duration.zero) await Future<void>.delayed(addDelay);
       if (addStatus != 200) {
@@ -139,7 +146,7 @@ class _FakeRqbit {
           'output_folder': r.query['output_folder'] ?? '/tmp',
           'files': files,
         },
-        'seen_peers': ['1.2.3.4:6881', '5.6.7.8:51413'],
+        'seen_peers': byTorrent ? [] : ['1.2.3.4:6881', '5.6.7.8:51413'],
       });
     }
     if (s.length >= 3 && s[0] == 'torrents' && s[1] == _hash) {
@@ -188,6 +195,18 @@ class _FakeRqbit {
       }
     }
     return error('torrent not found', 404, 'torrent_not_found');
+  }
+}
+
+/// 种子在后台写入，等文件落盘再断言，不依赖事件循环空转的次数。
+class _TestCache extends MagnetCache {
+  _TestCache(super.root);
+  final saved = Completer<void>();
+
+  @override
+  Future<void> saveTorrentFile(String infoHash, Uint8List bytes) async {
+    await super.saveTorrentFile(infoHash, bytes);
+    if (!saved.isCompleted) saved.complete();
   }
 }
 
@@ -747,7 +766,7 @@ void main() {
   group('边下边播服务', () {
     late _FakeRqbit rq;
     late _FakeEngine engine;
-    late MagnetCache cache;
+    late _TestCache cache;
     late int limit;
 
     MagnetStreamService make({
@@ -780,7 +799,7 @@ void main() {
     setUp(() async {
       rq = await _FakeRqbit.start();
       engine = _FakeEngine(rq.endpoint);
-      cache = MagnetCache(() async => Directory('${tmp.path}/downloads'));
+      cache = _TestCache(() async => Directory('${tmp.path}/downloads'));
       limit = 10 * _gib;
     });
     tearDown(() => rq.close());
@@ -805,6 +824,7 @@ void main() {
       expect(stream.fileLength, 1000);
       expect(stream.media.path, '/torrents/$_hash/stream/1');
       expect(stream.headers, {'authorization': rq.endpoint.authorization});
+      expect(rq.named('resolve_magnet'), isEmpty);
       final add = rq.adds.single;
       expect(add.query['only_files'], '1');
       expect(add.query['output_folder'], '${tmp.path}/downloads/$_hash');
@@ -818,26 +838,33 @@ void main() {
       );
       expect(rq.named('start'), hasLength(1));
       expect(service.active, {_hash});
-      await pumpEventQueue();
+      await cache.saved.future;
       expect(await cache.torrentFile(_hash), rq.metadata);
     });
 
-    test('没给文件：先只取列表挑好集再添加，带上找到的节点；下次用缓存的种子文件', () async {
+    test('纯磁力只解析一次，列文件、添加和下次换集复用同一份种子', () async {
       final service = make();
       final stream = await service.prepare(source(), season: 1, episode: 1);
       expect(stream.fileIndex, 0);
+      final resolve = rq.named('resolve_magnet').single;
+      expect(utf8.decode(resolve.body), 'magnet:?xt=urn:btih:$_hash&dn=Show');
+      expect(resolve.type, 'text/plain');
+      expect(rq.named('metadata'), isEmpty);
       final [list, add] = rq.adds.toList();
+      expect(list.body, rq.metadata);
+      expect(add.body, rq.metadata);
       expect(list.query['list_only'], 'true');
       expect(list.query.containsKey('output_folder'), isFalse);
       expect(add.query['only_files'], '0');
-      expect(add.query['initial_peers'], '1.2.3.4:6881,5.6.7.8:51413');
-      await pumpEventQueue();
+      expect(add.query.containsKey('initial_peers'), isFalse);
+      await cache.saved.future;
       await service.release(stream);
       expect(rq.named('pause'), hasLength(1));
 
       rq.requests.clear();
       final again = await service.prepare(source(), season: 1, episode: 2);
       expect(again.fileIndex, 1);
+      expect(rq.named('resolve_magnet'), isEmpty);
       for (final r in rq.adds) {
         expect(r.body, rq.metadata);
         expect(r.type, 'application/x-bittorrent');
@@ -845,6 +872,35 @@ void main() {
       // 之前暂停了：要继续下载
       expect(rq.state, 'live');
       expect(rq.named('metadata'), isEmpty);
+    });
+
+    test('旧引擎没有 resolve_magnet 时复用列文件拿到的节点', () async {
+      rq.resolveStatus = 404;
+      await make().prepare(source(), season: 1, episode: 2);
+      final [list, add] = rq.adds.toList();
+      expect(list.query['list_only'], 'true');
+      expect(utf8.decode(add.body), startsWith('magnet:'));
+      expect(add.query['only_files'], '1');
+      expect(add.query['initial_peers'], '1.2.3.4:6881,5.6.7.8:51413');
+      await cache.saved.future;
+    });
+
+    test('解析结果不匹配时不下载；解析报错不重复等一轮', () async {
+      final service = make();
+      rq.torrentHash = _other;
+      await expectLater(
+        service.prepare(source()),
+        throwsA(isA<MagnetPrepareException>()),
+      );
+      expect(rq.adds.single.query['list_only'], 'true');
+      rq.requests.clear();
+      rq.resolveStatus = 500;
+      await expectLater(
+        service.prepare(source()),
+        throwsA(isA<MagnetPrepareException>()),
+      );
+      expect(rq.adds, isEmpty);
+      expect(await cache.torrentFile(_hash), isNull);
     });
 
     test('种子里没有这一集、原盘、链接无效：不添加，说明原因', () async {
@@ -1003,7 +1059,9 @@ void main() {
 
     test('索引存了种子文件：不用磁力，直接用它添加，存进本机缓存；本机有了就不再要', () async {
       final service = make();
-      final fromIndex = Uint8List.fromList(utf8.encode('d4:infod4:name5:indexee'));
+      final fromIndex = Uint8List.fromList(
+        utf8.encode('d4:infod4:name5:indexee'),
+      );
       var asked = 0;
       Future<Uint8List?> fetch() async {
         asked++;
@@ -1024,6 +1082,7 @@ void main() {
       );
       expect(stream.fileIndex, 1);
       expect(asked, 1);
+      expect(rq.named('resolve_magnet'), isEmpty);
       final [list, add] = rq.adds.toList();
       expect(list.query['list_only'], 'true');
       expect(add.query['only_files'], '1');
@@ -1031,13 +1090,18 @@ void main() {
         expect(r.body, fromIndex);
         expect(r.type, 'application/x-bittorrent');
       }
-      await pumpEventQueue();
+      await cache.saved.future;
       expect(rq.named('metadata'), isEmpty);
       expect(await cache.torrentFile(_hash), fromIndex);
       await service.release(stream);
 
       rq.requests.clear();
-      await service.prepare(source(), season: 1, episode: 1, torrentFile: fetch);
+      await service.prepare(
+        source(),
+        season: 1,
+        episode: 1,
+        torrentFile: fetch,
+      );
       expect(asked, 1);
       for (final r in rq.adds) {
         expect(r.body, fromIndex);
@@ -1046,7 +1110,9 @@ void main() {
 
     test('索引的种子文件对不上、拿不到：照常用磁力', () async {
       final service = make();
-      rq.torrentHash = _other;
+      rq
+        ..torrentHash = _other
+        ..resolveStatus = 405;
       final stream = await service.prepare(
         source(),
         season: 1,
@@ -1060,7 +1126,7 @@ void main() {
       for (final r in [list, add]) {
         expect(utf8.decode(r.body), startsWith('magnet:'));
       }
-      await pumpEventQueue();
+      await cache.saved.future;
       // 本机存的是 rqbit 自己取到的元数据，不是索引给错的那份
       expect(await cache.torrentFile(_hash), rq.metadata);
       await service.release(stream);

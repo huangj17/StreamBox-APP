@@ -107,7 +107,9 @@ class MagnetIndexApi {
 
   /// 一部作品的完整信息
   Future<MagnetMediaDetail> media(String mediaId) async =>
-      MagnetMediaDetail.fromJson(await _get(_uri('/media/${_id(mediaId)}')));
+      MagnetMediaDetail.fromJson(
+        await _get(_uri('/media/${_id(mediaId)}', {'streambox': '1'})),
+      );
 
   /// 按片名、别名、演员搜索；索引里没有时让它去 TMDB 补录（最多多等 8 秒）
   Future<List<MagnetCard>> search(String query, {int limit = 30}) async {
@@ -136,10 +138,7 @@ class MagnetIndexApi {
   /// 索引存下的种子文件（play-sources 里 `torrent: true` 的资源）。有了它
   /// rqbit 不用再等节点给元数据。没有、太大、不像种子文件、连不上、超时都
   /// 返回 null（照常用磁力）；[cancel] 取消时抛 `DioException`。
-  Future<Uint8List?> torrentFile(
-    String infoHash, {
-    CancelToken? cancel,
-  }) async {
+  Future<Uint8List?> torrentFile(String infoHash, {CancelToken? cancel}) async {
     final hash = infoHash.toLowerCase();
     if (!_infoHash.hasMatch(hash)) return null;
     try {

@@ -207,26 +207,35 @@ class MagnetStreamService {
         torrent = hinted;
         pick = _pick(torrent.files, hint, season, episode);
       } else {
-        // 先只取文件列表（有缓存的种子文件时立刻就有），挑好文件再添加
-        var listed = await _add(
+        Future<RqbitTorrent> listFiles() => _add(
           client,
           magnet: cached == null ? magnet : null,
           torrent: cached,
           listOnly: true,
           cancel: cancel,
         );
-        if (local == null &&
-            cached != null &&
-            listed.infoHash.isNotEmpty &&
-            listed.infoHash != hash) {
-          // 索引给的种子文件不是这条资源的：不用它，照常用磁力
-          cached = null;
-          listed = await _add(
-            client,
-            magnet: magnet,
-            listOnly: true,
-            cancel: cancel,
-          );
+
+        // 先核对本机 / 索引的种子。纯磁力只向节点解析一次，列文件和正式
+        // 添加共用这份种子；旧引擎才需要第二次把磁力连同已知节点交给它。
+        var listed = cached == null ? null : await listFiles();
+        if (listed == null || listed.infoHash != hash) {
+          try {
+            cached = await client.resolveMagnet(
+              magnet,
+              timeout: metadataTimeout,
+              cancel: cancel,
+            );
+          } on RqbitException catch (e) {
+            throw _failure(e);
+          }
+          _checkCancel(cancel);
+          listed = await listFiles();
+          if (listed.infoHash != hash) {
+            throw const MagnetPrepareException(
+              MagnetPrepareFailure.rejected,
+              '取到的种子与磁力链接不匹配',
+            );
+          }
         }
         pick = _pick(listed.files, hint, season, episode);
         added = true;
@@ -259,11 +268,11 @@ class MagnetStreamService {
 
       _active[hash] = (_active[hash] ?? 0) + 1;
       unawaited(cache.touch(hash));
-      if (local == null) {
-        final fromIndex = cached;
+      if (local == null || !identical(local, cached)) {
+        final resolved = cached;
         unawaited(
           _quietly(() async {
-            final bytes = fromIndex ?? await client.metadata(hash);
+            final bytes = resolved ?? await client.metadata(hash);
             await cache.saveTorrentFile(hash, bytes);
           }),
         );

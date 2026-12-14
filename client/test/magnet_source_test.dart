@@ -298,6 +298,10 @@ void main() {
         _detail('m9', '某剧场版', type: 'ANIME', status: '已上映', magnets: 3);
     index.routes['/api/v1/media/m9/episodes'] = (_) => {'seasons': []};
     final children = await adapter.browse('m9');
+    final detail = index.requests.singleWhere(
+      (u) => u.path == '/api/v1/media/m9',
+    );
+    expect(detail.queryParameters['streambox'], '1');
     expect(children.map((c) => (c.id, c.kind)), [('m9', MediaKind.movie)]);
   });
 

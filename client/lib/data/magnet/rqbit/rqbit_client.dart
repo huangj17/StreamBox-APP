@@ -226,6 +226,34 @@ class RqbitClient {
   Future<Map<String, dynamic>> hello({Duration? timeout}) =>
       _json('GET', '', timeout: timeout);
 
+  /// 一次向节点取回完整种子。用返回的字节列文件、添加时都不必再解析磁力。
+  /// 旧版没有这个接口，才退回 list_only + initial_peers。
+  Future<Uint8List?> resolveMagnet(
+    String magnet, {
+    required Duration timeout,
+    CancelToken? cancel,
+  }) async {
+    try {
+      final res = await _send(
+        'POST',
+        'torrents/resolve_magnet',
+        body: utf8.encode(magnet),
+        contentType: 'text/plain',
+        type: ResponseType.bytes,
+        timeout: timeout,
+        cancel: cancel,
+      );
+      final data = res.data as Uint8List;
+      if (data.isEmpty || data.first != 0x64) {
+        throw const RqbitException('没有取到有效的种子文件', status: 422);
+      }
+      return data;
+    } on RqbitException catch (e) {
+      if (e.status == 404 || e.status == 405) return null;
+      rethrow;
+    }
+  }
+
   /// 添加磁力（[magnet]）或 .torrent 内容（[torrent]）。没有元数据时要等
   /// rqbit 从节点取到，可能很久：[timeout] 由调用方定。[onlyFile] 只下载这一个
   /// 文件；[listOnly] 只取文件列表、不添加。
