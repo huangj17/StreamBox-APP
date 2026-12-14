@@ -11,6 +11,57 @@ import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/search/providers/search_provider.dart';
 
 void main() {
+  test('站点重排保留在途结果，换源取消旧查询并重搜当前关键词，清空后不再重搜', () async {
+    const a = Site(key: 'a', name: '甲', type: 3, api: 'https://a.example/api');
+    const b = Site(key: 'b', name: '乙', type: 3, api: 'https://b.example/api');
+    const c = Site(key: 'c', name: '丙', type: 3, api: 'https://c.example/api');
+    final sites = StateProvider<List<Site>>((_) => [a, b]);
+    final api = _ControlledSearchApi();
+    final history = _MemorySearchHistory();
+    final container = ProviderContainer(
+      overrides: [
+        cmsApiProvider.overrideWithValue(api),
+        sitesProvider.overrideWith((ref) => ref.watch(sites)),
+        searchSitesProvider.overrideWith((ref) => ref.watch(sitesProvider)),
+        searchHistoryStorageProvider.overrideWithValue(history),
+      ],
+    );
+    addTearDown(container.dispose);
+    container.listen(searchProvider, (_, _) {});
+    await container.read(searchProvider.future);
+    final notifier = container.read(searchProvider.notifier);
+    final old = notifier.search('  电影  ');
+    api.complete('a', title: '旧结果');
+    await container.pump();
+    final update = container.read(sites.notifier);
+    update.state = [b, a, c.copyWith(isEnabled: false)];
+    await container.pump();
+    expect(api.calls, [('a', '电影'), ('b', '电影')]);
+    expect(api.tokens['b']!.isCancelled, isFalse);
+    expect(container.read(searchProvider).requireValue.single.title, '旧结果');
+    expect(container.read(searchProgressProvider), (completed: 1, total: 2));
+
+    history._items.clear();
+    update.state = [c];
+    await container.pump();
+    expect(api.tokens['b']!.isCancelled, isTrue);
+    expect(api.calls.last, ('c', '电影'));
+    expect(container.read(searchProvider).isLoading, isTrue);
+    expect(container.read(searchProgressProvider), (completed: 0, total: 1));
+    expect(container.read(searchSiteStatusProvider).single.key, 'c');
+    api.complete('c', title: '新结果');
+    api.complete('b', title: '迟到的旧结果');
+    await old;
+    await container.pump();
+    expect(container.read(searchProvider).requireValue.single.title, '新结果');
+    expect(history.getAll(), isEmpty);
+    notifier.clear();
+    update.state = [a];
+    await container.pump();
+    expect(api.calls, [('a', '电影'), ('b', '电影'), ('c', '电影')]);
+    expect(container.read(searchProvider).requireValue, isEmpty);
+  });
+
   test('跨源同一影片合并，迟到的推荐不改变卡片身份', () async {
     final api = _ControlledSearchApi();
     final container = _container(api, const [
@@ -229,12 +280,14 @@ class _MemorySearchHistory extends SearchHistoryStorage {
 class _ControlledSearchApi extends _FakeSearchApi {
   final pending = <String, Completer<VideoListResult>>{};
   final tokens = <String, CancelToken?>{};
+  final calls = <(String, String)>[];
   @override
   Future<VideoListResult> search({
     required Site site,
     required String keyword,
     CancelToken? cancelToken,
   }) {
+    calls.add((site.key, keyword));
     tokens[site.key] = cancelToken;
     return (pending[site.key] = Completer<VideoListResult>()).future;
   }

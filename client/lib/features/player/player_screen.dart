@@ -158,10 +158,12 @@ class PlayerScreen extends ConsumerStatefulWidget {
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen>
-    with WindowListener {
+    with WindowListener, WidgetsBindingObserver {
   late final VideoEngine _engine;
   late final Widget _videoSurface;
   late HistoryStorage _historyStorage;
+  late final Timer _historyTimer;
+  WatchHistory? _lastHistory;
   late PlayerSettingsStorage _playerSettings;
 
   late int _groupIndex;
@@ -408,6 +410,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       debugPrint('跨站换源不可用: $error');
     }
     _historyStorage = ref.read(historyStorageProvider);
+    WidgetsBinding.instance.addObserver(this);
+    _historyTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _saveHistory(),
+    );
     _playerSettings = ref.read(playerSettingsStorageProvider);
     _danmaku = DanmakuController(
       settings: ref.read(danmakuSettingsProvider),
@@ -434,7 +441,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     _resumePositionMs = widget.initialPositionMs;
 
     _posSub = _engine.positionStream.listen((p) {
-      if (!mounted || !_engineHasCurrentMedia || _seeking) return;
+      if (!mounted || !_engineHasCurrentMedia || _seeking || _castHold) return;
+      // 续播定位发出前，播放器从零起步的时钟不代表本次的有效进度。
+      if (_resumePositionMs > 0 && !_resumeSeekRequested) return;
       _position = p;
       _danmakuClock.update(position: p);
       if (_resumeSeekRequested &&
@@ -523,7 +532,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     }
 
     _errSub = _engine.errorStream.listen((err) {
-      if (!mounted || !_engineHasCurrentMedia || err.isEmpty) return;
+      if (!mounted || !_engineHasCurrentMedia || _castHold || err.isEmpty) {
+        return;
+      }
       // 自动尝试下一线路（仅多线路时触发）
       if (_groups.length > 1) {
         for (
@@ -588,6 +599,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _saveHistory();
+    }
+  }
+
+  @override
   void deactivate() {
     // 在 ref 还可用时刷新首页「继续观看」行
     _saveHistory();
@@ -597,6 +616,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _historyTimer.cancel();
     _playRequestId++;
     _logBufferMetrics();
     WakelockPlus.disable();
@@ -779,6 +800,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   void _confirmPlaybackProgress() {
     _recordSourceOutcome(true);
+    // 有些引擎的首次回报已偏离 seek 目标超过 1 秒。既然已在目标附近连续
+    // 推进，后续换源、退场和存盘都应使用实际时钟。
+    _resumePositionMs = 0;
+    _resumeSeekRequested = false;
     _progressEvidence.disarm();
     _stuckTimer?.cancel();
     _stuckTimer = null;
@@ -832,6 +857,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   Future<void> _playCurrentEpisode() async {
     final requestId = ++_playRequestId;
+    _lastHistory = null;
     _castHold = _castRelease = false;
     final hadMedia = _engineHasCurrentMedia;
     _engineHasCurrentMedia = false;
@@ -1457,7 +1483,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
 
   /// 播到头时处理连播或显示播完面板；返回 true 表示已切集，不再操作旧视频。
   bool _checkAutoAdvance() {
-    if (!mounted || _autoAdvancing || _ended || _error != null) return false;
+    if (!mounted || _castHold || _autoAdvancing || _ended || _error != null) {
+      return false;
+    }
     if (!_started || _duration <= Duration.zero) return false;
     final left = _duration - _position;
     final completed =
@@ -1589,6 +1617,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     if (!_engineHasCurrentMedia || _error != null || _ended) return;
     final willPlay = !_playing;
     _userPaused = !willPlay;
+    if (willPlay && _castHold && !_started) {
+      // 投屏可能接管了尚未起播的剧集，回到本机后重新确认播放时钟。
+      _armStuckTimer(
+        expectedPosition: Duration(milliseconds: _playbackResume.positionMs),
+      );
+    }
     if (willPlay) _castHold = _castRelease = false;
     _engine.playOrPause();
     setState(() {
@@ -1775,35 +1809,62 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
     return (url: r.url, headers: r.headers);
   }
 
-  /// 投屏期间写进度（电视上放到哪一集、哪个位置）
-  void _saveCastProgress(int index, Duration position, Duration duration) {
-    if (duration <= Duration.zero) return;
+  /// 本机只保存已经确认起播的实际进度；投屏期间由电视的回报独占写入。
+  void _saveHistory() {
+    if (_castHold ||
+        !_engineHasCurrentMedia ||
+        _openingEpisode ||
+        !_started ||
+        _resumePositionMs > 0) {
+      return;
+    }
+    _writeHistory(_episodeIndex, _position, _duration);
+  }
+
+  void _writeHistory(int index, Duration position, Duration duration) {
+    final durationMs = duration.inMilliseconds;
+    if (durationMs <= 0 || position.inMilliseconds <= 0) return;
     final group = _groups[_groupIndex];
     if (index < 0 || index >= group.length) return;
-    _historyStorage.save(
-      WatchHistory(
-        videoId: _videoId,
-        siteKey: _site.key,
-        title: widget.videoTitle,
-        cover: widget.cover,
-        episodeName: group[index].name,
-        episodeIndex: index,
-        groupIndex: _groupIndex,
-        positionMs: position.inMilliseconds,
-        durationMs: duration.inMilliseconds,
-        updatedAt: DateTime.now(),
-        category: _category,
-      ),
+    final positionMs = math.min(position.inMilliseconds, durationMs);
+    final last = _lastHistory;
+    if (last != null &&
+        last.episodeIndex == index &&
+        last.positionMs == positionMs &&
+        last.durationMs == durationMs) {
+      return;
+    }
+    final history = WatchHistory(
+      videoId: _videoId,
+      siteKey: _site.key,
+      title: widget.videoTitle,
+      cover: widget.cover,
+      episodeName: group[index].name,
+      episodeIndex: index,
+      groupIndex: _groupIndex,
+      positionMs: positionMs,
+      durationMs: durationMs,
+      updatedAt: DateTime.now(),
+      category: _category,
+    );
+    _lastHistory = history;
+    unawaited(
+      _historyStorage.save(history).catchError((Object error) {
+        if (identical(_lastHistory, history)) _lastHistory = null;
+        debugPrint('保存观看进度失败：$error');
+      }),
     );
   }
 
   /// 投屏接管：本机停下，还在打开的这一集打开后也不播；[release] 时（电视上
   /// 收到投屏）把原生播放器也放掉，硬件解码器让给投屏播放页。按播放继续。
   void _holdForCast({bool release = false}) {
+    _saveHistory();
     _castHold = true;
     _castRelease = _castRelease || release;
     _userPaused = true;
     // 停着不算卡住：别在投屏期间报「加载超时」
+    _errorTimer?.cancel();
     _disarmStuckTimer();
     _parkEngine();
   }
@@ -1825,7 +1886,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       cover: widget.cover.startsWith('http') ? widget.cover : null,
       episodes: _groups[_groupIndex],
       resolveEpisode: _castUrl,
-      save: _saveCastProgress,
+      save: _writeHistory,
     );
     final result = await startCasting(
       context,
@@ -1845,29 +1906,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen>
       return;
     }
     if (_engineHasCurrentMedia && result.position > Duration.zero) {
+      _resumePositionMs = 0;
+      _resumeSeekRequested = false;
       setState(() => _position = result.position);
+      _publishProgressState();
       _expectRecoveryAt(result.position);
       unawaited(_engine.seek(result.position));
     }
-  }
-
-  void _saveHistory() {
-    if (_duration == Duration.zero) return;
-    _historyStorage.save(
-      WatchHistory(
-        videoId: _videoId,
-        siteKey: _site.key,
-        title: widget.videoTitle,
-        cover: widget.cover,
-        episodeName: _current.name,
-        episodeIndex: _episodeIndex,
-        groupIndex: _groupIndex,
-        positionMs: _playbackResume.positionMs,
-        durationMs: _duration.inMilliseconds,
-        updatedAt: DateTime.now(),
-        category: _category,
-      ),
-    );
   }
 
   // ── 键盘 / 遥控器事件 ──

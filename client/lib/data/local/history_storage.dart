@@ -1,5 +1,6 @@
 import 'package:hive/hive.dart';
 import '../models/watch_history.dart';
+import 'storage_key_migration.dart';
 
 /// 观看历史本地存储（Hive）
 /// 上限 20 条，进度 > 95% 视为看完
@@ -11,6 +12,7 @@ class HistoryStorage {
 
   Future<void> init() async {
     _box = await Hive.openBox<Map>(_boxName);
+    await migrateVideoKeys(_box);
   }
 
   /// 获取继续观看列表（按最近观看时间排序，过滤已看完）

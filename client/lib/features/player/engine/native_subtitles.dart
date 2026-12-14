@@ -239,6 +239,8 @@ class NativeSubtitles {
 
   /// 换了片子：忘掉上一部的选择，入口先隐藏。
   void reset() {
+    if (_disposed) return;
+    _attachToken++;
     // 旧播放器的事件不再要：拆原生会话之前也不能让旧轨道列表冒出来
     final events = _events;
     _events = null;
@@ -252,8 +254,11 @@ class NativeSubtitles {
 
   /// 播放器打开文件后调用。平台不支持时返回 false。
   Future<bool> attach(int playerId) async {
-    await detach();
-    final token = _attachToken;
+    if (_disposed) return false;
+    // 拆旧会话本身就可能让出执行权，必须先占用本次代次。
+    final token = ++_attachToken;
+    await _detachCurrent();
+    if (token != _attachToken || _disposed) return false;
     var ok = false;
     try {
       ok =
@@ -265,7 +270,7 @@ class NativeSubtitles {
       debugPrint('内嵌字幕不可用: $e');
     }
     if (token != _attachToken || _disposed) {
-      if (ok) await _release(playerId);
+      if (ok && _playerId != playerId) await _release(playerId);
       return false;
     }
     if (!ok) return false;
@@ -275,25 +280,30 @@ class NativeSubtitles {
           '$channelName/$playerId',
           const StandardMethodCodec(),
           _messenger,
-        ).receiveBroadcastStream().listen(
-          _onEvent,
-          onError: (Object e) => debugPrint('字幕事件出错: $e'),
-        );
+        ).receiveBroadcastStream().listen((event) {
+          if (token == _attachToken) _onEvent(event);
+        }, onError: (Object e) => debugPrint('字幕事件出错: $e'));
     final wanted = _wanted;
     if (wanted == null || !wanted.isAuto) {
       try {
         await _select(playerId, wanted);
       } catch (_) {
-        // 这条轨没了（换了地址）：交还自动
-        _wanted = const SubtitleChoice.auto();
+        // 旧会话失败不能清掉新会话或用户刚选的字幕。
+        if (token == _attachToken && _wanted == wanted) {
+          _wanted = const SubtitleChoice.auto();
+        }
       }
     }
-    return true;
+    return token == _attachToken && !_disposed;
   }
 
   /// 播放器释放前调用。
-  Future<void> detach() async {
+  Future<void> detach() {
     _attachToken++;
+    return _detachCurrent();
+  }
+
+  Future<void> _detachCurrent() async {
     final id = _playerId;
     final events = _events;
     _playerId = null;
@@ -301,7 +311,7 @@ class NativeSubtitles {
     if (!_disposed) cues.value = const [];
     // 先停事件流（原生还在时取消才不会报错），再拆原生会话
     await events?.cancel();
-    if (id != null) await _release(id);
+    if (id != null && _playerId != id) await _release(id);
   }
 
   /// 传 [SubtitleChoice.auto] 交还自动选轨，传 null 关闭。
@@ -353,8 +363,9 @@ class NativeSubtitles {
   };
 
   Future<void> dispose() async {
-    await detach();
+    if (_disposed) return;
     _disposed = true;
+    await detach();
     cues.dispose();
     await _tracksCtrl.close();
     await _currentCtrl.close();

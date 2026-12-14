@@ -1,5 +1,6 @@
 import 'package:hive/hive.dart';
 import '../models/favorite_item.dart';
+import 'storage_key_migration.dart';
 
 /// 收藏本地存储（Hive）
 class FavoriteStorage {
@@ -9,6 +10,7 @@ class FavoriteStorage {
 
   Future<void> init() async {
     _box = await Hive.openBox<Map>(_boxName);
+    await migrateVideoKeys(_box);
   }
 
   /// 获取全部收藏（按收藏时间倒序）
@@ -33,7 +35,7 @@ class FavoriteStorage {
 
   /// 是否已收藏
   bool isFavorited(String videoId, String siteKey) {
-    return _box.containsKey('${videoId}_$siteKey');
+    return _box.containsKey(FavoriteItem.keyFor(videoId, siteKey));
   }
 
   /// 清空全部收藏

@@ -607,6 +607,7 @@ void main() {
     expect(engine.seeks, isEmpty, reason: '松手后 0.65 秒内还能继续累加');
     await t.pump(const Duration(milliseconds: 300));
     expect(engine.seeks.single, _s(60));
+    engine.positions.add(_s(51)); // 快进前缓存的采样不能覆盖新进度。
     await t.pumpAndSettle();
     // 进度条上没有在预览时 OK 是暂停
     await _key(t, LogicalKeyboardKey.select);
@@ -618,6 +619,8 @@ void main() {
     await _key(t, LogicalKeyboardKey.arrowRight);
     await _key(t, LogicalKeyboardKey.select);
     expect(engine.seeks.last, _s(50));
+    engine.positions.add(_s(61)); // 快退后同样要过滤旧采样。
+    await t.pump();
     await _key(t, LogicalKeyboardKey.escape);
     expect(find.text('退出播放'), findsNothing);
     await _key(t, LogicalKeyboardKey.escape);
@@ -924,6 +927,39 @@ void main() {
       ReportEvent.start,
       ReportEvent.progress,
       ReportEvent.stop,
+    ]);
+  });
+
+  testWidgets('开启连播时后台 EOF 只收尾一次，前台按确认才播下一集', (t) async {
+    final h = _Harness();
+    final eps = [_ep(1), _ep(2)];
+    await h.open(t, item: eps.first, episodes: eps);
+    final engine = h.engines.single;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await t.pump();
+    engine.completed
+      ..add(true)
+      ..add(true);
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+
+    expect(engine.disposed, isTrue);
+    expect(engine.plays, 0);
+    expect(h.closedRelays, 1);
+    expect(h.adapter.resolved, ['ep1']);
+    expect(find.text('播放完毕'), findsOneWidget);
+    expect(_focus(), 'privatePlayer:play');
+    await _key(t, LogicalKeyboardKey.select);
+    expect(h.adapter.resolved, ['ep1', 'ep2']);
+    expect(h.adapter.events.where((e) => e.$1 == ReportEvent.stop).single, (
+      ReportEvent.stop,
+      eps.first.duration,
+      true,
+    ));
+    expect(h.store.checkpoints.map((c) => c.$2.position), [
+      _s(74), // 退后台时的暂停进度
+      eps.first.duration,
     ]);
   });
 

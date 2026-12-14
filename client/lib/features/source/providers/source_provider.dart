@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../data/local/source_storage.dart';
 import '../../../data/models/site.dart';
@@ -54,20 +55,18 @@ final sourceHealthProvider =
         ref.watch(sourceHealthCheckerProvider),
         cmsOnly: true,
       );
-      ref.listen<List<String>>(sourceHealthUrlsProvider, (_, urls) {
-        notifier.setSources(urls);
+      ref.listen(sourceHealthSitesProvider, (_, sites) {
+        notifier.setSites(sites);
       }, fireImmediately: true);
       return notifier;
     });
 
-final sourceHealthUrlsProvider = Provider<List<String>>((ref) {
+final sourceHealthSitesProvider = Provider<List<Site>>((ref) {
   if (ref.watch(activePrivateConnectionProvider) != null) return const [];
   final library = ref.watch(sourceLibraryProvider);
   return library.allSites
       .where((s) => s.isSupported && !s.isJar)
-      .map((s) => s.api)
-      .toSet()
-      .toList();
+      .toList(growable: false);
 });
 
 class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
@@ -80,7 +79,7 @@ class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
   final Duration checkTimeout;
   Timer? _startupTimer;
   Timer? _periodicTimer;
-  List<String> _sources = const [];
+  Map<String, _HealthSource> _sources = const {};
   final _pending = Queue<_HealthCheckJob>();
   final _jobs = <String, _HealthCheckJob>{};
   int _running = 0;
@@ -95,22 +94,35 @@ class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
        assert(checkTimeout > Duration.zero),
        super(const {});
 
-  void setSources(List<String> urls) {
+  /// 尚未解析的 URL 仍可指向配置文件或多仓。
+  void setSources(List<String> urls) =>
+      _setSources({for (final url in urls) url: _HealthSource(url)});
+
+  void setSites(List<Site> sites) => _setSources({
+    for (final site in sites) site.api: _HealthSource(site.api, site),
+  });
+
+  void _setSources(Map<String, _HealthSource> sources) {
     if (_disposed) return;
-    final unique = urls.toSet();
-    final previousSources = _sources.toSet();
-    _sources = unique.toList(growable: false);
+    final previous = _sources;
+    _sources = sources;
+    // 状态仍按 API 查询，但请求头变更后，旧结果与在途任务都不能复用。
+    final changed = {
+      for (final entry in sources.entries)
+        if (!entry.value.matches(previous[entry.key])) entry.key,
+    };
     for (final job in _jobs.values.toList()) {
-      if (unique.contains(job.url)) continue;
+      if (sources.containsKey(job.url) && !changed.contains(job.url)) continue;
       _jobs.remove(job.url);
       _pending.remove(job);
-      job.cancel('片源已移除');
+      job.cancel('片源已移除或更新');
     }
     state = {
-      for (final url in unique) url: state[url] ?? const SourceHealth.queued(),
+      for (final url in sources.keys)
+        url: changed.contains(url) ? const SourceHealth.queued() : state[url]!,
     };
 
-    if (unique.isEmpty) {
+    if (sources.isEmpty) {
       _startupTimer?.cancel();
       _startupTimer = null;
       _periodicTimer?.cancel();
@@ -121,18 +133,18 @@ class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
       unawaited(refreshAll());
     });
 
-    if (previousSources.isEmpty) {
+    if (previous.isEmpty) {
       _startupTimer?.cancel();
       _startupTimer = Timer(startupDelay, () => unawaited(refreshAll()));
     } else if (!(_startupTimer?.isActive ?? false)) {
-      unawaited(_refresh(unique.difference(previousSources).toList()));
+      unawaited(_refresh(changed));
     }
   }
 
   Future<void> refreshAll() {
     _startupTimer?.cancel();
     _startupTimer = null;
-    return _refresh(_sources);
+    return _refresh(_sources.keys);
   }
 
   Future<void> refreshUrls(List<String> urls) => _refresh(urls);
@@ -141,24 +153,25 @@ class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
   Future<void> refreshStale({Duration maxAge = refreshInterval}) {
     final cutoff = DateTime.now().subtract(maxAge);
     return _refresh(
-      _sources.where((url) {
+      _sources.keys.where((url) {
         final health = state[url];
         if (health?.isPending ?? false) return false;
         final checkedAt = health?.checkedAt;
         return checkedAt == null || checkedAt.isBefore(cutoff);
-      }).toList(),
+      }),
     );
   }
 
-  Future<void> _refresh(List<String> requested) async {
+  Future<void> _refresh(Iterable<String> requested) async {
     if (_disposed || requested.isEmpty) return;
     final waiting = <Future<void>>[];
     final nextState = {...state};
     for (final url in requested.toSet()) {
-      if (!_sources.contains(url)) continue;
+      final source = _sources[url];
+      if (source == null) continue;
       var job = _jobs[url];
       if (job == null) {
-        job = _HealthCheckJob(url);
+        job = _HealthCheckJob(source);
         _jobs[url] = job;
         _pending.add(job);
         nextState[url] = const SourceHealth.queued();
@@ -190,11 +203,7 @@ class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
       state = {...state, job.url: const SourceHealth.checking()};
       final result =
           await Future.any<SourceHealth>([
-            Future.sync(
-              () => cmsOnly
-                  ? _checker.checkCms(job.url, cancelToken: job.token)
-                  : _checker.check(job.url, cancelToken: job.token),
-            ),
+            Future.sync(() => job.source.check(_checker, job.token, cmsOnly)),
             job.token.whenCancel.then<SourceHealth>((error) => throw error),
           ]).timeout(
             checkTimeout,
@@ -236,11 +245,39 @@ class SourceHealthNotifier extends StateNotifier<Map<String, SourceHealth>> {
   }
 }
 
-class _HealthCheckJob {
+class _HealthSource {
   final String url;
+  final Site? site;
+  final Map<String, String> headers;
+
+  _HealthSource(this.url, [this.site]) : headers = site?.headers ?? const {};
+
+  bool matches(_HealthSource? other) =>
+      other != null &&
+      (site == null) == (other.site == null) &&
+      mapEquals(headers, other.headers);
+
+  Future<SourceHealth> check(
+    SourceHealthChecker checker,
+    CancelToken token,
+    bool cmsOnly,
+  ) {
+    if (headers.isNotEmpty) {
+      return checker.checkCmsSite(site!, cancelToken: token);
+    }
+    if (site != null || cmsOnly) {
+      return checker.checkCms(url, cancelToken: token);
+    }
+    return checker.check(url, cancelToken: token);
+  }
+}
+
+class _HealthCheckJob {
+  final _HealthSource source;
+  String get url => source.url;
   final token = CancelToken();
   final done = Completer<void>();
-  _HealthCheckJob(this.url);
+  _HealthCheckJob(this.source);
 
   void cancel(String reason) {
     token.cancel(reason);

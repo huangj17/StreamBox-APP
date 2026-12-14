@@ -93,13 +93,9 @@ class DetailScreen extends ConsumerStatefulWidget {
   final int defaultGroupIndex;
   final ValueChanged<PlaybackResume>? onPlaybackResumeChanged;
 
-  /// 来自「继续观看」的历史线路索引（可选）
+  /// 换源时已在目标详情中按集名匹配的显式定位，优先于目标站点的旧记录。
   final int? initialGroupIndex;
-
-  /// 来自「继续观看」的历史集数索引，用于续播定位（可选）
   final int? initialEpisodeIndex;
-
-  /// 来自「继续观看」的历史播放位置（毫秒），用于续播定位（可选）
   final int? initialPositionMs;
 
   const DetailScreen({
@@ -493,12 +489,14 @@ class _DetailContentState extends ConsumerState<_DetailContent>
     _fav = ref
         .read(favoriteStorageProvider)
         .isFavorited(widget.vod.vodId.toString(), widget.site.key);
-    _resumeGroupIndex = widget.initialGroupIndex;
-    _resumeEpisodeIndex = widget.initialEpisodeIndex;
-    _resumePositionMs = widget.initialPositionMs;
+    _resumeGroupIndex = null;
+    _resumeEpisodeIndex = null;
+    _resumePositionMs = null;
 
-    // 外部没传历史信息时，自动从历史记录中查找
-    if (widget.initialGroupIndex == null) {
+    final group = widget.initialGroupIndex;
+    final episode = widget.initialEpisodeIndex;
+    if (group == null) {
+      // 普通入口（包括「继续观看」菜单）只信集名，不沿用历史下标。
       final history = _savedHistory();
       if (history != null) {
         final match = matchingEpisodeLocation(
@@ -513,6 +511,16 @@ class _DetailContentState extends ConsumerState<_DetailContent>
           _resumePositionMs = history.positionMs;
         }
       }
+    } else if (group >= 0 &&
+        group < _groups.length &&
+        episode != null &&
+        episode >= 0 &&
+        episode < _groups[group].length &&
+        _playable(_groups[group][episode])) {
+      // 显式目标失效时连同进度一起丢弃，不能把旧时间套到兜底集。
+      _resumeGroupIndex = group;
+      _resumeEpisodeIndex = episode;
+      _resumePositionMs = widget.initialPositionMs;
     }
     final resume = _currentResume();
     _line = resume?.groupIndex ?? _firstPlayableGroup() ?? 0;

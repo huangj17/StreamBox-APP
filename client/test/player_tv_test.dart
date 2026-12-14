@@ -113,6 +113,7 @@ void main() {
     int count = 3,
     int groups = 2,
     int episode = 0,
+    Duration resume = Duration.zero,
     Size size = sbTvSize,
     bool mobile = false,
     double textScale = 1,
@@ -181,6 +182,7 @@ void main() {
                   (g) => '线路 ${g + 1}',
                 ),
                 initialEpisodeIndex: episode,
+                initialPositionMs: resume.inMilliseconds,
               ),
             ),
           ],
@@ -238,6 +240,82 @@ void main() {
     await key(tester, LogicalKeyboardKey.select);
     expect(focus(), 'playerSource:0');
   }
+
+  testWidgets('进度每 10 秒存一次最新值，停住时不重复写，退出前刷新', (tester) async {
+    await pumpPlayer(tester);
+    for (var i = 1; i <= 6; i++) {
+      engine.position.add(_at + Duration(seconds: i));
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(history.saved, isEmpty);
+    await tester.pump(const Duration(seconds: 4));
+    expect(history.saved.single.positionMs, _at.inMilliseconds + 6000);
+    await tester.pump(const Duration(seconds: 20));
+    expect(history.saved, hasLength(1));
+    engine.position.add(_at + const Duration(seconds: 8));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 10));
+    expect(history.saved.last.positionMs, _at.inMilliseconds + 8000);
+
+    engine.position.add(_at + const Duration(seconds: 9));
+    await tester.pump();
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(find.byType(PlayerScreen), findsNothing);
+    expect(history.saved.last.positionMs, _at.inMilliseconds + 9000);
+    await tester.pump(const Duration(seconds: 11));
+    expect(history.saved, hasLength(3));
+  });
+
+  testWidgets('后台 hidden 和 paused 立即保存，不重复写相同进度', (tester) async {
+    await pumpPlayer(tester);
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    lifecycle(AppLifecycleState.hidden);
+    expect(history.saved.single.positionMs, _at.inMilliseconds);
+    lifecycle(AppLifecycleState.paused);
+    expect(history.saved, hasLength(1));
+    lifecycle(AppLifecycleState.resumed);
+    engine.position.add(const Duration(minutes: 5));
+    await tester.pump();
+    lifecycle(AppLifecycleState.paused);
+    lifecycle(AppLifecycleState.resumed);
+    expect(history.saved, hasLength(2));
+    expect(history.saved.last.positionMs, 300000, reason: '回退后实际位置也能存盘');
+  });
+
+  testWidgets('续播等待定位时不存启动值，时钟已在目标附近推进后存实际位置', (tester) async {
+    await pumpPlayer(tester, ready: false, resume: _at);
+    engine.duration.add(_length);
+    await tester.pump();
+    expect(engine.seeks, [_at]);
+    for (final ms in [0, 250, 500]) {
+      engine.position.add(Duration(milliseconds: ms));
+      await tester.pump();
+    }
+    await tester.pump(const Duration(seconds: 10));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(history.saved, isEmpty);
+
+    // 关键帧不精确，错过了目标前后 1 秒的窗口。
+    for (final ms in [1500, 1750, 2000]) {
+      engine.position.add(_at + Duration(milliseconds: ms));
+      await tester.pump();
+    }
+    await tester.pump(const Duration(seconds: 10));
+    expect(history.saved.single.positionMs, _at.inMilliseconds + 2000);
+  });
+
+  testWidgets('切集仅收到新时长和一次位置回报，退出不把旧时钟记在新一集', (tester) async {
+    await pumpPlayer(tester);
+    await key(tester, LogicalKeyboardKey.mediaTrackNext);
+    engine.duration.add(_length);
+    engine.position.add(_at);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 10));
+    await tester.pumpWidget(const SizedBox());
+    expect(history.saved.single.episodeIndex, 0);
+    expect(history.saved.single.positionMs, _at.inMilliseconds);
+  });
 
   testWidgets('TV: 切线路按名称匹配乱序列表，打开完成后续播，返回保留待恢复进度', (tester) async {
     await pumpPlayer(
@@ -1384,6 +1462,19 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await settle(tester);
 
+    // 旧播放器迟到的时钟和错误不能触发保存或自动切线。
+    final savesBefore = history.saved.length;
+    engine.position.add(const Duration(minutes: 12));
+    engine.errors.add('旧线路已停');
+    await tester.pump(const Duration(seconds: 11));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    expect(engine.opens, hasLength(1));
+    expect(
+      history.saved.skip(savesBefore).any((h) => h.episodeIndex == 0),
+      isFalse,
+    );
+
     await tester.tap(find.byKey(const ValueKey('cast-exit')));
     await settle(tester);
     await tester.pump(const Duration(milliseconds: 600));
@@ -1400,6 +1491,10 @@ void main() {
     await tester.pump();
     expect(engine.pauseCount, pauses + 1);
     expect(engine.seeks.last, const Duration(minutes: 7));
+    engine.position.add(_at);
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+    expect(history.saved.last.positionMs, 7 * 60 * 1000);
     expect(tester.takeException(), isNull);
   });
 

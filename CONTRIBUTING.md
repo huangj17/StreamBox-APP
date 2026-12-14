@@ -52,15 +52,17 @@
 
 ### 发布说明
 
-推送 `v*` 标签后，Release 工作流先单独建好 GitHub Release，说明取自 `CHANGELOG.md`
+推送 `v*` 标签后，Release 工作流先创建 GitHub Release 草稿，说明取自 `CHANGELOG.md`
 中与标签同名的段落（`## [v0.9.0] — 日期` 到下一个版本标题），再并行构建各平台并上传产物。
 因此打 tag 前先写好 CHANGELOG；找不到对应段落时退回 GitHub 自动生成的说明，并在运行日志里给出警告。
-Android 的 `update.json` 使用同一份说明。
+Android 的 `update.json` 使用同一份说明。工作流确认各平台产物上传完成后才发布草稿。
+构建失败时保留草稿，请在原标签工作流中重跑失败的任务。
 
 ### Android 发布签名
 
 标签发布不会回退到 Debug 证书。仓库维护者需要在 GitHub Actions 中配置以下
-Repository secrets；缺失、配置不完整或证书指纹不匹配时，发布任务会在上传前失败。
+Repository secrets。标签推送时若配置缺失，会跳过 Android，仅发布桌面包且不标记为
+`latest`，避免默认更新地址失效。手动补包缺少配置或签名验证失败时，任务会报错。
 
 | Secret | 内容 |
 | --- | --- |
@@ -75,7 +77,8 @@ Repository secrets；缺失、配置不完整或证书指纹不匹配时，发�
 
 配好后，除了打 tag 会自动出包，也可以在 Actions → Release → Run workflow 里
 手动指定一个已有 tag 单独补构建 Android 包并上传到对应 Release（不会动已有的
-发布说明和桌面端产物；说明为空时会用 CHANGELOG 补上）。命令行等价写法：
+发布说明和桌面端产物；说明为空时会用 CHANGELOG 补上）。手动补包不会自动公开草稿，
+也不会把历史版本提升为 `latest`。命令行等价写法：
 
 ```bash
 gh workflow run release.yml -f tag=v0.3.0

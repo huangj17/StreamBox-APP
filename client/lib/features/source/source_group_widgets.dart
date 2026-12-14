@@ -88,15 +88,10 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
     final library = ref.watch(sourceLibraryProvider);
     final health = ref.watch(sourceHealthProvider);
     final home = ref.watch(homeSitesProvider).firstOrNull;
-    final canonical = {
-      for (final site in library.allSites) site.identity: site,
-    };
-    final seen = <String>{};
     final group = widget.group;
-    final sites = (group?.config?.sites ?? <Site>[])
-        .where((site) => site.isVisible && seen.add(site.identity))
-        .map((site) => canonical[site.identity] ?? site)
-        .toList();
+    final sites = group == null
+        ? const <Site>[]
+        : library.sitesForGroup(group.url);
     final builtIn = group == null || SourceStorage.isBuiltIn(group.url);
     Future<void> refresh() =>
         ref.read(sourceLibraryProvider.notifier).refresh(group!.url);
@@ -110,10 +105,8 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
     final visible = _showProblems ? problems : sites;
     final androidOnly =
         !Site.supportsAndroidJar &&
-        (group?.config?.sites.any(
-              (site) => site.isJar && !site.isBuiltinSpider,
-            ) ??
-            false);
+        group != null &&
+        library.hasAndroidJar(group.url);
     final loading = group?.loading ?? false;
     final buttonHeight = compact ? SbSize.button : 60.0;
 
@@ -211,10 +204,7 @@ class _SourceGroupContentsState extends ConsumerState<_SourceGroupContents> {
                 _SiteRow(
                   key: ValueKey(site.identity),
                   site: site,
-                  origins: library
-                      .originsFor(site.identity)
-                      .map((g) => g.name)
-                      .toList(),
+                  originCount: library.originsFor(site.identity).length,
                   health: health[site.api],
                   home: home?.identity == site.identity,
                   officiallyDisabled: library.isOfficiallyDisabled(
@@ -313,7 +303,7 @@ class _SiteRow extends ConsumerStatefulWidget {
   final SourceHealth? health;
   final bool home;
   final bool officiallyDisabled;
-  final List<String> origins;
+  final int originCount;
   final VoidCallback? onUpToActions;
   final VoidCallback onRestoreFallback;
 
@@ -323,7 +313,7 @@ class _SiteRow extends ConsumerStatefulWidget {
     required this.health,
     required this.home,
     this.officiallyDisabled = false,
-    this.origins = const [],
+    required this.originCount,
     required this.onRestoreFallback,
     this.onUpToActions,
   });
@@ -457,8 +447,8 @@ class _SiteRowState extends ConsumerState<_SiteRow> {
         children: [
           status,
           if (widget.home) const Text('首页使用中'),
-          if (widget.origins.length > 1)
-            Text('来自 ${widget.origins.length} 份配置 · 重复已合并'),
+          if (widget.originCount > 1)
+            Text('来自 ${widget.originCount} 份配置 · 重复已合并'),
         ],
       ),
       trailing: widget.officiallyDisabled
@@ -514,9 +504,7 @@ class _SiteActionsSheetState extends ConsumerState<_SiteActionsSheet> {
     final library = ref.watch(activePrivateConnectionProvider) == null
         ? ref.watch(sourceLibraryProvider)
         : null;
-    final site = library?.allSites
-        .where((site) => site.identity == widget.identity)
-        .firstOrNull;
+    final site = library?.siteFor(widget.identity);
     if (library == null || site == null) {
       return Column(
         key: const ValueKey('source-site-sheet'),

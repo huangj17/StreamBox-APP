@@ -21,7 +21,18 @@ class SpiderProxy(private val invoke: (String, Map<String, String>) -> Array<*>)
         }
     }, "spider-media-proxy").apply { isDaemon = true; start() }
 
-    private fun serve(socket: Socket) {
+    // Android 会把线程池中未捕获的异常当成进程崩溃。保护范围包括首行、请求头和关闭连接。
+    internal fun serve(socket: Socket) {
+        try {
+            serveRequest(socket)
+        } catch (_: IOException) {
+            // 读超时、播放器取消请求或连接重置，只结束这一次请求。
+        } catch (_: IllegalArgumentException) {
+            // URI.create / URLDecoder 无法解析请求地址。
+        }
+    }
+
+    private fun serveRequest(socket: Socket) {
         socket.use {
             socket.soTimeout = 15_000
             val reader = socket.getInputStream().bufferedReader(Charsets.ISO_8859_1)
@@ -29,8 +40,8 @@ class SpiderProxy(private val invoke: (String, Map<String, String>) -> Array<*>)
             if (line.length > 8192) return
             val parts = line.split(' ')
             if (parts.size != 3 || parts[0] !in setOf("GET", "HEAD")) { failure(socket, 405); return }
-            val uri = runCatching { URI(parts[1]) }.getOrNull() ?: return
-            val path = uri.path.split('/').filter(String::isNotEmpty)
+            val uri = URI.create(parts[1])
+            val path = uri.path?.split('/')?.filter(String::isNotEmpty) ?: return
             if (path.size < 5 || path[0] != "spider" || path[1] != token || path[2] != "site" || !path[3].matches(Regex("[a-f0-9]{64}"))) {
                 failure(socket, 403); return
             }

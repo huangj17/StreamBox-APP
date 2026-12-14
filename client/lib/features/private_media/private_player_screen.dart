@@ -30,6 +30,7 @@ import '../player/player_buffering.dart';
 import '../player/player_open_ring.dart';
 import '../player/player_seek_bar.dart';
 import '../player/playback_takeover.dart';
+import '../player/playback_timeline.dart';
 import '../cast/cast_control_screen.dart';
 import 'private_cast_queue.dart';
 
@@ -91,7 +92,7 @@ Future<PrivatePlayerRelay> _openRelay(
 
 /// Checkpoints and server events are each FIFO. An unavailable server must not
 /// hold local writes hostage, and an older progress request must not overtake stop.
-class _Session {
+class _Session extends PlaybackTimeline {
   _Session(
     this.adapter,
     this.item,
@@ -100,7 +101,7 @@ class _Session {
     this.refresh,
     this.sync,
     this.account,
-  ) : duration = item.duration;
+  ) : super(duration: item.duration);
   final PrivatePlaybackSync sync;
   final String account;
   final PrivateAdapter adapter;
@@ -116,9 +117,7 @@ class _Session {
   VideoEngine? engine;
   PrivatePlayerRelay? relay;
   Widget? surface;
-  Duration position = Duration.zero, duration;
-  Duration? seekAnchor;
-  bool seekingBack = false, started = false, paused = false, seeking = false;
+  bool started = false, paused = false;
   int _pendingReports = 0;
 
   // 这个文件自带的字幕、音轨（换一集就是新的会话，列表跟着清空）
@@ -436,7 +435,6 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
           if (p > Duration.zero && !s.mediaReady.isCompleted) {
             s.mediaReady.complete();
           }
-          if (s.seeking || p.isNegative) return;
           if (!s.started) {
             // Metadata only unlocks the seek; its landing position is not a
             // ticking clock. Ignore stale pre-seek samples (including 0).
@@ -458,21 +456,8 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
               _parkForCast(s);
             }
           }
-          if (p == Duration.zero && s.position > Duration.zero) return;
-          // A decoder may still deliver its cached pre-seek position (often 0)
-          // after the seek future completes. Never save that as a new checkpoint.
-          final anchor = s.seekAnchor;
-          if (anchor != null) {
-            const tolerance = Duration(seconds: 2);
-            if (s.seekingBack
-                ? p > anchor + tolerance
-                : p < anchor - tolerance) {
-              return;
-            }
-            s.seekAnchor = null;
-          }
           final redraw = s.position.inSeconds != p.inSeconds;
-          s.position = p;
+          if (!s.updatePosition(p)) return;
           _danmakuClock.update(position: p);
           if (_controls && redraw) setState(() {});
         }),
@@ -503,8 +488,7 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       setState(() {});
       Duration resumeAt() => _replayFromStart
           ? Duration.zero
-          : _bounded(
-              s,
+          : s.bounded(
               override ??
                   local?.resumePosition(fallbackDuration: s.duration) ??
                   stream.position,
@@ -548,18 +532,13 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       '无法读取或解码此文件。可能是服务器把视频跳转到了其他地址（例如网盘直链），或设备不支持它的封装和编码；此播放器不会请求服务器转码。';
 
   void _complete(_Session s) {
-    // EOF can arrive before the last position tick or after a background pause.
-    // Retire through the normal path: one stop, one final write fence, no more
-    // ticks or decoder callbacks. Unconfirmed starts still publish nothing.
-    if (s.duration > Duration.zero) {
-      s.position = s.duration;
-    } else {
-      s.duration = s.position;
-    }
+    final next = s.finishAtEnd(
+      next: _neighbour(1),
+      foreground: _foreground,
+      autoNext: ref.read(playerSettingsStorageProvider).autoNext,
+    );
     _closeLayers();
-    final next = _neighbour(1);
-    // 设置 › 播放 › 自动播放下一集
-    if (next != null && ref.read(playerSettingsStorageProvider).autoNext) {
+    if (next != null) {
       SbToast.show(
         '继续播放 ${_privateEpisodeName(next)}',
         icon: Icons.skip_next_rounded,
@@ -721,12 +700,6 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
     _focusAfter(_retry, _generation);
   }
 
-  Duration _bounded(_Session s, Duration target) => target.isNegative
-      ? Duration.zero
-      : s.duration > Duration.zero && target > s.duration
-      ? s.duration
-      : target;
-
   Future<void> _seek(Duration step) async {
     final s = _session;
     if (s != null) await _seekTo(s.position + step);
@@ -735,16 +708,14 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
   Future<void> _seekTo(Duration to) async {
     final s = _session;
     if (s == null || !s.started || s.seeking || !_foreground) return;
-    final target = _bounded(s, to);
+    final target = s.bounded(to);
     if (target == s.position) return;
     s.seeking = true;
     try {
       await s.engine!.seek(target);
       if (_session != s) return;
       setState(() {
-        s.seekAnchor = target;
-        s.seekingBack = target < s.position;
-        s.position = target;
+        s.seekLanded(target);
         _seekHint = !_controls;
       });
       _danmakuClock.update(position: target);

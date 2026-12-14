@@ -3,11 +3,73 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/models/site.dart';
 import 'package:streambox/data/models/source_health.dart';
 import 'package:streambox/data/sources/source_health_checker.dart';
 
 void main() {
   const cmsUrl = 'https://cms.example/api.php/provide/vod/';
+
+  test('自定义 CMS 路径使用站点请求头，播放探测保留防盗链头但不跨域传递凭据', () async {
+    final site = Site.fromJson({
+      'api': 'https://cms.example/custom',
+      'header': {
+        'Referer': 'https://app.example/',
+        'User-Agent': 'StreamBox-Test',
+        'Cookie': 'test=value',
+      },
+    });
+    final requests = <RequestOptions>[];
+    final dio = Dio()
+      ..httpClientAdapter = _RoutingAdapter((uri) {
+        switch (uri.path) {
+          case '/custom':
+            return _jsonResponse(
+              r'{"list":[{"vod_id":1,"vod_name":"Test","vod_play_from":"line","vod_play_url":"第1集$https://cms.example/index.m3u8"}]}',
+            );
+          case '/index.m3u8':
+            return _textResponse(
+              '#EXTM3U\n#EXTINF:3,\nhttps://media.example/segment.ts\n',
+              contentType: 'application/vnd.apple.mpegurl',
+            );
+          case '/segment.ts':
+            return _binaryResponse([0x47]);
+          default:
+            throw StateError('Unexpected URL: $uri');
+        }
+      });
+    addTearDown(() => dio.close(force: true));
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) {
+          requests.add(options);
+          handler.next(options);
+        },
+      ),
+    );
+    final checker = SourceHealthChecker(
+      dio,
+      resolveHost: (_) async => [InternetAddress('203.0.113.10')],
+    );
+
+    final health = await checker.checkCmsSite(site);
+
+    expect(health.status, SourceHealthStatus.available);
+    expect(requests.map((r) => r.uri.path), [
+      '/custom',
+      '/index.m3u8',
+      '/segment.ts',
+    ]);
+    expect(requests.first.uri.queryParameters, {'ac': 'detail', 'pg': '1'});
+    for (final request in requests) {
+      expect(request.headers['Referer'], 'https://app.example/');
+      expect(request.headers['User-Agent'], 'StreamBox-Test');
+    }
+    expect(requests.first.headers['Cookie'], 'test=value');
+    expect(requests[1].headers['Cookie'], 'test=value');
+    expect(requests.last.headers['Cookie'], isNull);
+    expect(requests.last.headers['Range'], 'bytes=0-1023');
+  });
 
   test('CMS 列表正常但 HLS 分片域名指向本机时标记失效', () async {
     final dio = Dio()

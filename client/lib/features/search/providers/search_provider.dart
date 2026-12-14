@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../data/hot/hot_search_repository.dart';
 import '../../../data/models/video_item.dart';
@@ -16,13 +18,14 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
   static const _perSiteBudget = Duration(seconds: 4);
   static const _publishInterval = Duration(milliseconds: 250);
   int _generation = 0;
+  String? _activeKeyword;
   List<CancelToken> _activeTokens = [];
   bool _disposed = false;
   Timer? _publishTimer;
   final _sincePublish = Stopwatch();
 
   @override
-  Future<List<VideoItem>> build() async {
+  FutureOr<List<VideoItem>> build() {
     // Progress is only meaningful while this search exists.
     ref.listen(searchProgressProvider, (_, _) {});
     ref.listen(searchSiteStatusProvider, (_, _) {});
@@ -30,13 +33,24 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
       _disposed = true;
       _cancelActiveSearch();
     });
-    ref.listen<List<Site>>(sitesProvider, (previous, next) {
-      String signature(List<Site> sites) =>
-          sites.map((s) => '${s.key}:${s.api}:${s.searchable}').join('|');
-      if (previous != null && signature(previous) != signature(next)) clear();
+    ref.listen(searchSitesProvider, (previous, next) {
+      final keyword = _activeKeyword;
+      if (keyword == null || previous == null) return;
+      // 健康检测和播放反馈会重新排序，不影响本轮的结果、进度和焦点。
+      if (mapEquals(_signature(previous), _signature(next))) return;
+      unawaited(_run(keyword, next));
     });
     return [];
   }
+
+  static bool _eligible(Site site) => site.isEnabled && site.searchable;
+
+  static Map<String, String> _signature(List<Site> sites) => {
+    for (final site in sites.where(_eligible))
+      site.key: jsonEncode(
+        site.isJar ? site.toJson() : [site.api, site.type, site.headers],
+      ),
+  };
 
   Future<void> search(String keyword) async {
     final trimmed = keyword.trim();
@@ -45,20 +59,20 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
       return;
     }
 
-    final generation = ++_generation;
-    _cancelActiveSearch();
-
-    // 保存搜索历史
+    // 后台重搜不重复写入历史，也不会恢复用户已经删除的记录。
     unawaited(ref.read(searchHistoryStorageProvider).add(trimmed));
     ref.invalidate(searchHistoryProvider);
+    await _run(trimmed, ref.read(searchSitesProvider));
+  }
 
+  Future<void> _run(String trimmed, List<Site> sites) async {
+    _activeKeyword = trimmed;
+    final generation = ++_generation;
+    _cancelActiveSearch();
     state = const AsyncValue.loading();
     try {
-      final sites = ref.read(searchSitesProvider);
       final api = ref.read(cmsApiProvider);
-      final eligibleSites = sites
-          .where((site) => site.isEnabled && site.searchable)
-          .toList();
+      final eligibleSites = sites.where(_eligible).toList();
       final tokens = List.generate(eligibleSites.length, (_) => CancelToken());
       _activeTokens = tokens;
       ref.read(searchProgressProvider.notifier).state = (
@@ -147,6 +161,7 @@ class SearchNotifier extends AutoDisposeAsyncNotifier<List<VideoItem>> {
   }
 
   void clear() {
+    _activeKeyword = null;
     _generation++;
     _cancelActiveSearch();
     ref.read(searchProgressProvider.notifier).state = (completed: 0, total: 0);

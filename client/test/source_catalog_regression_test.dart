@@ -9,8 +9,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:streambox/core/theme/app_theme.dart';
+import 'package:streambox/data/local/favorite_storage.dart';
+import 'package:streambox/data/local/history_storage.dart';
 import 'package:streambox/data/local/source_storage.dart';
+import 'package:streambox/data/models/favorite_item.dart';
 import 'package:streambox/data/models/source_config.dart';
+import 'package:streambox/data/models/watch_history.dart';
 import 'package:streambox/data/sources/source_health_checker.dart';
 import 'package:streambox/data/sources/source_parser.dart';
 import 'package:streambox/features/source/providers/source_library_provider.dart';
@@ -29,6 +33,12 @@ Map<String, dynamic> inline(String title, String api) => {
   ],
 };
 const external = {'title': 'B', 'data': remote};
+const earlier = 'https://early.example/box.json';
+Map<String, dynamic> box(String api) => {
+  'sites': [
+    {'key': 'main', 'name': api, 'api': api, 'type': 3},
+  ],
+};
 
 void main() {
   late Directory temp;
@@ -61,6 +71,164 @@ void main() {
     await library.restore();
     await library.refreshAll();
   }
+
+  Future<void> restart() async {
+    library.dispose();
+    await Hive.close();
+    await storage.init();
+    library = SourceLibraryNotifier(storage, SourceParser(dio));
+    await library.restore();
+  }
+
+  Map<String, String> keys() => {
+    for (final site in library.state.allSites) site.identity: site.key,
+  };
+
+  test('新增排序靠前的同 key 订阅、删除和重启均不转让收藏与历史', () async {
+    adapter.documents.addAll({
+      root: '[]',
+      remote: jsonEncode(box(apiA)),
+      earlier: jsonEncode(box(apiB)),
+    });
+    await start();
+    await library.add(remote);
+    final original = library.state.activeSites.single.key;
+    expect(original, 'main');
+    final favorites = FavoriteStorage();
+    final history = HistoryStorage();
+    await favorites.init();
+    await history.init();
+    await favorites.add(
+      FavoriteItem(
+        videoId: '7',
+        siteKey: original,
+        title: '片名',
+        cover: '',
+        createdAt: DateTime.utc(2026),
+      ),
+    );
+    await history.save(
+      WatchHistory(
+        videoId: '7',
+        siteKey: original,
+        title: '片名',
+        cover: '',
+        episodeName: '1',
+        episodeIndex: 0,
+        positionMs: 1000,
+        durationMs: 2000,
+        updatedAt: DateTime.utc(2026),
+      ),
+    );
+    await library.add(earlier);
+    final other = keys()[apiB]!;
+    expect(other, isNot(original));
+    expect(keys()[apiA], original);
+    await library.remove(remote);
+    await restart();
+    await library.refreshAll();
+    await favorites.init();
+    await history.init();
+    expect(keys(), {apiB: other});
+    expect(favorites.isFavorited('7', other), isFalse);
+    expect(history.getAllUnfiltered().single.siteKey, original);
+    await library.remove(earlier);
+    await restart();
+    await library.refreshAll();
+    await library.add(earlier);
+    await library.add(remote);
+    expect(keys(), {apiB: other, apiA: original});
+    await favorites.init();
+    expect(favorites.isFavorited('7', keys()[apiA]!), isTrue);
+    adapter.documents[remote] = jsonEncode(box(apiC));
+    await library.refresh(remote);
+    expect(keys()[apiC], isNot(anyOf(original, other)));
+    expect(keys().values, isNot(contains(original)));
+  });
+
+  test('升级按完整缓存恢复裸键和旧作用域键，慢订阅不影响已恢复的归属', () async {
+    adapter.documents.addAll({
+      root: '[]',
+      remote: jsonEncode(box(apiA)),
+      earlier: jsonEncode(box(apiB)),
+    });
+    for (final entry in {remote: apiA, earlier: apiB}.entries) {
+      await storage.add(entry.key);
+      await storage.cacheConfig(
+        entry.key,
+        SourceConfig.fromJson(box(entry.value)),
+      );
+    }
+    await start();
+    const old = {apiA: 'main@$remote', apiB: 'main'};
+    expect(keys(), old);
+    await storage.clearCachedConfig(earlier);
+    final delayed = adapter.blocked[earlier] = Completer<String>();
+    await restart();
+    try {
+      expect(keys(), {apiA: old[apiA]});
+      await library.refresh(remote);
+      expect(keys(), {apiA: old[apiA]});
+    } finally {
+      delayed.complete(adapter.documents[earlier]);
+      await library.refreshAll();
+    }
+    expect(keys(), old);
+  });
+
+  test('同一目录快照复用站点、分组与来源索引，偏好变化不修改旧快照', () async {
+    adapter.documents[remote] = jsonEncode({
+      'sites': [
+        ...box(apiA)['sites'],
+        ...box('$apiA/')['sites'],
+        ...box(apiB)['sites'],
+      ],
+    });
+    await start();
+    final cached = library.state;
+    expect(cached.allSites, same(cached.allSites));
+    expect(cached.activeSites, same(cached.activeSites));
+    expect(cached.sitesForGroup(remote), same(cached.sitesForGroup(remote)));
+    expect(cached.sitesForGroup(remote), cached.allSites);
+    expect(cached.originsFor(apiA), same(cached.originsFor(apiA)));
+    expect(cached.originsFor(apiA).map((group) => group.title), ['A', 'B']);
+    expect(cached.sitesForGroup(remote).first, same(cached.siteFor(apiA)));
+    await library.setEnabled(cached.siteFor(apiA)!, false);
+    expect(cached.activeSites, hasLength(2));
+    expect(library.state.activeSites.single.identity, apiB);
+  });
+
+  test('全量刷新合并手动和目录订阅，去重且共享两个后台下载槽', () async {
+    const second = 'https://second.example/box.json';
+    const third = 'https://third.example/box.json';
+    const manual = 'https://manual.example/box.json';
+    await storage.add(manual);
+    await storage.add(earlier);
+    adapter.documents[root] = jsonEncode([
+      external,
+      {'title': 'C', 'data': second},
+      {'title': 'D', 'data': third},
+    ]);
+    const urls = [manual, earlier, remote, second, third];
+    final release = Completer<String>();
+    for (final url in urls) {
+      adapter.blocked[url] = release;
+    }
+    await library.restore();
+    final full = library.refreshAll();
+    try {
+      await library.refresh(root).timeout(const Duration(seconds: 2));
+      await adapter.pairStarted.future.timeout(const Duration(seconds: 2));
+      expect(adapter.requests, hasLength(3));
+      expect(library.refreshAll(), same(full));
+    } finally {
+      release.complete(jsonEncode(box(apiB)));
+      await full;
+    }
+    expect(adapter.requests, unorderedEquals([root, ...urls]));
+    expect(adapter.peak, 2);
+    expect(library.state.originsFor(apiB), hasLength(urls.length));
+  });
 
   test(
     'reordering independent inline groups preserves home and enablement',
@@ -198,6 +366,9 @@ class _Adapter implements HttpClientAdapter {
   final blocked = <String, Completer<String>>{};
   final requests = <String>[];
   final remoteStarted = Completer<void>();
+  final pairStarted = Completer<void>();
+  int active = 0;
+  int peak = 0;
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
@@ -207,9 +378,13 @@ class _Adapter implements HttpClientAdapter {
     final url = options.uri.toString();
     requests.add(url);
     if (url == remote && !remoteStarted.isCompleted) remoteStarted.complete();
+    active++;
+    if (active > peak) peak = active;
+    if (active == 2 && !pairStarted.isCompleted) pairStarted.complete();
     final text = blocked.containsKey(url)
         ? await blocked[url]!.future
         : documents[url] ?? '';
+    active--;
     return ResponseBody.fromString(
       text,
       failures.contains(url) ? 503 : 200,

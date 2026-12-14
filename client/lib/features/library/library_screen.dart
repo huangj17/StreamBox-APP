@@ -140,6 +140,15 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     _remember();
   }
 
+  void _retryCategories(Site site) {
+    // 重试按钮会消失；把焦点先交还给仍然可用的分类。
+    _focusSelectedSeg();
+    if (ref.read(homeSitesProvider).any((s) => s.key == site.key)) {
+      ref.invalidate(categoriesProvider);
+    }
+    ref.invalidate(libraryCategoriesProvider(site.key));
+  }
+
   void _selectSite(Site site) {
     setState(() {
       _siteKeySel = site.key;
@@ -307,7 +316,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     }
     final names = {for (final c in cats) c.id: c.name};
     final ids = names.keys.toList();
-    final catsLoading = catsAsync.isLoading && !catsAsync.hasValue;
+    final partialError = catsAsync.hasError && siteHasAll(site);
+    final catsLoading =
+        catsAsync.isLoading && !catsAsync.hasValue && !partialError;
 
     String? effective;
     if (_catId != null && names.containsKey(_catId)) {
@@ -417,7 +428,26 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     return _frame(
       compact: compact,
       gutter: gutter,
-      seg: seg,
+      seg: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: seg),
+          if (partialError) ...[
+            const SizedBox(width: 28),
+            SbButton(
+              label: catsAsync.isLoading ? '正在加载分类' : '分类加载失败，重试',
+              icon: Icons.refresh_rounded,
+              height: 68,
+              debugLabel: 'lib-cats-retry',
+              ensureVisible: false,
+              onKeyEvent: (_, e) => _headKey(e),
+              onPressed: catsAsync.isLoading
+                  ? null
+                  : () => _retryCategories(site),
+            ),
+          ],
+        ],
+      ),
       site: site,
       sites: sites,
       summary: summary,
@@ -585,10 +615,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           icon: Icons.refresh_rounded,
           focusNode: _stateNode,
           debugLabel: 'lib-cats-retry',
-          onPressed: () {
-            ref.invalidate(libraryCategoriesProvider(site.key));
-            ref.invalidate(categoriesProvider);
-          },
+          onPressed: () => _retryCategories(site),
         ),
         if (sites.length > 1)
           SbStateAction(

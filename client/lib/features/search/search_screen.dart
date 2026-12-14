@@ -1203,6 +1203,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       latest = ref.watch(latestUpdatesProvider);
       hot = ref.watch(hotSearchProvider);
       results = ref.watch(searchProvider);
+      // 后台换站点会卸载旧网格或状态按钮。只有焦点在结果区时才兜底到关键词。
+      ref.listen(searchProvider, (_, next) {
+        if (next.isLoading && _kw != null && _bodyNode.hasFocus) _keepFocus();
+      });
       progress = ref.watch(searchProgressProvider);
       sites = ref.watch(searchSiteStatusProvider);
     } else {

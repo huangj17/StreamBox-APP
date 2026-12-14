@@ -128,6 +128,10 @@ class RqbitProcess implements MagnetEngine {
   Process? _process;
   RqbitEndpoint? _endpoint;
   Future<RqbitEndpoint>? _starting;
+  Completer<void>? _cancel;
+  Future<void>? _stopping;
+  bool _closed = false;
+  Future<void> Function()? _removePid;
   Future<void>? _reaping;
   final _log = ListQueue<String>();
 
@@ -142,9 +146,26 @@ class RqbitProcess implements MagnetEngine {
 
   @override
   Future<RqbitEndpoint> ensureStarted() {
+    if (_closed) return Future.error(_cancelled);
+    final stopping = _stopping;
+    if (stopping != null) return stopping.then((_) => ensureStarted());
     final ep = _endpoint;
     if (ep != null && _process != null) return Future.value(ep);
-    return _starting ??= _launch().whenComplete(() => _starting = null);
+    if (_starting != null) return _starting!;
+    _cancel = Completer<void>();
+    return _starting = _launch().whenComplete(() {
+      _starting = null;
+      _cancel = null;
+    });
+  }
+
+  static const _cancelled = MagnetEngineException(
+    MagnetEngineError.notReady,
+    '磁力引擎启动已取消',
+  );
+
+  void _checkCancelled() {
+    if (_cancel!.isCompleted) throw _cancelled;
   }
 
   /// App 启动时调用一次（macOS）：上次崩溃留下的 rqbit 马上结束，不等到下次
@@ -198,6 +219,7 @@ class RqbitProcess implements MagnetEngine {
     await dir.create(recursive: true);
     final pidFile = File('${dir.path}${Platform.pathSeparator}rqbit.pid');
     await _reaping;
+    _checkCancelled();
     if (Platform.isMacOS) await _reapStale(pidFile);
     final out = await downloads();
     await out.create(recursive: true);
@@ -209,6 +231,7 @@ class RqbitProcess implements MagnetEngine {
 
     MagnetEngineException? last;
     for (var attempt = 0; attempt < 3; attempt++) {
+      _checkCancelled();
       try {
         return await _spawn(
           bin,
@@ -243,6 +266,7 @@ class RqbitProcess implements MagnetEngine {
       'RQBIT_HTTP_BASIC_AUTH_USERPASS': '$_user:$pass',
     };
     _log.clear();
+    _checkCancelled();
     final process = await _start(bin.path, [
       '-v',
       'warn',
@@ -259,65 +283,43 @@ class RqbitProcess implements MagnetEngine {
       '--disable-persistence',
       out.path,
     ], env);
+    // Process.start 返回即接管，不能等到 HTTP 就绪才允许退出逻辑找到它。
+    _process = process;
+    try {
+      _checkCancelled();
+      final endpoint = RqbitEndpoint(
+        base: Uri.parse('http://127.0.0.1:$api/'),
+        authorization: 'Basic ${base64.encode(utf8.encode('$_user:$pass'))}',
+      );
+      final cancelled = _cancel!.future;
+      await Future.any([_watch(process, endpoint, pidFile), cancelled]);
+      _checkCancelled();
+      await Future.any([_waitReady(process, endpoint), cancelled]);
+      _checkCancelled();
+      _checkAlive(process);
+      _endpoint = endpoint;
+      return endpoint;
+    } catch (_) {
+      await _terminate(force: true);
+      await _reaping;
+      rethrow;
+    }
+  }
+
+  Future<void> _watch(
+    Process process,
+    RqbitEndpoint endpoint,
+    File pidFile,
+  ) async {
     for (final s in [process.stdout, process.stderr]) {
       s
           .transform(const Utf8Decoder(allowMalformed: true))
           .transform(const LineSplitter())
           .listen(_remember, onError: (_) {});
     }
-    var exited = false;
-    unawaited(
-      process.exitCode.then((code) {
-        exited = true;
-        if (identical(_process, process)) {
-          _process = null;
-          _endpoint = null;
-          if (Platform.isMacOS) _deleteQuietly(pidFile);
-        }
-      }),
-    );
-
-    final endpoint = RqbitEndpoint(
-      base: Uri.parse('http://127.0.0.1:$api/'),
-      authorization: 'Basic ${base64.encode(utf8.encode('$_user:$pass'))}',
-    );
-    final client = _client(endpoint);
-    final deadline = DateTime.now().add(readyTimeout);
-    while (true) {
-      if (exited) {
-        throw MagnetEngineException(
-          MagnetEngineError.crashed,
-          '磁力引擎启动失败${_tail()}',
-        );
-      }
-      try {
-        final hello = await client.hello(
-          timeout: const Duration(milliseconds: 800),
-        );
-        if (hello['server'] == 'rqbit') break;
-      } on RqbitException catch (e) {
-        if (e.status == 401) {
-          process.kill();
-          throw const MagnetEngineException(
-            MagnetEngineError.notReady,
-            '磁力引擎认证不对',
-          );
-        }
-      }
-      if (DateTime.now().isAfter(deadline)) {
-        process.kill(ProcessSignal.sigkill);
-        throw MagnetEngineException(
-          MagnetEngineError.notReady,
-          '磁力引擎没有启动起来${_tail()}',
-        );
-      }
-      await Future<void>.delayed(const Duration(milliseconds: 200));
-    }
-
-    _process = process;
-    _endpoint = endpoint;
+    Future<bool>? writing;
     if (Platform.isMacOS) {
-      await _writeQuietly(
+      writing = _writeQuietly(
         pidFile,
         jsonEncode({
           'pid': process.pid,
@@ -325,14 +327,66 @@ class RqbitProcess implements MagnetEngine {
           'auth': endpoint.authorization,
         }),
       );
-    } else if (Platform.isWindows) {
+      _removePid = () async {
+        await writing;
+        await _deleteQuietly(pidFile);
+      };
+    }
+    unawaited(
+      process.exitCode.then((_) {
+        if (identical(_process, process)) {
+          _process = null;
+          _endpoint = null;
+          _reaping = _removePid?.call();
+          _removePid = null;
+        }
+      }),
+    );
+    if (Platform.isWindows) {
       try {
         await _windows.invokeMethod<bool>('bindChild', process.pid);
       } catch (_) {
         // 没绑上也能用，只是 App 崩溃时 rqbit 不会跟着退出
       }
     }
-    return endpoint;
+    await writing;
+  }
+
+  void _checkAlive(Process process) {
+    if (!identical(_process, process)) {
+      throw MagnetEngineException(
+        MagnetEngineError.crashed,
+        '磁力引擎启动失败${_tail()}',
+      );
+    }
+  }
+
+  Future<void> _waitReady(Process process, RqbitEndpoint endpoint) async {
+    final client = _client(endpoint);
+    final deadline = DateTime.now().add(readyTimeout);
+    while (true) {
+      _checkAlive(process);
+      try {
+        final hello = await client.hello(
+          timeout: const Duration(milliseconds: 800),
+        );
+        if (hello['server'] == 'rqbit') return;
+      } on RqbitException catch (e) {
+        if (e.status == 401) {
+          throw const MagnetEngineException(
+            MagnetEngineError.notReady,
+            '磁力引擎认证不对',
+          );
+        }
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        throw MagnetEngineException(
+          MagnetEngineError.notReady,
+          '磁力引擎没有启动起来${_tail()}',
+        );
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
   }
 
   void _remember(String line) {
@@ -385,38 +439,43 @@ class RqbitProcess implements MagnetEngine {
     await _deleteQuietly(pidFile);
   }
 
+  /// App 退出后，即使有尚未完成的预热或换集回调，也不能再拉起子进程。
+  Future<void> close() {
+    _closed = true;
+    return shutdown();
+  }
+
   @override
-  Future<void> shutdown() async {
-    final process = _process;
+  Future<void> shutdown() =>
+      _stopping ??= _stop().whenComplete(() => _stopping = null);
+
+  Future<void> _stop() async {
     final starting = _starting;
-    if (process == null && starting != null) {
-      // 正在启动：等它起来再关
+    _cancel?.complete();
+    // 已有句柄立即结束；Process.start 还没返回时，由 _spawn 收到句柄后收尾。
+    final stopping = _terminate(force: !running);
+    if (starting != null) {
       try {
         await starting;
-      } catch (_) {
-        return;
-      }
-      return shutdown();
+      } catch (_) {}
     }
+    await stopping;
+    await _reaping;
+  }
+
+  Future<void> _terminate({required bool force}) async {
+    final process = _process;
     if (process == null) return;
     _process = null;
     _endpoint = null;
-    process.kill();
+    final removePid = _removePid;
+    _removePid = null;
+    process.kill(force ? ProcessSignal.sigkill : ProcessSignal.sigterm);
     final done = await process.exitCode
         .then((_) => true)
         .timeout(const Duration(milliseconds: 1500), onTimeout: () => false);
-    if (!done) process.kill(ProcessSignal.sigkill);
-    if (Platform.isMacOS) {
-      // 关的时候可能已经又启动了一个（写了它自己的 pid）：只删写着这个进程的
-      final dir = await state();
-      final pidFile = File('${dir.path}${Platform.pathSeparator}rqbit.pid');
-      try {
-        final json = jsonDecode(await pidFile.readAsString());
-        if (json is Map && json['pid'] == process.pid) {
-          await _deleteQuietly(pidFile);
-        }
-      } catch (_) {}
-    }
+    if (!done && !force) process.kill(ProcessSignal.sigkill);
+    await removePid?.call();
   }
 
   static Future<void> _deleteQuietly(File f) async {

@@ -41,18 +41,21 @@ class MagnetCache {
       final dir = await folderFor(infoHash);
       final f = File(_join(dir.path, _usedName));
       final bytes = downloaded ?? await _recorded(f);
-      await f.writeAsString(
+      // 后台淘汰可能同时读标记，不能让它读到截断中的文件并按稀疏文件全长淘汰。
+      final pending = File('${f.path}.tmp');
+      await pending.writeAsString(
         '${DateTime.now().toUtc().toIso8601String()}\n${bytes ?? ''}\n',
       );
+      await pending.rename(f.path);
     } catch (_) {}
   }
 
-  /// `.streambox-used` 第二行记的已下载字节数
+  /// `.streambox-used` 第二行记的已下载字节数；旧标记或损坏的记录需要重新计量。
   static Future<int?> _recorded(File f) async {
     try {
-      if (!await f.exists()) return null;
       final lines = await f.readAsLines();
-      return lines.length > 1 ? int.tryParse(lines[1].trim()) : null;
+      final bytes = lines.length > 1 ? int.tryParse(lines[1].trim()) : null;
+      return bytes != null && bytes >= 0 ? bytes : null;
     } catch (_) {
       return null;
     }
@@ -85,30 +88,33 @@ class MagnetCache {
       if (e is! Directory) continue;
       final name = e.path.split(Platform.pathSeparator).last;
       if (!_hash.hasMatch(name)) continue;
-      var bytes = 0;
-      int? recorded;
-      DateTime? used;
       try {
-        await for (final f in e.list(recursive: true, followLinks: false)) {
-          if (f is! File) continue;
-          final stat = await f.stat();
-          if (f.path.endsWith(_usedName)) {
-            used = stat.modified;
-            recorded = await _recorded(f);
-          }
-          bytes += stat.size;
-        }
-        used ??= (await e.stat()).modified;
-      } catch (_) {
+        // 正常放手过的种子只读根标记，不遍历整季的文件（含稀疏文件）。
+        final marker = File(_join(e.path, _usedName));
+        final hasMarker =
+            await FileSystemEntity.type(marker.path, followLinks: false) ==
+            FileSystemEntityType.file;
+        final recorded = hasMarker ? await _recorded(marker) : null;
+        out.add((
+          infoHash: name,
+          bytes: recorded ?? await _fileBytes(e),
+          used: hasMarker
+              ? await marker.lastModified()
+              : (await e.stat()).modified,
+        ));
+      } on FileSystemException {
         continue;
       }
-      out.add((
-        infoHash: name,
-        bytes: recorded == null ? bytes : (recorded < bytes ? recorded : bytes),
-        used: used,
-      ));
     }
     return out;
+  }
+
+  static Future<int> _fileBytes(Directory dir) async {
+    var bytes = 0;
+    await for (final file in dir.list(recursive: true, followLinks: false)) {
+      if (file is File) bytes += await file.length();
+    }
+    return bytes;
   }
 
   Future<int> size() async =>

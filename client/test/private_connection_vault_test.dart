@@ -66,6 +66,9 @@ class _Vault extends Fake implements FlutterSecureStorage {
 class _Disk {
   bool Function(Map frame)? failWhen;
   bool putReachedDisk = true, blockReopenOnError = false, unreadable = false;
+  final writes = <String>[];
+  int flushes = 0;
+  bool failHistory = false, failDelete = false;
 
   Future<Box<Map>> open() async {
     if (unreadable) throw StateError('disk unavailable');
@@ -81,10 +84,20 @@ class _FaultBox extends Fake implements Box<Map> {
   @override
   bool get isOpen => box.isOpen;
   @override
+  Iterable<dynamic> get keys => box.keys;
+  @override
   Map? get(dynamic key, {Map? defaultValue}) =>
       box.get(key, defaultValue: defaultValue);
   @override
+  Future<void> putAll(Map<dynamic, Map> entries) => box.putAll(entries);
+  @override
   Future<void> put(dynamic key, Map value) async {
+    disk.writes.add(key as String);
+    if (key != 'state2' && disk.failHistory) {
+      disk.failHistory = false;
+      if (disk.putReachedDisk) await box.put(key, value);
+      throw StateError('history put failed');
+    }
     if (key == 'state2' && disk.failWhen?.call(value) == true) {
       disk.failWhen = null;
       disk.unreadable = disk.blockReopenOnError;
@@ -96,6 +109,7 @@ class _FaultBox extends Fake implements Box<Map> {
 
   @override
   Future<void> flush() async {
+    disk.flushes++;
     if (failFlush) {
       failFlush = false;
       throw StateError('flush failed');
@@ -109,6 +123,11 @@ class _FaultBox extends Fake implements Box<Map> {
   Future<void> compact() => box.compact();
   @override
   Future<void> delete(dynamic key) => box.delete(key);
+  @override
+  Future<void> deleteAll(Iterable<dynamic> keys) async {
+    if (disk.failDelete) throw StateError('delete failed');
+    await box.deleteAll(keys);
+  }
 }
 
 PrivateConnection _account(
@@ -128,6 +147,7 @@ PrivateConnection _account(
 );
 
 const _movie = PrivateItem(id: '1', title: '电影', kind: MediaKind.movie);
+const _episode = PrivateItem(id: '2', title: '单集', kind: MediaKind.episode);
 
 // Only legacy fixtures serialize the original (potentially secret) path.
 extension on PrivateConnection {
@@ -211,6 +231,177 @@ void main() {
       expect(empty.history('missing'), isEmpty);
       expect(empty.favorites('missing'), isEmpty);
       expect(await empty.secret('missing'), '');
+    },
+  );
+
+  test(
+    'queued progress coalesces into one bounded row without metadata or flush',
+    () async {
+      final disk = await faultDisk();
+      final a = _account('账号:一' * 40), b = _account('账号:二' * 40);
+      final item = PrivateItem(
+        id: '/目录/🎬' * 80,
+        title: '长路径',
+        kind: MediaKind.file,
+      );
+      await store.add(a, 'A');
+      await store.add(b, 'B');
+      await store.toggleFavorite(b.id, _movie);
+      final box = Hive.box<Map>(boxName);
+      final metadata = box.get('state2');
+      disk.writes.clear();
+      final flushes = disk.flushes;
+      final end = item.at(
+        const Duration(milliseconds: 12345),
+        const Duration(minutes: 5),
+      );
+      await Future.wait([
+        store.checkpoint(a.id, item),
+        store.checkpoint(a.id, end),
+      ]);
+      await store.checkpoint(a.id, PrivateItem.fromMap(end.toMap()));
+      final key = disk.writes.single;
+      expect(utf8.encode(key).length, lessThan(256));
+      expect(box.get(key)?['position'], 12345);
+      await store.checkpoint(b.id, item);
+      await store.checkpoint(a.id, _episode);
+      await store.checkpoint(a.id, end);
+      expect(disk.writes.toSet(), hasLength(3));
+      expect(disk.writes, hasLength(4));
+      expect(disk.writes.last, key);
+      expect(disk.flushes, flushes);
+      expect(box.get('state2'), same(metadata));
+      await restart();
+      expect(store.history(a.id).map((i) => i.id), [item.id, _episode.id]);
+      expect(store.history(a.id).first.position, end.position);
+      expect(store.history(b.id).single.position, Duration.zero);
+      expect(store.favorites(b.id).single.id, _movie.id);
+    },
+  );
+
+  test(
+    'same-position source changes and the final backwards seek survive restart',
+    () async {
+      final disk = await faultDisk();
+      await store.add(_account('a'), 'A');
+      const duration = Duration(minutes: 10);
+      final started = _movie.at(const Duration(minutes: 3), duration);
+      await store.checkpoint('a', started);
+      final snapshot = store.history('a');
+      final switched = PrivateItem.fromMap({...started.toMap(), 'source': 'B'});
+      disk.writes.clear();
+      await store.checkpoint('a', switched);
+      await Future.wait([
+        store.checkpoint(
+          'a',
+          switched.at(const Duration(minutes: 4), duration),
+        ),
+        store.checkpoint(
+          'a',
+          switched.at(const Duration(seconds: 45), duration),
+        ),
+      ]);
+      expect(disk.writes, hasLength(2));
+      expect(snapshot.single, same(started));
+      await restart();
+      expect(store.history('a').single.source, 'B');
+      expect(store.history('a').single.position, const Duration(seconds: 45));
+    },
+  );
+
+  test(
+    'state2 migration retries after copying rows without reverting progress',
+    () async {
+      await store.add(_account('a'), 'A');
+      await store.select('a');
+      await store.toggleFavorite('a', _episode);
+      final latest = _movie.at(
+        const Duration(seconds: 25),
+        const Duration(minutes: 2),
+      );
+      await store.checkpoint('a', latest);
+      final box = Hive.box<Map>(boxName);
+      final frame = box.get('state2')!;
+      final account = (frame['accounts'] as List).single as Map;
+      const file = PrivateItem(id: '3', title: '文件', kind: MediaKind.file);
+      await box.put('state2', {
+        ...frame,
+        'accounts': [
+          {
+            ...account,
+            'history': [_episode.toMap(), file.toMap(), _movie.toMap()],
+          },
+        ],
+      });
+      await Hive.close();
+      final disk = _Disk()
+        ..putReachedDisk = false
+        ..failWhen = (_) => true;
+      store = PrivateStore(secureStorage: vault, openBox: disk.open);
+      await expectLater(store.init(), throwsStateError);
+      await restart();
+      expect(store.activeId, 'a');
+      expect(store.favorites('a').single.id, _episode.id);
+      expect(store.history('a').map((i) => i.id), ['1', '2', '3']);
+      expect(store.history('a').first.position, latest.position);
+      final migrated = Hive.box<Map>(boxName).get('state2')!;
+      expect((migrated['accounts'] as List).single, isNot(contains('history')));
+      await store.checkpoint('a', file);
+      await restart();
+      expect(store.history('a').map((i) => i.id), ['3', '1', '2']);
+      expect(await store.secret('a'), 'A');
+    },
+  );
+
+  test(
+    'failed history put reloads the durable row and preserves the snapshot',
+    () async {
+      final disk = await faultDisk();
+      final a = _account('a');
+      await store.add(a, 'A');
+      await store.checkpoint('a', _movie);
+      disk
+        ..failHistory = true
+        ..putReachedDisk = false;
+      await expectLater(store.checkpoint('a', _episode), throwsStateError);
+      expect(store.history('a').single.id, _movie.id);
+      disk
+        ..failHistory = true
+        ..putReachedDisk = true;
+      await store.checkpoint('a', _episode);
+      expect(store.connections.single, same(a));
+      expect(store.history('a').map((i) => i.id), ['2', '1']);
+      await store.checkpoint('a', _movie);
+      await restart();
+      expect(store.history('a').map((i) => i.id), ['1', '2']);
+    },
+  );
+
+  test(
+    'history cleanup follows publication and retries after deletion failure',
+    () async {
+      final disk = await faultDisk();
+      final a = _account('a'), b = _account('b');
+      await store.add(a, 'A');
+      await store.add(_account('other'), 'other');
+      await store.checkpoint('other', _movie);
+      disk.failDelete = true;
+      await Future.wait([
+        store.checkpoint('a', _movie),
+        store.replace(a, b, 'B'),
+      ]);
+      expect(store.matchesAccount(store.connections.last, b), isTrue);
+      await store.checkpoint('a', _episode);
+      expect(store.history('a'), isEmpty);
+      expect(store.history('b'), isEmpty);
+      await restart();
+      expect(Hive.box<Map>(boxName).length, 2); // state2 and the other account
+      expect(store.history('other').single.id, _movie.id);
+      await store.checkpoint('b', _movie);
+      await store.remove('other');
+      await restart();
+      expect(Hive.box<Map>(boxName).length, 2);
+      expect(store.history('b').single.id, _movie.id);
     },
   );
 

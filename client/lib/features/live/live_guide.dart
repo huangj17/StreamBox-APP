@@ -78,6 +78,39 @@ final _guideStationProvider = Provider.autoDispose
           : (catalog: catalog, station: catalog.stationForLine(line));
     });
 
+bool sameLiveProgramme(EpgProgramme a, EpgProgramme b) =>
+    a.start == b.start && a.title == b.title;
+
+/// 确认时按订阅、频道和节目重新定位，不能沿用上次绘制时的档位或时钟。
+({LiveChannel channel, EpgProgramme programme})? liveGuideSelection(
+  WidgetRef ref,
+  String subscription,
+  LiveChannel channel,
+  EpgProgramme displayed, {
+  required bool airing,
+}) {
+  final target = ref.read(_guideStationProvider((subscription, channel)));
+  if (target == null) return null;
+  final now = ref.read(liveClockProvider)();
+  final guide = liveGuideFor(
+    ref.read(liveEpgProvider),
+    target.catalog,
+    target.station,
+    now,
+  );
+  if (guide == null) return null;
+  final candidates = airing ? [guide.now] : guide.next;
+  for (final p in candidates) {
+    if (sameLiveProgramme(p, displayed) && (airing || p.start.isAfter(now))) {
+      return (
+        channel: target.catalog.channelForStation(target.station),
+        programme: p,
+      );
+    }
+  }
+  return null;
+}
+
 /// 竖屏的节目单浮层：绑定订阅和频道；要求全屏时，返回当前目录中对应的台。
 class LiveCompactGuideSheet extends ConsumerStatefulWidget {
   const LiveCompactGuideSheet({
@@ -138,30 +171,20 @@ class _CompactGuideState extends ConsumerState<LiveCompactGuideSheet> {
         );
 
   void _activate(EpgProgramme displayed, {required bool airing}) {
-    final target = ref.read(_guideStationProvider(_id));
-    if (target == null) return;
-    final channel = target.catalog.channelForStation(target.station);
-    final current = _guide(target, ref.read(liveEpgProvider));
-    if (current != null) {
-      final programmes = airing ? [current.now] : current.next;
-      final latest = programmes
-          .where(
-            (p) => p.start == displayed.start && p.title == displayed.title,
-          )
-          .firstOrNull;
-      if (latest != null) {
-        if (airing) {
-          Navigator.pop(context, channel);
-          return;
-        }
-        if (latest.start.isAfter(ref.read(liveClockProvider)())) {
-          widget.onReserve(channel.name, latest);
-          return;
-        }
-      }
+    final latest = liveGuideSelection(
+      ref,
+      widget.subscription,
+      widget.channel,
+      displayed,
+      airing: airing,
+    );
+    if (latest == null) {
+      setState(() {});
+    } else if (airing) {
+      Navigator.pop(context, latest.channel);
+    } else {
+      widget.onReserve(latest.channel.name, latest.programme);
     }
-    // 在两次时钟刷新之间跨过开播时间：更新画面，不能预约已开播的节目。
-    setState(() {});
   }
 
   @override

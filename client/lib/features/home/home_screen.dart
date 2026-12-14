@@ -153,8 +153,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// 焦点在内容行里：主推区只做预览
   bool _browsing = false;
 
-  /// 已经开始加载的行（当前行往下 3 行）
-  int _reach = 3;
+  /// 只按内容行扩大预加载范围，片源入口可能在所有占位行的末尾。
+  static const _prefetch = 3;
+  int _reach = _prefetch;
+
+  /// 下行尚未就绪时保留一次移动，离开原焦点即取消。
+  ({FocusNode origin, double? x})? _pendingDown;
 
   // 当前行没变、但它上面的行高度变了（比如继续观看整行被移除）时，
   // 直接跳到新位置，不做动画
@@ -291,6 +295,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   void _onFocusChanged() {
     if (!mounted) return;
     final pf = FocusManager.instance.primaryFocus;
+    if (_pendingDown?.origin != pf) _pendingDown = null;
     if (pf == null) return;
     if (_heroGroup.hasFocus) {
       if (!identical(_heroMem, pf)) {
@@ -315,6 +320,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       setState(() {
         _browsing = true;
         _curKey = row;
+        final index = _shelves.indexWhere((s) => s.key == row);
+        if (index >= 0 && _shelves[index].items != null) {
+          final contentIndex = _shelves
+              .take(index)
+              .where((s) => !s.picker)
+              .length;
+          _reach = math.max(_reach, contentIndex + _prefetch);
+        }
       });
     }
   }
@@ -406,6 +419,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   /// 上下键（原型 `home.onMove`）：整行切换。返回 false 表示不归首页管。
   bool _moveRow(TraversalDirection d, {double? x}) {
+    _pendingDown = null;
     final down = d == TraversalDirection.down;
     final inHero = _heroGroup.hasFocus;
     final row = inHero ? null : (x != null ? _curKey : _focusedRow);
@@ -423,18 +437,41 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         return true;
       }
       final s = _shelves[i];
-      if (!s.live) continue;
-      final t = _targetIn(s.key, x: x);
+      final t = s.live ? _targetIn(s.key, x: x) : null;
       if (t != null) {
         t.requestFocus();
+        return true;
+      }
+      // 已确认空的分类在构建时已被移除。向下不能越过仍在等待的行；
+      // 向上则始终允许退回已加载的内容或主推区。
+      if (down) {
+        final origin = FocusManager.instance.primaryFocus;
+        if (origin != null && (inHero || _focusedRow != null)) {
+          _pendingDown = (origin: origin, x: x);
+        }
         return true;
       }
     }
   }
 
+  void _resumeDown(Duration _) {
+    final pending = _pendingDown;
+    if (!mounted || pending == null) return;
+    _pendingDown = null;
+    if (!pending.origin.hasPrimaryFocus ||
+        !_active ||
+        sbNavClaimsFocus ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
+    // 数据刷新后再按原焦点定位下一行：中间可能有空行被移除。
+    _moveRow(TraversalDirection.down, x: pending.x);
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final d = SbKeys.direction(e.logicalKey);
+    if (d != TraversalDirection.down) _pendingDown = null;
     if (d != TraversalDirection.up && d != TraversalDirection.down) {
       return KeyEventResult.ignored;
     }
@@ -452,6 +489,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// 返回键「回到顶部」：行回到第一行、行内回到开头，按钮弹回
   void _onToTop() {
     if (!mounted || !_active) return;
+    _pendingDown = null;
     _featTimer?.cancel();
     setState(() {
       _curKey = null;
@@ -731,6 +769,28 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   // ═══════════════ 数据 ═══════════════
 
+  List<_Shelf> _arrangeShelves(
+    List<_Shelf> rows,
+    HomeEntry? shown,
+    bool compact,
+  ) {
+    // 无主推或只有本地续看时，仍能在网络请求完成前切换片源。从入口按下
+    // 等待首个分类时，等焦点移走再把入口放回页尾。
+    final waitingFromPicker = _pendingDown?.origin == _pickerNode;
+    if (!compact &&
+        widget.private == null &&
+        rows.firstOrNull?.key == _contKey &&
+        (waitingFromPicker || !rows.skip(1).any((s) => s.live))) {
+      return _shelves = [rows.first, _pickerShelf, ...rows.skip(1)];
+    }
+    final pickerFirst = shown == null || waitingFromPicker;
+    return _shelves = [
+      if (pickerFirst) _pickerShelf,
+      ...rows,
+      if (!pickerFirst) _pickerShelf,
+    ];
+  }
+
   /// 继续观看的条目（正在收起的条目在数据里没了也先留着，收完再去掉）
   List<HomeEntry> _contEntries(List<WatchHistory> hs) {
     _dropped.removeWhere(
@@ -870,11 +930,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       }
     }
 
-    final shelves = _shelves = [
-      if (shown == null) _pickerShelf,
-      ...rows,
-      if (shown != null) _pickerShelf,
-    ];
+    final shelves = _arrangeShelves(rows, shown, compact);
     if (shown != null && active) _shell?.setEntry(_heroMem ?? _playNode);
     _syncBackdrop(shown);
     final feature = _feature(shown, compact: compact);
@@ -899,6 +955,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final sites = ref.watch(homeSitesProvider);
     if (_homeIdentity != sites.firstOrNull?.identity) {
       _homeIdentity = sites.firstOrNull?.identity;
+      _reach = _prefetch;
+      _pendingDown = null;
       _featTimer?.cancel();
       _featured = null;
       _shown = null;
@@ -934,12 +992,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         final cont = _contEntries(histories);
         final rows = _buildShelves(cats, cont, entry, watch: !compact);
         final shown = _resolveShown(cont, rows, entry);
-        // 主推和内容行都可能还在等待网络。把入口放在首行，而非屏幕外的行尾。
-        final shelves = _shelves = [
-          if (shown == null) _pickerShelf,
-          ...rows,
-          if (shown != null) _pickerShelf,
-        ];
+        final shelves = _arrangeShelves(rows, shown, compact);
         if (shown != null) {
           _shell?.setEntry(_heroMem ?? _playNode);
         }
@@ -1293,11 +1346,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   Widget _tv(List<_Shelf> shelves, Widget feature) {
     var cur = _curKey == null ? 0 : shelves.indexWhere((s) => s.key == _curKey);
     if (cur < 0) cur = 0;
-    if (cur + 3 > _reach) {
-      final reach = cur + 3;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && reach > _reach) setState(() => _reach = reach);
-      });
+    if (_pendingDown != null) {
+      WidgetsBinding.instance.addPostFrameCallback(_resumeDown);
     }
     var offset = 0.0;
     for (var i = 0; i < cur; i++) {
@@ -1414,6 +1464,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Widget feature,
     HomeEntry Function(VideoItem) entry,
   ) {
+    _pendingDown = null;
     // 整页竖向滚动，分类在滚到附近时才加载。
     return ListView.builder(
       controller: _compactScroll,

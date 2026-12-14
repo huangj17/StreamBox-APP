@@ -5,6 +5,30 @@ import '../../core/network/url_policy.dart';
 import '../models/official_source_catalog.dart';
 import '../models/site.dart';
 import '../models/source_config.dart';
+import 'storage_key.dart';
+import 'storage_key_migration.dart';
+
+enum _UrlField {
+  name('_name:'),
+  imported('_catalog_imported:'),
+  warehouse('_wh:'),
+  config('_config:'),
+  mergedLite('_merged_lite:');
+
+  const _UrlField(this.prefix);
+  final String prefix;
+
+  String key(String url) => storageKeyFor([prefix, url]);
+
+  static String? migrate(String oldKey) {
+    for (final field in values) {
+      if (oldKey.startsWith(field.prefix)) {
+        return field.key(oldKey.substring(field.prefix.length));
+      }
+    }
+    return null;
+  }
+}
 
 /// 配置源 URL 持久化存储
 class SourceStorage {
@@ -67,6 +91,7 @@ class SourceStorage {
 
   Future<void> init() async {
     _box = await Hive.openBox<String>(_boxName);
+    await migrateStorageKeys(_box, _UrlField.migrate);
     if (_box.get('_android_jar_migrated_v1') != 'true') {
       for (final url in getAll().where(UrlPolicy.isRetiredBridgeUrl).toList()) {
         await remove(url);
@@ -96,30 +121,30 @@ class SourceStorage {
     await _box.add(url);
   }
 
-  String? getName(String url) => _box.get('_name:$url');
+  String? getName(String url) => _box.get(_UrlField.name.key(url));
 
   /// Import remote entries just like manually added subscriptions. Remember a
   /// deliberate removal so a periodic catalog refresh does not add it back.
   Future<void> importCatalogSource(String url, String title) async {
-    final marker = '_catalog_imported:$url';
+    final marker = _UrlField.imported.key(url);
     if (_box.get(marker) != '1') {
       await add(url);
       await _box.put(marker, '1');
     }
-    if (getAll().contains(url)) await _box.put('_name:$url', title);
+    if (getAll().contains(url)) await _box.put(_UrlField.name.key(url), title);
   }
 
   /// 删除配置源 URL
   Future<void> remove(String url) async {
-    final keys = _box.keys
-        .whereType<int>()
-        .where((key) => _box.get(key) == url)
-        .toList();
+    // 旧 Bridge 插件只清理盒中已有的键，不把拼接的长 URL 交给 Hive。
+    final legacyPlugin = '_bp:$url';
     await _box.deleteAll([
-      ...keys,
-      '_wh:$url',
-      '_bp:$url',
-      '_config:$url',
+      for (final key in _box.keys)
+        if (key is int ? _box.get(key) == url : key == legacyPlugin) key,
+      // 保留 imported 标记，避免刷新目录后又自动添加已删除的订阅。
+      _UrlField.name.key(url),
+      _UrlField.warehouse.key(url),
+      _UrlField.config.key(url),
       if (getSelected() == url) '_selected',
     ]);
   }
@@ -133,18 +158,19 @@ class SourceStorage {
   }
 
   /// 获取多仓源上次选中的仓库 URL
-  String? getSelectedWarehouse(String sourceUrl) => _box.get('_wh:$sourceUrl');
+  String? getSelectedWarehouse(String sourceUrl) =>
+      _box.get(_UrlField.warehouse.key(sourceUrl));
 
   /// 保存多仓源选中的仓库 URL
   Future<void> setSelectedWarehouse(
     String sourceUrl,
     String warehouseUrl,
   ) async {
-    await _box.put('_wh:$sourceUrl', warehouseUrl);
+    await _box.put(_UrlField.warehouse.key(sourceUrl), warehouseUrl);
   }
 
   SourceConfig? getCachedConfig(String url) {
-    final raw = _box.get('_config:$url');
+    final raw = _box.get(_UrlField.config.key(url));
     if (raw == null) return null;
     try {
       final json = jsonDecode(raw) as Map<String, dynamic>;
@@ -165,7 +191,7 @@ class SourceStorage {
   }
 
   Future<void> cacheConfig(String url, SourceConfig config) => _box.put(
-    '_config:$url',
+    _UrlField.config.key(url),
     jsonEncode({
       ...config.options,
       'configUrl': config.configUrl ?? url,
@@ -182,7 +208,8 @@ class SourceStorage {
     }),
   );
 
-  Future<void> clearCachedConfig(String url) => _box.delete('_config:$url');
+  Future<void> clearCachedConfig(String url) =>
+      _box.delete(_UrlField.config.key(url));
 
   Map<String, bool> getSiteEnabled() {
     final raw = _box.get('_site_enabled');
@@ -242,7 +269,7 @@ class SourceStorage {
       }
       // Archive before retiring the subscription. Re-adding this URL restores
       // the retained cache; the completed migration will not remove it again.
-      await _box.put('_merged_lite:$url', url);
+      await _box.put(_UrlField.mergedLite.key(url), url);
       if (getSelected() == url) await setSelected(officialUrl);
       final keys = _box.keys
           .whereType<int>()
@@ -288,4 +315,14 @@ class SourceStorage {
       await setSelected(defaultSelectedUrl);
     }
   }
+
+  /// 收藏和历史只记录 siteKey。移除订阅时也必须保留接口的键归属。
+  Map<String, String> getSubscriptionSiteKeys() {
+    final raw = _box.get('_subscription_site_keys_v1');
+    if (raw == null) return const {};
+    return Map<String, String>.from(jsonDecode(raw) as Map);
+  }
+
+  Future<void> setSubscriptionSiteKeys(Map<String, String> keys) =>
+      _box.put('_subscription_site_keys_v1', jsonEncode(keys));
 }

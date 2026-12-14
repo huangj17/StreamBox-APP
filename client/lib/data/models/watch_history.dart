@@ -1,3 +1,5 @@
+import '../local/storage_key.dart';
+
 /// 观看历史记录，用于「继续观看」行和播放续播
 class WatchHistory {
   final String videoId;
@@ -30,7 +32,10 @@ class WatchHistory {
   double get progress => durationMs > 0 ? positionMs / durationMs : 0.0;
 
   /// Hive 存储 key
-  String get storageKey => '${videoId}_$siteKey';
+  String get storageKey => keyFor(videoId, siteKey);
+
+  static String keyFor(String videoId, String siteKey) =>
+      videoStorageKey(videoId, siteKey);
 
   Map<String, dynamic> toMap() => {
     'videoId': videoId,

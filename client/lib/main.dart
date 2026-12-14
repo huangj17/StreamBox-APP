@@ -214,12 +214,9 @@ class _StreamBoxAppState extends ConsumerState<StreamBoxApp>
   Future<AppExitResponse> didRequestAppExit() async {
     if (ref.exists(magnetEngineProvider)) {
       final engine = ref.read(magnetEngineProvider);
-      if (engine.running) {
-        await engine.shutdown().timeout(
-          const Duration(seconds: 2),
-          onTimeout: () {},
-        );
-      }
+      // 预热中的子进程还没通过就绪检查，running 也会是 false。
+      final stop = engine is RqbitProcess ? engine.close() : engine.shutdown();
+      await stop.timeout(const Duration(seconds: 2), onTimeout: () {});
     }
     return AppExitResponse.exit;
   }

@@ -272,7 +272,7 @@ class FakeFavorites extends FavoriteStorage {
 
   @override
   bool isFavorited(String videoId, String siteKey) =>
-      items.containsKey('${videoId}_$siteKey');
+      items.containsKey(FavoriteItem.keyFor(videoId, siteKey));
 
   @override
   Future<void> add(FavoriteItem item) async => items[item.storageKey] = item;
@@ -470,7 +470,7 @@ void main() {
     await press(tester, LogicalKeyboardKey.contextMenu);
     await tester.tap(find.text('从继续观看中移除'));
     await settle(tester);
-    expect(h.history.deleted, ['1-0_site']);
+    expect(h.history.deleted, [WatchHistory.keyFor('1-0', 'site')]);
     expect(focusLabel, 'home-card-2-1_site');
     expect(find.text('1 部'), findsOneWidget);
 
@@ -478,7 +478,10 @@ void main() {
     await press(tester, LogicalKeyboardKey.contextMenu);
     await tester.tap(find.text('从继续观看中移除'));
     await settle(tester);
-    expect(h.history.deleted, ['1-0_site', '2-1_site']);
+    expect(h.history.deleted, [
+      WatchHistory.keyFor('1-0', 'site'),
+      WatchHistory.keyFor('2-1', 'site'),
+    ]);
     expect(find.text('继续观看'), findsNothing);
     expect(focusLabel, startsWith('home-card-1-'));
     expect(rowTop(tester, '电影'), closeTo(664, 1));
@@ -502,7 +505,12 @@ void main() {
     await tester.tap(find.text('查看详情'));
     await settle(tester);
     expect(h.path, '/detail');
-    expect((h.visits.last.$2! as Map)['initialEpisodeIndex'], 5);
+    final args = h.visits.last.$2! as Map;
+    expect(args['videoId'], '1-0');
+    // 详情页按最新集名匹配；卡片上的旧下标和时间不能覆盖匹配结果。
+    expect(args['initialGroupIndex'], isNull);
+    expect(args['initialEpisodeIndex'], isNull);
+    expect(args['initialPositionMs'], isNull);
   });
 
   for (final mobile in [false, true]) {
@@ -649,6 +657,168 @@ void main() {
     final extra = h.visits.last.$2! as Map;
     expect((extra['category'] as Category).id, '3');
     expect((extra['site'] as Site).key, 'site');
+  });
+
+  VideoListResult row(String id) => VideoListResult(
+    items: [homeVideo(id, 0), homeVideo(id, 1)],
+    total: 2,
+    pageCount: 1,
+  );
+
+  Future<void> remote(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyEvent(key);
+    // 慢分类的骨架屏持续播放动画，不能等 pumpAndSettle。
+    await pumpFrames(tester);
+  }
+
+  testWidgets('电视：大量慢分类按顺序等待，连按下只移动一次，跳过确认空行', (tester) async {
+    useTvScreen(tester);
+    final pending = <String, Completer<VideoListResult>>{};
+    final h = await pumpHome(
+      tester,
+      loading: true,
+      categories: [for (var i = 1; i <= 48; i++) homeCategory('$i', '分类$i')],
+      load: (id, _) => id == '1'
+          ? row(id)
+          : (pending[id] = Completer<VideoListResult>()).future,
+    );
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    expect(focusLabel, 'home-card-1-0_site');
+    for (var n = 0; n < 3; n++) {
+      await remote(tester, LogicalKeyboardKey.arrowDown);
+      expect(focusLabel, 'home-card-1-0_site');
+    }
+    pending['4']!.complete(row('4'));
+    pending['3']!.complete(row('3'));
+    await pumpFrames(tester);
+    expect(focusLabel, 'home-card-1-0_site');
+    expect(h.loads.keys, ['1', '2', '3', '4']);
+
+    pending['2']!.complete(
+      const VideoListResult(items: [], total: 0, pageCount: 1),
+    );
+    await pumpFrames(tester);
+    expect(focusLabel, 'home-card-3-0_site');
+    expect(rowTop(tester, '分类3'), closeTo(664, 1));
+    expect(h.loads.keys, ['1', '2', '3', '4', '5', '6']);
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    expect(focusLabel, 'home-card-4-0_site');
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    pending['5']!.complete(row('5'));
+    await pumpFrames(tester);
+    expect(focusLabel, 'home-card-5-0_site');
+    expect(h.loads.length, 8);
+  });
+
+  testWidgets('电视：等待下一行时横移或返回会取消下移，迟到的数据不抢焦点', (tester) async {
+    useTvScreen(tester);
+    final second = Completer<VideoListResult>();
+    final third = Completer<VideoListResult>();
+    await pumpHome(
+      tester,
+      loading: true,
+      load: (id, _) => switch (id) {
+        '1' => row(id),
+        '2' => second.future,
+        _ => third.future,
+      },
+    );
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    await remote(tester, LogicalKeyboardKey.arrowRight);
+    second.complete(row('2'));
+    await pumpFrames(tester);
+    expect(focusLabel, 'home-card-1-1_site');
+
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    expect(focusLabel, startsWith('home-card-2-'));
+    await remote(tester, LogicalKeyboardKey.gameButtonB);
+    expect(focusLabel, 'nav-home');
+    third.complete(row('3'));
+    await pumpFrames(tester);
+    expect(focusLabel, 'nav-home');
+    await remote(tester, LogicalKeyboardKey.arrowDown);
+    expect(focusLabel, 'home-play');
+  });
+
+  for (final history in [false, true]) {
+    testWidgets('电视：${history ? '只有续看' : '无主推'}时从片源入口按下，数据到达后进入首个分类', (
+      tester,
+    ) async {
+      useTvScreen(tester);
+      final first = Completer<VideoListResult>();
+      final rest = Completer<VideoListResult>();
+      final h = await pumpHome(
+        tester,
+        loading: true,
+        banner: const [],
+        histories: [if (history) homeHistory('local', '本地续看')],
+        categories: [for (var i = 1; i <= 48; i++) homeCategory('$i', '分类$i')],
+        load: (id, _) => id == '1' ? first.future : rest.future,
+      );
+      final initialLoads = Map.of(h.loads);
+      expect(initialLoads.length, lessThanOrEqualTo(4));
+      if (history) {
+        await remote(tester, LogicalKeyboardKey.arrowDown);
+        expect(focusLabel, 'home-card-local_site');
+      } else {
+        await remote(tester, LogicalKeyboardKey.arrowUp);
+      }
+      await remote(tester, LogicalKeyboardKey.arrowDown);
+      expect(focusLabel, 'home-source-picker');
+      await remote(tester, LogicalKeyboardKey.arrowDown);
+      expect(focusLabel, 'home-source-picker');
+      expect(h.loads, initialLoads);
+      first.complete(row('1'));
+      await pumpFrames(tester);
+      expect(focusLabel, 'home-card-1-0_site');
+      expect(h.loads.length, 4);
+    });
+  }
+
+  testWidgets('电视：在片源行换到大量分类的新站点时只加载首屏附近', (tester) async {
+    useTvScreen(tester);
+    final sites = [homeSite];
+    final cats = [for (var i = 1; i <= 6; i++) homeCategory('$i', '分类$i')];
+    final slow = Completer<VideoListResult>();
+    final h = await pumpHome(
+      tester,
+      sites: sites,
+      categories: cats,
+      load: (id, _) => id.startsWith('b') && id != 'b1' ? slow.future : row(id),
+    );
+    for (var i = 0; i < 7; i++) {
+      await press(tester, LogicalKeyboardKey.arrowDown);
+    }
+    expect(focusLabel, 'home-source-picker');
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(HomeScreen)),
+    );
+    sites[0] = homeSite2;
+    cats
+      ..clear()
+      ..addAll([
+        for (var i = 1; i <= 48; i++)
+          Category(
+            id: 'b$i',
+            name: '新分类$i',
+            siteKey: homeSite2.key,
+            type: CategoryType.dynamic,
+          ),
+      ]);
+    container.invalidate(homeSitesProvider);
+    container.invalidate(categoriesProvider);
+    await pumpFrames(tester);
+    expect(h.loads.keys.where((id) => id.startsWith('b')), [
+      'b1',
+      'b2',
+      'b3',
+      'b4',
+    ]);
+    expect(focusLabel, 'home-source-picker');
+    await remote(tester, LogicalKeyboardKey.arrowUp);
+    expect(focusLabel, startsWith('home-card-b1-'));
   });
 
   testWidgets('back key: rows return to the top and focus goes to the nav; '

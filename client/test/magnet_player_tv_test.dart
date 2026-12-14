@@ -19,6 +19,8 @@ import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
 import 'package:streambox/data/private_media/models.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
+import 'package:streambox/features/cast/cast_control_screen.dart';
+import 'package:streambox/features/cast/cast_picker_sheet.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
 import 'package:streambox/features/magnet/magnet_play_request.dart';
 import 'package:streambox/features/magnet/magnet_player_screen.dart';
@@ -27,7 +29,9 @@ import 'package:streambox/features/player/player_seek_bar.dart';
 import 'package:streambox/ui/appearance.dart';
 import 'package:streambox/ui/controls.dart';
 import 'package:streambox/ui/overlays.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'support/fake_cast.dart';
 import 'support/fake_live.dart';
 import 'support/sb_harness.dart';
 
@@ -207,6 +211,12 @@ class _Settings extends FakeLiveSettings {
   bool autoNext = true;
 }
 
+class _WakeLock extends WakelockPlusMacOSPlugin {
+  final toggles = <bool>[];
+  @override
+  Future<void> toggle({required bool enable}) async => toggles.add(enable);
+}
+
 class _Engine extends FakeLiveEngine
     implements AudioTrackControl, AudioPresence {
   final presence = StreamController<bool>.broadcast();
@@ -222,6 +232,20 @@ class _Engine extends FakeLiveEngine
   final starts = <Duration>[];
   final rates = <double>[];
   bool sendMetadata = true;
+  bool playing = false;
+  int plays = 0;
+
+  @override
+  Future<void> play() async {
+    playing = true;
+    plays++;
+  }
+
+  @override
+  Future<void> pause() async {
+    playing = false;
+    await super.pause();
+  }
 
   @override
   Stream<List<SubtitleChoice>> get subtitlesStream => subtitleList.stream;
@@ -250,6 +274,7 @@ class _Engine extends FakeLiveEngine
   }) async {
     starts.add(start);
     await super.open(url, headers: headers, start: start);
+    playing = true;
     if (sendMetadata && !durations.isClosed) {
       durations.add(const Duration(minutes: 40));
     }
@@ -279,6 +304,7 @@ class _Harness {
   final relays = <(Uri, Uri, Map<String, String>)>[];
   var closedRelays = 0;
   void Function(_Engine engine)? setupEngine;
+  List<Override> extra = const [];
   MagnetPlayerTimeouts timeouts = const MagnetPlayerTimeouts(
     noPeers: 5,
     firstFrame: 8,
@@ -334,6 +360,7 @@ class _Harness {
             engines.add(e);
             return e;
           }),
+          ...extra,
         ],
         child: sbTestApp(
           home: Builder(
@@ -561,6 +588,135 @@ void main() {
     expect(find.text('播放完毕'), findsOneWidget);
     expect(find.text('从头重看'), findsOneWidget);
     expect(tester(t), isNull);
+  });
+
+  testWidgets('开启连播时后台 EOF 只收尾一次，前台按确认才播下一集', (t) async {
+    final h = _Harness();
+    await h.open(t);
+    final engine = h.engines.single;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await t.pump();
+    expect(engine.pauseCount, 1);
+    expect(h.store.saved, hasLength(1)); // 退后台的暂停进度
+    engine.completed
+      ..add(true)
+      ..add(true);
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+
+    expect(engine.disposed, isTrue);
+    expect(engine.plays, 0);
+    expect(h.closedRelays, 1);
+    expect(h.index.asked, [2]);
+    expect(find.text('播放完毕'), findsOneWidget);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'magnetPlayer:play');
+    await _key(t, LogicalKeyboardKey.select);
+    expect(h.index.asked, [2, 3]);
+    expect(h.service.released, [_a]);
+    expect(h.store.saved, hasLength(2));
+    expect(h.store.get('m1:1:2')!.position, const Duration(minutes: 40));
+  });
+
+  testWidgets('最小化期间能取完元数据、释放常亮，恢复后才打开播放器且不重复准备', (t) async {
+    final old = wakelockPlusPlatformInstance;
+    addTearDown(() => wakelockPlusPlatformInstance = old);
+    final wake = _WakeLock();
+    wakelockPlusPlatformInstance = wake;
+    final h = _Harness()..service.gate = Completer();
+    await h.open(t, start: false);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    h.service.gate!.complete();
+    await _seconds(t, 10); // 最小化期间等待前台，不应被判成卡住而换源。
+    expect(wake.toggles, [true, false]);
+    expect(h.engines, isEmpty);
+    expect(h.service.released, isEmpty);
+    expect(h.store.saved, isEmpty);
+
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(wake.toggles, [true, false, true]);
+    expect(h.service.prepared, [(_a, 2)]);
+    expect(h.engines.single.opens, [_loopback.toString()]);
+    await h.advance(t);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'magnetPlayer:screen',
+    );
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(h.service.released, [_a]);
+  });
+
+  testWidgets('已打开解码器但还未起播就最小化：先暂停，后台时长仍有效，恢复才确认开播', (t) async {
+    final h = _Harness()..setupEngine = (e) => e.sendMetadata = false;
+    await h.open(t, start: false);
+    final e = h.engines.single;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await t.pump();
+    expect(e.pauseCount, 1);
+    e.durations.add(_s(300));
+    await t.pump();
+    await h.advance(t);
+    expect(h.index.reports, isEmpty);
+    expect(e.plays, 0);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(e.plays, 1);
+    await h.advance(t);
+    expect(h.index.outcomes, [(_a, 'started')]);
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(h.store.get('m1:1:2')!.duration, _s(300));
+  });
+
+  testWidgets('解码器 open 在后台才返回，自动播放不能覆盖最小化的暂停', (t) async {
+    final opening = Completer<void>();
+    final h = _Harness()..setupEngine = (e) => e.pendingOpen = opening;
+    await h.open(t, start: false);
+    final e = h.engines.single;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await t.pump();
+    opening.complete();
+    await t.pump();
+    expect(e.playing, isFalse);
+    expect(h.index.reports, isEmpty);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(e.playing, isTrue);
+    await h.advance(t);
+    await _key(t, LogicalKeyboardKey.mediaPause);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(e.playing, isFalse, reason: '恢复窗口不能取消手动暂停');
+  });
+
+  testWidgets('投屏接管期间恢复窗口不打开本机，退出投屏后再接着播', (t) async {
+    final tv = FakeTv();
+    final h = _Harness()
+      ..extra = [
+        castDiscoveryFactoryProvider.overrideWithValue(
+          () => FakeCastDiscovery([tv.renderer]),
+        ),
+        castControlFactoryProvider.overrideWithValue((_) => tv),
+        castHostProvider.overrideWithValue((_) async => null),
+      ];
+    await h.open(t);
+    await _key(t, LogicalKeyboardKey.select);
+    await t.tap(find.byKey(const ValueKey('magnet-player-cast')));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(ValueKey('cast-device-${tv.renderer.udn}')));
+    await t.pumpAndSettle();
+    expect(find.byType(CastControlScreen), findsOneWidget);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await t.pump();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(h.engines.single.disposed, isTrue);
+    expect(h.service.prepared, hasLength(1));
+    await t.tap(find.byKey(const ValueKey('cast-exit')));
+    await t.pumpAndSettle();
+    expect(h.engines, hasLength(2));
   });
 
   testWidgets('电影：没有选集；倍速跟着播放器走；退出时暂停下载', (t) async {

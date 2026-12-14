@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/config/official_sources.dart';
 import '../../../core/network/source_error_message.dart';
@@ -10,6 +13,8 @@ import '../../../data/models/source_config.dart';
 import '../../../data/models/warehouse.dart';
 import '../../../data/sources/source_parser.dart';
 import 'source_provider.dart';
+
+part 'source_site_index.dart';
 
 class SourceGroup {
   final String url;
@@ -64,86 +69,44 @@ class SourceLibrary {
   final Map<String, bool> enabled;
   final String? homeIdentity;
   final SourceGroup? catalogStatus;
+  final Map<String, String> _subscriptionKeys;
 
   const SourceLibrary({
     this.groups = const {},
     this.enabled = const {},
     this.homeIdentity,
     this.catalogStatus,
-  });
+    Map<String, String> subscriptionKeys = const {},
+  }) : _subscriptionKeys = subscriptionKeys;
 
-  /// 官方与集合共享同一接口时只保留一个身份，避免重复搜索/历史失联。
-  List<Site> get allSites {
-    final unique = <String, Site>{};
-    final keys = <String>{};
-    final ordered = [
-      ...groups.values.where((g) => SourceStorage.isBuiltIn(g.url)),
-      ...groups.values.where((g) => !SourceStorage.isBuiltIn(g.url)),
-    ];
-    // Canonical source/history keys must not depend on the display order.
-    final canonicalOrder = [...ordered]
-      ..sort((a, b) {
-        final aBuiltIn = SourceStorage.isBuiltIn(a.url);
-        final bBuiltIn = SourceStorage.isBuiltIn(b.url);
-        if (aBuiltIn != bBuiltIn) return aBuiltIn ? -1 : 1;
-        return a.url.compareTo(b.url);
-      });
-    for (final group in canonicalOrder) {
-      for (var site in group.config?.sites ?? <Site>[]) {
-        if (!site.isVisible || unique.containsKey(site.identity)) continue;
-        if (!keys.add(site.key)) {
-          final scoped = '${site.key}@${group.url}';
-          site = site.copyWith(
-            key: keys.add(scoped) ? scoped : '$scoped@${site.identity}',
-          );
-        }
-        unique[site.identity] = site.copyWith(
-          isEnabled:
-              !isOfficiallyDisabled(site.identity) &&
-              (SourceStorage.isBuiltIn(group.url)
-                  ? site.isEnabled && (enabled[site.identity] ?? true)
-                  : enabled[site.identity] ?? site.isEnabled),
-        );
-      }
-    }
-    final seen = <String>{};
-    return [
-      for (final group in ordered)
-        for (final site in group.config?.sites ?? <Site>[])
-          if (site.isVisible && seen.add(site.identity)) unique[site.identity]!,
-    ];
-  }
+  // Keep the const public constructor; memoize only for this immutable snapshot.
+  static final _indexes = Expando<_SourceSiteIndex>();
+  _SourceSiteIndex get _index => _indexes[this] ??= _SourceSiteIndex(this);
 
-  List<Site> get activeSites =>
-      allSites.where((s) => s.isEnabled && s.isSupported).toList();
+  List<Site> get allSites => _index.allSites;
+  List<Site> get activeSites => _index.activeSites;
+  Site? siteFor(String identity) => _index.canonical[identity];
+  List<Site> sitesForGroup(String url) => _index.groupSites[url] ?? const [];
+  bool hasAndroidJar(String url) => _index.androidJarGroups.contains(url);
 
-  List<SourceGroup> originsFor(String identity) => groups.values
-      .where(
-        (group) =>
-            group.config?.sites.any((s) => s.identity == identity) ?? false,
-      )
-      .toList();
+  List<SourceGroup> originsFor(String identity) =>
+      _index.origins[identity] ?? const [];
 
-  bool isOfficiallyDisabled(String identity) => groups.values
-      .where((group) => SourceStorage.isBuiltIn(group.url))
-      .any(
-        (group) =>
-            group.config?.sites.any(
-              (site) => site.identity == identity && !site.isEnabled,
-            ) ??
-            false,
-      );
+  bool isOfficiallyDisabled(String identity) =>
+      _index.officiallyDisabled.contains(identity);
 
   SourceLibrary copyWith({
     Map<String, SourceGroup>? groups,
     Map<String, bool>? enabled,
     String? homeIdentity,
     SourceGroup? catalogStatus,
+    Map<String, String>? subscriptionKeys,
   }) => SourceLibrary(
     groups: groups ?? this.groups,
     enabled: enabled ?? this.enabled,
     homeIdentity: homeIdentity ?? this.homeIdentity,
     catalogStatus: catalogStatus ?? this.catalogStatus,
+    subscriptionKeys: subscriptionKeys ?? _index.subscriptionKeys,
   );
 }
 
@@ -155,16 +118,29 @@ final sourceLibraryProvider =
       );
     });
 
+/// Joining the catalog request can promote it to a full refresh. Only callers
+/// of refreshAll wait for the slower subscription downloads.
+class _CatalogRefresh {
+  final urls = <String>{};
+  late final Future<void> catalog;
+  Future<void>? subscriptions;
+}
+
 class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
   final SourceStorage storage;
   final SourceParser parser;
   final Map<String, int> _versions = {};
   final Map<String, Future<void>> _refreshes = {};
+  final Map<String, String> _catalogRemotes = {};
+  Map<String, String>? _savedKeys;
   Future<void>? _restoring;
   bool _restored = false;
   bool _disposed = false;
   Timer? _officialTimer;
-  Future<void>? _officialRefresh;
+  _CatalogRefresh? _officialRefresh;
+  Future<void>? _fullRefresh;
+  final _waiting = Queue<Completer<void>>();
+  int _running = 0;
   DateTime? _lastOfficialAttempt;
   bool _foreground = true;
   final DateTime Function() _now;
@@ -184,17 +160,18 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
     final snapshot = storage.getOfficialSnapshot();
     if (snapshot != null) await _importCatalogSources(snapshot.catalog);
     if (_disposed) return;
-    state = SourceLibrary(
+    final catalogGroups = snapshot == null
+        ? {
+            SourceStorage.officialUrl: const SourceGroup(
+              url: SourceStorage.officialUrl,
+            ),
+          }
+        : _catalogGroups(snapshot);
+    final restored = SourceLibrary(
       groups: {
-        if (snapshot != null) ..._catalogGroups(snapshot),
-        if (snapshot == null)
-          SourceStorage.officialUrl: const SourceGroup(
-            url: SourceStorage.officialUrl,
-          ),
+        ...catalogGroups,
         for (final url in storage.getAll())
-          if (!SourceStorage.isBuiltIn(url) &&
-              !(snapshot?.catalog.groups.any((group) => group.url == url) ??
-                  false))
+          if (!SourceStorage.isBuiltIn(url) && !catalogGroups.containsKey(url))
             url: _restoreGroup(url),
       },
       enabled: storage.getSiteEnabled(),
@@ -206,10 +183,41 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
         syncedAt: snapshot?.syncedAt,
       ),
     );
+    // Seed the old key assignment from the entire cache before any network
+    // responses can replace a site or change which subscription sorts first.
+    await _publish(restored);
+    if (_disposed) return;
     _restored = true;
     _startOfficialTimer();
     // 缓存立即可用，后台限并发刷新远程集合。
     unawaited(refreshAll());
+  }
+
+  /// Publish synchronously so simultaneous downloads always extend the latest
+  /// mapping. Hive queues the writes in the same order, before callers return.
+  Future<void> _publish(SourceLibrary next) {
+    if (_savedKeys == null &&
+        next.groups.keys.any((url) => !SourceStorage.isBuiltIn(url))) {
+      _savedKeys = storage.getSubscriptionSiteKeys();
+      next = next.copyWith(subscriptionKeys: _savedKeys);
+    }
+    final keys = next._index.subscriptionKeys;
+    Future<void>? write;
+    if (_savedKeys != null && !identical(keys, _savedKeys)) {
+      final previous = _savedKeys;
+      write = storage.setSubscriptionSiteKeys(keys).catchError((
+        Object error,
+        StackTrace stack,
+      ) {
+        // Retry the pending registration on the next publish if this write
+        // failed and no newer write has already included the same keys.
+        if (identical(_savedKeys, keys)) _savedKeys = previous;
+        Error.throwWithStackTrace(error, stack);
+      });
+      _savedKeys = keys;
+    }
+    state = next;
+    return write ?? Future.value();
   }
 
   Future<void> _importCatalogSources(OfficialSourceCatalog catalog) async {
@@ -233,6 +241,7 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
   }) {
     final subscribed = storage.getAll().toSet();
     final result = <String, SourceGroup>{};
+    _catalogRemotes.clear();
     for (final entry in snapshot.catalog.groups) {
       if (entry.isInline) {
         result[entry.url] = SourceGroup(
@@ -242,7 +251,9 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
           version: snapshot.catalog.version,
           syncedAt: snapshot.syncedAt,
         );
-      } else if (subscribed.contains(entry.url)) {
+      } else {
+        _catalogRemotes[entry.url] = entry.title;
+        if (!subscribed.contains(entry.url)) continue;
         final group = previous[entry.url] ?? _restoreGroup(entry.url);
         result[entry.url] = SourceGroup(
           url: entry.url,
@@ -276,58 +287,86 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
       state = state.copyWith(
         groups: {
           ...state.groups,
-          url: SourceGroup(url: url, title: storage.getName(url)),
+          url: SourceGroup(
+            url: url,
+            title: _catalogRemotes[url] ?? storage.getName(url),
+          ),
         },
       );
     }
     await refresh(url);
   }
 
-  Future<void> refreshAll() async {
-    final existingUrls = state.groups.keys.toList();
-    // The catalog creates independent subscriptions before they are refreshed.
-    await refresh(SourceStorage.officialUrl);
-    if (_disposed) return;
-    final importedUrls =
-        storage
-            .getOfficialSnapshot()
-            ?.catalog
-            .groups
-            .where((group) => !group.isInline)
-            .map((group) => group.url) ??
-        <String>[];
-    final urls = [
-      ...{...existingUrls, ...importedUrls}.where(
-        (u) =>
-            state.groups.containsKey(u) &&
-            !SourceStorage.isBuiltIn(u) &&
-            !SourceParser.isCmsApiUrl(u),
-      ),
-    ];
-    await _refreshUrls(urls);
+  Future<void> refreshAll() {
+    if (_disposed) return Future.value();
+    return _fullRefresh ??= _refreshAll().whenComplete(
+      () => _fullRefresh = null,
+    );
   }
 
-  Future<void> _refreshUrls(List<String> urls) async {
-    for (var i = 0; i < urls.length; i += 2) {
+  Future<void> _refreshAll() async {
+    final job = _catalogJob();
+    job.urls.addAll(state.groups.keys);
+    await job.catalog;
+    await job.subscriptions;
+  }
+
+  _CatalogRefresh _catalogJob() {
+    final existing = _officialRefresh;
+    if (existing != null) return existing;
+    final job = _officialRefresh = _CatalogRefresh();
+    job.catalog = _refreshOfficial().whenComplete(() {
+      _officialRefresh = null;
       if (_disposed) return;
-      await Future.wait(urls.skip(i).take(2).map(refresh));
-    }
+      job.urls.addAll(_catalogRemotes.keys);
+      job.subscriptions = Future.wait<void>([
+        for (final url in job.urls)
+          if (state.groups.containsKey(url) &&
+              !SourceStorage.isBuiltIn(url) &&
+              !SourceParser.isCmsApiUrl(url))
+            _refreshSubscription(url, background: true),
+      ]).then((_) {});
+    });
+    return job;
   }
 
   Future<void> refresh(String url) {
     if (_disposed) return Future.value();
-    if (SourceStorage.isBuiltIn(url)) {
-      return _officialRefresh ??= _refreshOfficial().whenComplete(() {
-        _officialRefresh = null;
-      });
-    }
+    if (SourceStorage.isBuiltIn(url)) return _catalogJob().catalog;
+    return _refreshSubscription(url);
+  }
+
+  Future<void> _refreshSubscription(String url, {bool background = false}) {
     final existing = _refreshes[url];
     if (existing != null) return existing;
     late final Future<void> job;
-    job = _refreshOne(url).whenComplete(() {
+    final work = background ? _runBackground(url) : _refreshOne(url);
+    job = work.whenComplete(() {
       if (identical(_refreshes[url], job)) _refreshes.remove(url);
     });
     return _refreshes[url] = job;
+  }
+
+  /// Register queued URLs in _refreshes too, so later catalog requests can
+  /// join them without opening another pair of download slots.
+  Future<void> _runBackground(String url) async {
+    final version = _versions[url];
+    if (_running < 2) {
+      _running++;
+    } else {
+      final slot = Completer<void>();
+      _waiting.addLast(slot);
+      await slot.future;
+    }
+    try {
+      if (!_disposed && version == _versions[url]) await _refreshOne(url);
+    } finally {
+      if (_waiting.isEmpty) {
+        _running--;
+      } else {
+        _waiting.removeFirst().complete();
+      }
+    }
   }
 
   Future<void> _refreshOne(String url) async {
@@ -370,17 +409,19 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
       if (config != null) await storage.cacheConfig(url, config);
       if (config == null) await storage.clearCachedConfig(url);
       if (!current()) return;
-      state = state.copyWith(
-        groups: {
-          ...state.groups,
-          url: SourceGroup(
-            url: url,
-            title: previous.title,
-            config: config,
-            warehouses: warehouses,
-            warehouseUrl: warehouseUrl,
-          ),
-        },
+      await _publish(
+        state.copyWith(
+          groups: {
+            ...state.groups,
+            url: SourceGroup(
+              url: url,
+              title: state.groups[url]!.title,
+              config: config,
+              warehouses: warehouses,
+              warehouseUrl: warehouseUrl,
+            ),
+          },
+        ),
       );
     } catch (error) {
       if (!current()) return;
@@ -389,7 +430,7 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
           ...state.groups,
           url: SourceGroup(
             url: url,
-            title: previous.title,
+            title: state.groups[url]!.title,
             config: previous.config,
             warehouses: previous.warehouses,
             warehouseUrl: previous.warehouseUrl,
@@ -411,7 +452,7 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
   Future<void> refreshOfficialIfStale() async {
     if (!_restored || _disposed || !_foreground) return;
     final last = _lastOfficialAttempt;
-    if (storage.getOfficialSnapshot() != null &&
+    if (state.catalogStatus?.config != null &&
         last != null &&
         _now().difference(last) < OfficialSources.refreshInterval) {
       return;
@@ -439,16 +480,8 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
   Future<void> _refreshOfficial() async {
     const url = SourceStorage.officialUrl;
     if (_disposed) return;
-    final previousSnapshot = storage.getOfficialSnapshot();
     final previous =
-        state.catalogStatus ??
-        state.groups[url] ??
-        SourceGroup(
-          url: url,
-          config: previousSnapshot?.catalog.config,
-          version: previousSnapshot?.catalog.version,
-          syncedAt: previousSnapshot?.syncedAt,
-        );
+        state.catalogStatus ?? state.groups[url] ?? const SourceGroup(url: url);
     final previousGroups = state.groups;
     _lastOfficialAttempt = _now();
     state = state.copyWith(
@@ -507,7 +540,7 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
       );
       final homeChanged = home != state.homeIdentity;
       final groups = _catalogGroups(snapshot, previous: state.groups);
-      state = state.copyWith(
+      final next = state.copyWith(
         catalogStatus: SourceGroup(
           url: url,
           config: catalog.config,
@@ -525,6 +558,7 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
         },
       );
       await Future.wait([
+        _publish(next),
         if (preferencesChanged) storage.setSiteEnabled(enabled),
         if (homeChanged && home != null) storage.setHomeSite(home),
       ]);
@@ -549,21 +583,6 @@ class SourceLibraryNotifier extends StateNotifier<SourceLibrary> {
         },
       );
     }
-    if (_disposed) return;
-    // Each remote configuration owns its cache, warehouses and error/retry state.
-    // A failed third-party download must not invalidate the catalog snapshot.
-    final remoteUrls =
-        storage
-            .getOfficialSnapshot()
-            ?.catalog
-            .groups
-            .where(
-              (group) => !group.isInline && state.groups.containsKey(group.url),
-            )
-            .map((group) => group.url)
-            .toList() ??
-        <String>[];
-    unawaited(_refreshUrls(remoteUrls));
   }
 
   Future<void> selectWarehouse(String url, String warehouseUrl) async {

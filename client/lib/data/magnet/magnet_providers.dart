@@ -23,7 +23,7 @@ final magnetEngineProvider = Provider<MagnetEngine>((ref) {
     ),
     state: () => _under(getApplicationSupportDirectory, 'magnet'),
   );
-  ref.onDispose(engine.shutdown);
+  ref.onDispose(engine.close);
   return engine;
 });
 

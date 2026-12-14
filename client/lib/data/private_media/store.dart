@@ -2,10 +2,14 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hive/hive.dart';
 
+import '../local/storage_key.dart';
 import 'models.dart';
+
+part 'store_history.dart';
 
 /// The new slot may already own the account, but the durable pointer could
 /// not be verified. Neither server session may be logged out on this result.
@@ -48,6 +52,9 @@ class PrivateStore {
   _Publication? _inDoubt;
   String? _active;
   Future<void> _tail = Future.value();
+  _Checkpoint? _queued;
+  int _historyOrder = 0;
+  bool _hasInlineHistory = false;
 
   static String newId() {
     final random = Random.secure();
@@ -87,8 +94,12 @@ class PrivateStore {
 
   // Serialize reads of credentials as well as mutations. A failed operation
   // must not poison the queue or expose Hive's optimistic (not durable) puts.
-  Future<T> _run<T>(Future<T> Function() body) {
+  Future<T> _run<T>(Future<T> Function() body, {_Checkpoint? checkpoint}) {
+    // Only adjacent checkpoints can merge. Selection, removal and credential
+    // operations must always observe the writes queued before them.
+    _queued = checkpoint;
     final result = _tail.then((_) async {
+      if (identical(_queued, checkpoint)) _queued = null;
       // Never use stale garbage/metadata after an unreadable publication.
       // If the failure was temporary, recover before the next operation.
       if (_needsReopen) await _load();
@@ -103,7 +114,9 @@ class PrivateStore {
       if (_box == null) await _load();
       // Never rewrite the old frame, even to journal a new slot. It remains
       // the recovery copy for any users whose vault has not yet been unlocked.
-      if (!_hasModernState) await _commit(_accounts, _active);
+      if (!_hasModernState || _hasInlineHistory) {
+        await _commit(_accounts, _active);
+      }
     });
     // On a normal launch this does no vault I/O. During an upgrade a locked
     // or interactive platform keychain must not hold up the public catalog.
@@ -156,6 +169,9 @@ class PrivateStore {
       }
       final active = data['active'] as String?;
       final retired = Set<String>.from(data['retired'] ?? const []);
+      final inline = accounts.values.any((a) => a.history.isNotEmpty);
+      _historyOrder = await _restoreHistory(box, accounts);
+      _hasInlineHistory = inline;
       _accounts = accounts;
       _active = accounts.containsKey(active) ? active : null;
       _retired = retired;
@@ -281,7 +297,7 @@ class PrivateStore {
       'streambox.private.${newId()}',
       _rootId(snapshot.id, snapshot.kind, base),
       false,
-      keep ? old.history : const [],
+      keep ? old.history : [],
       keep ? old.favorites : const [],
     );
 
@@ -360,17 +376,53 @@ class PrivateStore {
     await _cleanup();
   });
 
-  Future<void> checkpoint(String id, PrivateItem item) => _run(() async {
-    final old = _accounts[id];
-    if (old == null) return;
-    await _commit({
-      ..._accounts,
-      id: old.withRecords([
-        item,
-        ...old.history.where((i) => i.id != item.id),
-      ], old.favorites),
-    }, _active);
-  });
+  Future<void> checkpoint(String id, PrivateItem item) {
+    final pending = _queued;
+    if (pending != null && pending.id == id && pending.item.id == item.id) {
+      pending.item = item;
+      return pending.done;
+    }
+    final next = _Checkpoint(id, item);
+    return next.done = _run(
+      () => _writeHistory(id, next.item),
+      checkpoint: next,
+    );
+  }
+
+  Future<void> _writeHistory(String id, PrivateItem item) async {
+    final history = _accounts[id]?.history;
+    if (history == null) return;
+    final box = _box!;
+    final atFront = history.isNotEmpty && history.first.id == item.id;
+    final fields = item.toMap();
+    if (atFront && mapEquals(fields, history.first.toMap())) {
+      history[0] = item;
+      return;
+    }
+    final key = _historyKey(id, item.id);
+    final row = _historyRow(id, _historyOrder + 1, fields);
+    try {
+      // Await the backend write, including the final checkpoint. No delayed
+      // timer or full-box durability barrier on the playback hot path.
+      await box.put(key, row);
+    } catch (error, stack) {
+      await _invalidate(box);
+      try {
+        await _load();
+        if (mapEquals(_box!.get(key), row)) return;
+      } catch (_) {
+        // The queue will reopen before the next operation if necessary.
+      }
+      Error.throwWithStackTrace(error, stack);
+    }
+    _historyOrder++;
+    if (atFront) {
+      history[0] = item;
+    } else {
+      history.removeWhere((i) => i.id == item.id);
+      history.insert(0, item);
+    }
+  }
 
   Future<void> toggleFavorite(String id, PrivateItem item) => _run(() async {
     final old = _accounts[id];
@@ -432,6 +484,7 @@ class PrivateStore {
     _garbage = nextGarbage;
     _scrubbed = scrubbed ?? _scrubbed;
     _hasModernState = true;
+    _hasInlineHistory = false;
   }
 
   Future<void> _invalidate(Box<Map> box) async {
@@ -473,6 +526,21 @@ class PrivateStore {
       }
     }
     if (_box != null) await _collect();
+    final current = _box;
+    if (current != null && _retired.isNotEmpty) {
+      try {
+        await _deleteRetiredHistory(current, _retired);
+      } catch (_) {
+        // Retirement was already published. These rows are unreachable and
+        // the durable retired IDs will trigger another cleanup on next init.
+        await _invalidate(current);
+        try {
+          await _load();
+        } catch (_) {
+          // Retry on the next private operation.
+        }
+      }
+    }
   }
 
   // Only random, unreachable key names are journaled. If Keychain is locked
@@ -536,7 +604,6 @@ class _Account {
     'slot': slot,
     'slotVersion': legacy ? 1 : _slotVersion,
     'rootId': rootId,
-    'history': history.map((i) => i.toMap()).toList(),
     'favorites': favorites.map((i) => i.toMap()).toList(),
   };
   factory _Account.fromMap(Map m, {required bool legacy}) {

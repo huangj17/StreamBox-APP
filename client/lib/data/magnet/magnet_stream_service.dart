@@ -76,6 +76,16 @@ class MagnetStream {
   Map<String, String> get headers => {'authorization': endpoint.authorization};
 }
 
+/// 同一下载可能同时被本机播放、投屏和下一集的准备流程持有。
+class _TorrentUse {
+  final streams = Set<MagnetStream>.identity();
+  int preparing = 0;
+  int generation = 0;
+  RqbitClient? client;
+
+  bool get busy => preparing != 0 || streams.isNotEmpty;
+}
+
 /// 把索引给的一条资源变成可以播的流：启动引擎、取元数据、挑文件、只下载这一个
 /// 文件；播完暂停并按缓存上限淘汰；没有在播的 10 分钟后关掉引擎（不一直做种）。
 class MagnetStreamService {
@@ -91,13 +101,17 @@ class MagnetStreamService {
   final MagnetEngine engine;
   final MagnetCache cache;
 
-  /// 缓存上限（字节），每次放手时读（设置里随时会改）
+  /// 缓存上限（字节），淘汰时读（设置里随时会改）
   final int Function() cacheLimit;
   final Duration metadataTimeout;
   final Duration idleShutdown;
   final RqbitClient Function(RqbitEndpoint) _client;
 
-  final _active = <String, int>{};
+  final _uses = <String, _TorrentUse>{};
+  final _writes = <String, Future<void>>{};
+  Future<void> _maintenance = Future.value();
+  Timer? _eviction;
+  bool _disposed = false;
 
   /// 最近放手的种子：淘汰时也留着（刚看到一半，马上可能接着看）
   String? _lastReleased;
@@ -114,7 +128,22 @@ class MagnetStreamService {
   }
 
   /// 正在播放的种子
-  Set<String> get active => _active.keys.toSet();
+  Set<String> get active => {
+    for (final entry in _uses.entries)
+      if (entry.value.streams.isNotEmpty) entry.key,
+  };
+
+  // 对同一目录的写入、暂停、forget 和删除排队。prepare 先占位，再等已经发出的
+  // 操作结束；耗时的 stats、元数据请求和缓存扫描都不持有这个队列。
+  Future<void> _write(String hash, Future<void> Function() action) {
+    final previous = _writes[hash];
+    late final Future<void> next;
+    next = Future<void>.value(previous).then((_) => action()).whenComplete(() {
+      if (identical(_writes[hash], next)) _writes.remove(hash);
+    });
+    _writes[hash] = next;
+    return next;
+  }
 
   /// 磁力详情页打开时先把引擎启动起来：DHT 先连上，点播放时少等一步。
   /// 没有在播的照样 [idleShutdown] 后关掉；启动失败不管（播放时会再试、再报错）。
@@ -141,7 +170,7 @@ class MagnetStreamService {
     CancelToken? cancel,
     Future<Uint8List?> Function()? torrentFile,
   }) async {
-    final hash = source.infoHash;
+    final hash = source.infoHash.toLowerCase();
     final magnet = MagnetLink.sanitize(source.magnet, hash);
     if (magnet == null) {
       throw const MagnetPrepareException(
@@ -157,23 +186,20 @@ class MagnetStreamService {
     }
     // 链接本身不行时上面直接抛：空闲关引擎的计时不受影响
     _idle?.cancel();
-    // 又要播它了：别再去暂停它
+    final use = _uses.putIfAbsent(hash, _TorrentUse.new);
+    use.preparing++;
+    use.generation++;
     _strays.remove(hash)?.cancel();
-    onStage?.call(MagnetPrepareStage.engine);
-    final RqbitEndpoint ep;
     try {
-      ep = await engine.ensureStarted();
-    } on MagnetEngineException catch (e) {
-      _scheduleIdle();
-      throw MagnetPrepareException(MagnetPrepareFailure.engine, e.message);
-    } catch (_) {
-      _scheduleIdle();
-      rethrow;
-    }
-    final client = _clientFor(ep);
-    // 种子已经交给 rqbit 了：失败或取消时要让它停下来（别的地方正在播它时不动）
-    var added = false;
-    try {
+      onStage?.call(MagnetPrepareStage.engine);
+      final RqbitEndpoint ep;
+      try {
+        ep = await engine.ensureStarted();
+      } on MagnetEngineException catch (e) {
+        throw MagnetPrepareException(MagnetPrepareFailure.engine, e.message);
+      }
+      final client = _clientFor(ep);
+      await _writes[hash];
       _checkCancel(cancel);
       final folder = await cache.folderFor(hash);
       final local = await cache.torrentFile(hash);
@@ -185,7 +211,7 @@ class MagnetStreamService {
       RqbitTorrent? hinted;
       if (cached == null && hint != null) {
         // 索引已经知道是哪个文件：直接添加，只下这个文件
-        added = true;
+        use.client = client;
         try {
           hinted = await _add(
             client,
@@ -238,7 +264,7 @@ class MagnetStreamService {
           }
         }
         pick = _pick(listed.files, hint, season, episode);
-        added = true;
+        use.client = client;
         torrent = await _add(
           client,
           magnet: cached == null ? magnet : null,
@@ -266,18 +292,7 @@ class MagnetStreamService {
       await _quietly(() => client.start(hash));
       _checkCancel(cancel);
 
-      _active[hash] = (_active[hash] ?? 0) + 1;
-      unawaited(cache.touch(hash));
-      if (local == null || !identical(local, cached)) {
-        final resolved = cached;
-        unawaited(
-          _quietly(() async {
-            final bytes = resolved ?? await client.metadata(hash);
-            await cache.saveTorrentFile(hash, bytes);
-          }),
-        );
-      }
-      return MagnetStream(
+      final stream = MagnetStream(
         infoHash: hash,
         fileIndex: pick,
         filePath: file.path,
@@ -285,13 +300,27 @@ class MagnetStreamService {
         endpoint: ep,
         media: client.streamUri(hash, pick),
       );
-    } catch (_) {
-      if (added && !_active.containsKey(hash)) {
-        unawaited(_quietly(() => client.pause(hash)));
-        _pauseLater(client, hash);
+      use.streams.add(stream);
+      unawaited(_write(hash, () => cache.touch(hash)));
+      if (local == null || !identical(local, cached)) {
+        final resolved = cached;
+        unawaited(
+          _quietly(() async {
+            final bytes = resolved ?? await client.metadata(hash);
+            // 网络请求回来时，缓存可能已被清空，不能重新创建已删的目录。
+            if (identical(_uses[hash], use)) {
+              await _write(hash, () => cache.saveTorrentFile(hash, bytes));
+            }
+          }),
+        );
       }
-      _scheduleIdle();
-      rethrow;
+      return stream;
+    } finally {
+      use.preparing--;
+      if (!use.busy) {
+        // 最后一个准备请求失败或取消。即使它尚未 add，也可能接手了上一集的下载。
+        unawaited(_finish(hash, use, failed: true));
+      }
     }
   }
 
@@ -309,16 +338,20 @@ class MagnetStreamService {
     }
 
     timer = Timer.periodic(const Duration(seconds: 5), (_) async {
-      if (--left < 0 || !engine.running || _active.containsKey(hash)) {
+      if (--left < 0 || !engine.running || _uses.containsKey(hash)) {
         stop();
         return;
       }
       try {
         final present = (await client.list()).contains(hash);
         // 等回应时又开始播它了（计时已取消）：不动
-        if (!present || !timer.isActive || _active.containsKey(hash)) return;
+        if (!present || !timer.isActive || _uses.containsKey(hash)) return;
         stop();
-        await client.pause(hash);
+        await _write(hash, () async {
+          if (!_uses.containsKey(hash)) {
+            await _quietly(() => client.pause(hash));
+          }
+        });
       } catch (_) {}
     });
     _strays[hash] = timer;
@@ -425,67 +458,141 @@ class MagnetStreamService {
   Future<RqbitStats> stats(MagnetStream stream) =>
       _clientFor(stream.endpoint).stats(stream.infoHash);
 
-  /// 不播了：暂停下载，记下用过，按缓存上限淘汰；都不播了一段时间后关掉引擎
+  /// 放手只等这个种子的暂停和标记，目录扫描与淘汰交给后台合并处理。
   Future<void> release(MagnetStream stream) async {
     final hash = stream.infoHash;
-    final left = (_active[hash] ?? 1) - 1;
-    if (left > 0) {
-      _active[hash] = left;
-    } else {
-      _active.remove(hash);
+    final use = _uses[hash];
+    if (use == null || !use.streams.remove(stream)) return;
+    if (use.streams.isEmpty) {
       _lastReleased = hash;
-      int? downloaded;
-      if (engine.running) {
-        final client = _clientFor(stream.endpoint);
-        try {
-          // 还在校验时数字不准（偏小），不记
-          final st = await client.stats(hash);
-          if (!st.initializing) downloaded = st.progressBytes;
-        } catch (_) {}
-        await _quietly(() => client.pause(hash));
-      }
-      await cache.touch(hash, downloaded: downloaded);
+      if (!use.busy) await _finish(hash, use);
     }
-    await evict();
-    _scheduleIdle();
+    _scheduleEviction();
+  }
+
+  Future<void> _finish(
+    String hash,
+    _TorrentUse use, {
+    bool failed = false,
+  }) async {
+    final generation = use.generation;
+    bool current() =>
+        identical(_uses[hash], use) &&
+        use.generation == generation &&
+        !use.busy;
+    final client = use.client;
+    try {
+      if (client == null) return;
+      int? downloaded;
+      if (!failed && engine.running) {
+        try {
+          // progress_bytes 可能只覆盖当前所选集；整季要累加各文件已校验的部分。
+          final st = await client.stats(hash);
+          if (!st.initializing) {
+            final files = st.fileProgress.fold<int>(
+              0,
+              (sum, bytes) => sum + bytes,
+            );
+            downloaded = files > st.progressBytes ? files : st.progressBytes;
+          }
+        } catch (_) {}
+      }
+      if (!current()) return;
+      await _write(hash, () async {
+        if (!current()) return;
+        if (engine.running) await _quietly(() => client.pause(hash));
+        if (!failed && current()) {
+          await cache.touch(hash, downloaded: downloaded);
+        }
+      });
+      if (failed && current() && !_disposed) _pauseLater(client, hash);
+    } finally {
+      if (current()) {
+        _uses.remove(hash);
+        _scheduleIdle();
+      }
+    }
   }
 
   /// 没有在播的了：过一会儿关掉引擎（不一直做种）
   void _scheduleIdle() {
-    if (_active.isNotEmpty) return;
+    if (_disposed || _uses.isNotEmpty) return;
     _idle?.cancel();
     _idle = Timer(idleShutdown, () {
-      if (_active.isEmpty) unawaited(engine.shutdown());
+      if (_uses.isEmpty) unawaited(engine.shutdown());
     });
   }
 
-  /// 超过缓存上限时删掉最久没看的（正在播的不动）
-  Future<void> evict() async {
-    final over = await cache.overflow(
-      limitBytes: cacheLimit(),
-      keep: {..._active.keys, ?_lastReleased},
-    );
-    await _drop(over);
+  void _scheduleEviction() {
+    if (_disposed) return;
+    _eviction?.cancel();
+    _eviction = Timer(const Duration(milliseconds: 300), () {
+      unawaited(_quietly(evict));
+    });
   }
+
+  // 设置页的手动清理、调整上限和后台淘汰共享一条队列，避免重复删除旧快照。
+  Future<T> _maintain<T>(Future<T> Function() action) {
+    _eviction?.cancel();
+    final result = _maintenance.then((_) => action());
+    _maintenance = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  /// 超过缓存上限时删掉最久没看的（正在播的不动）
+  Future<void> evict() => _maintain(() async {
+    if (_disposed) return;
+    final limit = cacheLimit();
+    final over = await cache.overflow(
+      limitBytes: limit,
+      keep: {..._uses.keys, ?_lastReleased},
+    );
+    await _drop(over, limit: limit);
+  });
 
   Future<int> cacheSize() => cache.size();
 
-  /// 清空缓存；有资源在播时不清
+  /// 清空缓存；有资源在播或准备中时不清。
   Future<bool> clearCache() async {
-    if (_active.isNotEmpty) return false;
-    final all = await cache.entries();
-    await _drop([for (final e in all) e.infoHash]);
-    return true;
+    if (_uses.isNotEmpty) return false;
+    return _maintain(() async {
+      final all = await cache.entries();
+      if (_uses.isNotEmpty) return false;
+      return _drop(all.map((e) => e.infoHash));
+    });
   }
 
-  Future<void> _drop(List<String> hashes) async {
-    final client = _rq;
+  /// 传入上限时按 LRU 淘汰（保留最近放手的）；不传则是设置页的清空操作。
+  Future<bool> _drop(Iterable<String> hashes, {int? limit}) async {
+    var complete = true;
     for (final hash in hashes) {
-      if (engine.running && client != null) {
-        await _quietly(() => client.forget(hash));
+      bool protected() =>
+          _disposed ||
+          _uses.containsKey(hash) ||
+          (limit != null && (hash == _lastReleased || cacheLimit() != limit));
+      if (protected()) {
+        complete = false;
+        continue;
       }
-      await cache.remove(hash);
+      await _write(hash, () async {
+        final client = _rq;
+        if (!protected() && engine.running && client != null) {
+          try {
+            await client.forget(hash);
+          } catch (_) {
+            // 引擎可能还在写入这个目录。
+            complete = false;
+            return;
+          }
+        }
+        if (protected()) {
+          complete = false;
+          return;
+        }
+        await cache.remove(hash);
+      });
     }
+    return complete;
   }
 
   static Future<void> _quietly(Future<void> Function() f) async {
@@ -495,6 +602,8 @@ class MagnetStreamService {
   }
 
   void dispose() {
+    _disposed = true;
+    _eviction?.cancel();
     _idle?.cancel();
     for (final t in _strays.values) {
       t.cancel();

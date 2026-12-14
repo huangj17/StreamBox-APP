@@ -114,6 +114,28 @@ class FakeCms extends CmsApi {
   }) async => null;
 }
 
+class _CategoryRetryCms extends FakeCms {
+  _CategoryRetryCms(this.failingSite);
+
+  final Site failingSite;
+  final retry = Completer<void>();
+  final requests = <String>[];
+
+  @override
+  Future<List<Category>> fetchCategories(
+    Site site, {
+    CancelToken? cancelToken,
+  }) async {
+    requests.add(site.key);
+    if (site.key == failingSite.key) {
+      // 仓库在首次失败时会自动再试一次。
+      if (requests.length <= 2) throw TimeoutException('分类超时');
+      await retry.future;
+    }
+    return super.fetchCategories(site, cancelToken: cancelToken);
+  }
+}
+
 class FakeHistory extends HistoryStorage {
   FakeHistory([List<WatchHistory>? items]) : items = [...?items];
   final List<WatchHistory> items;
@@ -163,7 +185,7 @@ class FakeFavorites extends FavoriteStorage {
 
   @override
   bool isFavorited(String videoId, String siteKey) =>
-      map.containsKey('${videoId}_$siteKey');
+      map.containsKey(FavoriteItem.keyFor(videoId, siteKey));
 
   @override
   Future<void> clearAll() async => map.clear();
@@ -349,6 +371,39 @@ void main() {
     expect(focused(), 'lib-cat:');
     expect(cms.calls.first, 'a::1');
   });
+
+  for (final site in [siteA, siteB]) {
+    testWidgets('TV: ${site.name}分类失败仍能看全部，遥控器单独重试分类', (tester) async {
+      final cms = _CategoryRetryCms(site);
+      await pumpShell(
+        tester,
+        extra: {'site': site},
+        overrides: testOverrides(cms: cms, sites: [siteA, siteB]),
+      );
+      expect(find.text('分类加载失败，重试'), findsOneWidget);
+      expect(find.text('全部 1-0'), findsOneWidget);
+      expect(focused(), 'lib-cat:');
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expect(focused(), startsWith('lib-card-'));
+      await press(tester, LogicalKeyboardKey.arrowUp);
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expect(focused(), 'lib-cats-retry');
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await frames(tester);
+      expect(find.text('全部 1-0'), findsOneWidget);
+      expect(focused(), 'lib-cat:');
+      cms.retry.complete();
+      await settle(tester);
+      expect(cms.requests, [site.key, site.key, site.key]);
+      expect(cms.calls.where((call) => call == '${site.key}::1'), hasLength(1));
+      expect(find.text('分类加载失败，重试'), findsNothing);
+      expect(find.text('动作片'), findsOneWidget);
+      expect(focused(), 'lib-cat:');
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expect(focused(), 'lib-cat:1');
+      expect(find.text('动作片 1-0'), findsOneWidget);
+    });
+  }
 
   testWidgets('导航：左右键只在导航这一行里走，不会掉进下面的分类', (tester) async {
     final router = await pumpShell(tester);

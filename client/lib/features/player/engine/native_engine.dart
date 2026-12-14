@@ -20,7 +20,7 @@ import 'video_engine.dart';
 /// HLS 多码率：open 时并发拉取 master playlist 解析
 /// `#EXT-X-STREAM-INF` 得到画质列表（同时记录每个档位的 sub-playlist URL）。
 /// video_player 没有轨道选择 API，手动切画质通过 reopen sub-playlist URL
-/// 实现（保留播放位置 + 播放状态）。
+/// 实现（保留播放位置 + 播放状态）。依赖独立媒体组的 master 只走自动画质。
 ///
 /// 内嵌字幕：video_player 同样没有文本轨 API，由 [NativeSubtitles] 通过自己的
 /// 平台通道选轨、取字幕，[SubtitleCueView] 画在画面上。
@@ -121,6 +121,7 @@ class NativeEngine
     Map<String, String>? headers,
     Duration start = Duration.zero,
   }) async {
+    if (_disposed) return;
     url = target.require(url, headers: headers).toString();
     final generation = ++_openGeneration;
     _suspended = null;
@@ -157,7 +158,7 @@ class NativeEngine
   }) async {
     _openedUrl = url;
     _openedStart = resumePosition ?? Duration.zero;
-    await _disposeController(keepListeners: true);
+    await _disposeController();
     if (_disposed || generation != _openGeneration) return;
     _resetCachedState();
     _bufferingCtrl.add(true);
@@ -181,24 +182,13 @@ class NativeEngine
         },
       );
     } catch (e) {
-      if (!_disposed &&
-          generation == _openGeneration &&
-          identical(_controller, controller)) {
+      if (!_stale(controller, generation)) {
         _errorCtrl.add(target.errorMessage(e.toString()));
       }
       return;
     }
-    if (_disposed ||
-        generation != _openGeneration ||
-        !identical(_controller, controller)) {
-      controller.removeListener(_onControllerChanged);
-      try {
-        await controller.dispose();
-      } catch (error) {
-        debugPrint('释放过期播放器失败: $error');
-      }
-      return;
-    }
+    // 换片、挂起和销毁都由 _disposeController 统一接管旧播放器的释放。
+    if (_stale(controller, generation)) return;
 
     final d = controller.value.duration;
     if (d > Duration.zero) {
@@ -210,16 +200,20 @@ class NativeEngine
       try {
         await controller.seekTo(resumePosition);
       } catch (error) {
+        if (_stale(controller, generation)) return;
         debugPrint('恢复播放位置失败: $error');
       }
+      if (_stale(controller, generation)) return;
     }
 
     try {
       await controller.setPlaybackSpeed(_playbackRate);
+      if (_stale(controller, generation)) return;
       await controller.setVolume(_volume);
     } catch (error) {
       debugPrint('恢复播放器参数失败: $error');
     }
+    if (_stale(controller, generation)) return;
 
     _startPositionTimer();
     unawaited(_loadAudioTracks(controller, generation));
@@ -232,7 +226,7 @@ class NativeEngine
         await controller.play();
       }
     } catch (e) {
-      if (!_disposed && generation == _openGeneration) {
+      if (!_stale(controller, generation)) {
         _errorCtrl.add(target.errorMessage(e.toString()));
       }
     }
@@ -256,6 +250,7 @@ class NativeEngine
           wanted != null &&
           tracks.any((t) => t.id == wanted && !t.isSelected)) {
         await c.selectAudioTrack(wanted);
+        if (_stale(c, generation)) return;
         tracks = await c.getAudioTracks();
         if (_stale(c, generation)) return;
       }
@@ -367,7 +362,7 @@ class NativeEngine
     _errorDebounceTimer = null;
   }
 
-  Future<void> _disposeController({bool keepListeners = false}) async {
+  Future<void> _disposeController() async {
     _posTimer?.cancel();
     _posTimer = null;
     _errorDebounceTimer?.cancel();
@@ -406,7 +401,7 @@ class NativeEngine
         maxBytes: 2 * 1024 * 1024,
       );
       if (!text.contains('#EXT-X-STREAM-INF')) return;
-      final parsed = _parseMasterPlaylist(text, url);
+      final parsed = parseMasterPlaylist(text, url);
       if (_disposed || generation != _openGeneration) return;
       _qualityUrlById
         ..clear()
@@ -420,17 +415,25 @@ class NativeEngine
   }
 
   /// 解析 master playlist：`#EXT-X-STREAM-INF: ...` 下一行为 sub-playlist URL
-  ({List<VideoQuality> qualities, Map<String, String> urls})
-  _parseMasterPlaylist(String text, String masterUrl) {
+  @visibleForTesting
+  static ({List<VideoQuality> qualities, Map<String, String> urls})
+  parseMasterPlaylist(String text, String masterUrl) {
     final resolutionRe = RegExp(r'RESOLUTION=(\d+)x(\d+)');
     final bandwidthRe = RegExp(r'BANDWIDTH=(\d+)');
     final lines = text.split(RegExp(r'\r?\n'));
     final list = <VideoQuality>[];
     final urls = <String, String>{};
 
+    // 直接打开子列表会丢掉 master 声明的音轨和字幕。媒体组也可能写在变体之后。
+    final groupReference = RegExp(r'[:,]\s*(?:AUDIO|SUBTITLES|VIDEO)\s*=');
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i].trim();
-      if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+      final isVariant = line.startsWith('#EXT-X-STREAM-INF:');
+      if (line.startsWith('#EXT-X-MEDIA:') ||
+          (isVariant && groupReference.hasMatch(line))) {
+        return (qualities: const [], urls: const {});
+      }
+      if (!isVariant) continue;
       // URL 一般在下一非空非注释行
       String? subUrl;
       for (var j = i + 1; j < lines.length; j++) {
@@ -476,7 +479,7 @@ class NativeEngine
     return (qualities: dedup, urls: urls);
   }
 
-  String _resolveUrl(String base, String relative) {
+  static String _resolveUrl(String base, String relative) {
     if (relative.startsWith('http://') || relative.startsWith('https://')) {
       return relative;
     }
@@ -501,10 +504,9 @@ class NativeEngine
         : _openedStart;
     _suspended = (url: _openedUrl, position: position);
     _desiredPlaying = false;
-    // 还在打开的那次作废（打开完会发现过期，自己释放）
-    _openGeneration++;
-    await _disposeController(keepListeners: true);
-    if (_disposed) return;
+    final generation = ++_openGeneration;
+    await _disposeController();
+    if (_disposed || generation != _openGeneration) return;
     _resetCachedState();
     _lastPlaying = false;
     _lastBuffering = false;
@@ -512,10 +514,10 @@ class NativeEngine
     _bufferingCtrl.add(false);
   }
 
-  /// 放掉过：从记下的位置重新打开并播放。返回 false 表示没放掉过。
-  Future<bool> _resumeSuspended() async {
+  /// 放掉过：从记下的位置重新打开并播放。
+  Future<void> _resumeSuspended() async {
     final s = _suspended;
-    if (s == null || _disposed) return false;
+    if (s == null || _disposed) return;
     _suspended = null;
     _desiredPlaying = true;
     await _openUrl(
@@ -524,12 +526,11 @@ class NativeEngine
       headers: _masterHeaders,
       resumePosition: s.position,
     );
-    return true;
   }
 
   @override
   Future<void> play() async {
-    if (await _resumeSuspended()) return;
+    if (_suspended != null) return _resumeSuspended();
     _desiredPlaying = true;
     await _controller?.play();
   }
@@ -542,7 +543,7 @@ class NativeEngine
 
   @override
   Future<void> playOrPause() async {
-    if (await _resumeSuspended()) return;
+    if (_suspended != null) return _resumeSuspended();
     final c = _controller;
     if (c == null) return;
     if (c.value.isPlaying) {
@@ -588,9 +589,11 @@ class NativeEngine
   Future<void> setAudioTrack(AudioChoice a) async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return;
+    final generation = _openGeneration;
     _audioId = a.id;
     await c.selectAudioTrack(a.id);
-    await _loadAudioTracks(c, _openGeneration, restore: false);
+    if (_stale(c, generation)) return;
+    await _loadAudioTracks(c, generation, restore: false);
   }
 
   @override
@@ -604,13 +607,13 @@ class NativeEngine
 
   @override
   Future<void> setQuality(VideoQuality q) async {
-    if (!target.probesQualities || q.id == _currentQuality.id) return;
+    if (_disposed || !target.probesQualities || q.id == _currentQuality.id) {
+      return;
+    }
     // 保存当前位置 + 播放状态
     final pos = _controller?.value.position ?? Duration.zero;
-    final targetUrl = q.isAuto
-        ? _masterUrl
-        : (_qualityUrlById[q.id] ?? _masterUrl);
-    if (targetUrl.isEmpty) return;
+    final targetUrl = q.isAuto ? _masterUrl : _qualityUrlById[q.id];
+    if (targetUrl == null || targetUrl.isEmpty) return;
 
     _currentQuality = q;
     _currentQualityCtrl.add(q);
@@ -664,6 +667,7 @@ class NativeEngine
 
   @override
   Future<void> dispose() async {
+    if (_disposed) return;
     _disposed = true;
     _openGeneration++;
     await _disposeController();

@@ -2,10 +2,26 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/cast/dlna_controller.dart';
+import 'package:streambox/data/cast/dlna_xml.dart';
 import 'package:streambox/features/cast/cast_queue.dart';
 import 'package:streambox/features/cast/cast_session.dart';
 
 import 'support/fake_cast.dart';
+
+class _DelayedTv extends FakeTv {
+  final sent = Completer<void>();
+  final reject = Completer<void>();
+
+  @override
+  Future<void> setUri(String url, String metadata) async {
+    if (!sent.isCompleted) {
+      sent.complete();
+      await reject.future;
+      throw UpnpError.transitionNotAvailable;
+    }
+    await super.setUri(url, metadata);
+  }
+}
 
 class _Queue extends CastQueue {
   final log = <String>[];
@@ -60,6 +76,7 @@ void main() {
     Duration start = Duration.zero,
     bool autoNext = true,
     Duration reportInterval = const Duration(seconds: 10),
+    Duration startupTimeout = const Duration(seconds: 30),
   }) => CastSession(
     queue: queue,
     control: tv,
@@ -69,6 +86,7 @@ void main() {
     hostFor: (_) async => '192.168.1.5',
     pollInterval: const Duration(milliseconds: 10),
     reportInterval: reportInterval,
+    startupTimeout: startupTimeout,
   );
 
   setUp(() {
@@ -101,6 +119,50 @@ void main() {
     await s.end();
     s.dispose();
   });
+
+  test('连按换集：过期的换片失败不能发送 Stop 或重试旧地址', () async {
+    final delayed = _DelayedTv();
+    tv = delayed;
+    final s = session();
+    final first = s.load(0);
+    await delayed.sent.future;
+    final second = s.next();
+    delayed.reject.complete();
+    await Future.wait([first, second]);
+    expect(tv.calls, ['setUri http://192.168.1.5:9000/1.mp4', 'play']);
+    expect(queue.released, [0]);
+    await s.end();
+    s.dispose();
+  });
+
+  for (final status in [
+    CastTransport.stopped,
+    CastTransport.noMedia,
+    CastTransport.transitioning,
+    CastTransport.unknown,
+  ]) {
+    testWidgets('起播一直为 $status：限时释放，重试成功后不再超时', (tester) async {
+      const timeout = Duration(seconds: 1);
+      final s = session(startupTimeout: timeout);
+      await s.load(0);
+      tv.state = status;
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(s.phase, CastPhase.loading);
+      await tester.pump(timeout);
+      expect(s.phase, CastPhase.failed);
+      expect(s.error, contains('重试'));
+      expect(queue.released, [0]);
+      expect(queue.log, isEmpty);
+      await s.playPause();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(s.phase, CastPhase.playing);
+      await tester.pump(timeout);
+      expect(s.phase, CastPhase.playing);
+      await s.end();
+      expect(queue.released, [0, 0]);
+      s.dispose();
+    });
+  }
 
   test('停在片尾算放完：写进度、释放这一集、自动投下一集', () async {
     final s = session();
@@ -150,6 +212,42 @@ void main() {
     tv.uri = 'http://192.168.1.9/other.mp4';
     await _until(() => s.phase == CastPhase.stopped);
     expect(s.notice, '电视在放别的内容');
+    await s.changeVolume(5);
+    await s.end();
+    expect(tv.calls, isNot(contains('stop')));
+    expect(tv.calls.where((c) => c.startsWith('volume ')), isEmpty);
+    expect(queue.released, [0]);
+    expect(queue.log, ['finish 0 30']);
+    s.dispose();
+  });
+
+  testWidgets('起播前发现其他地址，退出只释放本机中转', (tester) async {
+    final s = session();
+    await s.load(0);
+    tv.uri = 'http://192.168.1.9/other.mp4';
+    await tester.pump(const Duration(milliseconds: 50));
+    await s.end();
+    expect(tv.calls, isNot(contains('stop')));
+    expect(queue.log, isEmpty);
+    expect(queue.released, [0]);
+    s.dispose();
+  });
+
+  testWidgets('换集初期电视仍回报旧地址：不跳转、不写错进度', (tester) async {
+    final s = session(reportInterval: Duration.zero);
+    await s.load(1, start: const Duration(minutes: 5));
+    final current = tv.uri;
+    tv
+      ..uri = 'http://192.168.1.5:9000/0.mp4'
+      ..dur = const Duration(minutes: 20);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(s.phase, CastPhase.loading);
+    expect(queue.log, isEmpty);
+    expect(tv.calls, isNot(contains('seek 300')));
+    tv.uri = current;
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(s.phase, CastPhase.playing);
+    expect(tv.calls, contains('seek 300'));
     await s.end();
     s.dispose();
   });

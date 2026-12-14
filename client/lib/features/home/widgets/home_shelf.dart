@@ -22,7 +22,8 @@ class HomeEntry {
   final VideoItem video;
   final WatchHistory? history;
 
-  String get key => '${video.id}_${video.siteKey}';
+  String get key => WatchHistory.keyFor(video.id, video.siteKey);
+  String get debugLabel => 'home-card-${video.id}_${video.siteKey}';
 }
 
 /// 内容行的尺寸（原型 `.shelf`：标题 27/700，标题下 20，行底 46）
@@ -217,7 +218,7 @@ class HomeShelf extends StatelessWidget {
         padding: EdgeInsets.only(left: gap),
         child: Builder(builder: (ctx) => _card(ctx, e)),
       );
-      if (!collapsing.contains(e.key)) return card;
+      if (collapsing.isEmpty || !collapsing.contains(e.key)) return card;
       return _Collapse(
         key: ValueKey('collapse-${e.key}'),
         onEnd: () => onCollapsed?.call(e.key),
@@ -280,7 +281,7 @@ class HomeShelf extends StatelessWidget {
         showTitle: false,
         progress: h == null || h.durationMs <= 0 ? null : h.progress,
         progressLabel: h == null ? null : progressLabel(h),
-        debugLabel: 'home-card-${e.key}',
+        debugLabel: e.debugLabel,
         onPressed: open,
         onPlay: play,
         onMenu: menu,
@@ -300,7 +301,7 @@ class HomeShelf extends StatelessWidget {
       width: cardSize.width,
       height: cardSize.height,
       titleSize: compact ? 22 : 24,
-      debugLabel: 'home-card-${e.key}',
+      debugLabel: e.debugLabel,
       onPressed: open,
       onPlay: play,
       onMenu: menu,

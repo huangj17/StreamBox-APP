@@ -3,12 +3,101 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/local/source_storage.dart';
+import 'package:streambox/data/models/site.dart';
+import 'package:streambox/data/models/source_config.dart';
 import 'package:streambox/data/models/source_health.dart';
+import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/sources/source_health_checker.dart';
+import 'package:streambox/data/sources/source_parser.dart';
+import 'package:streambox/features/source/providers/source_library_provider.dart';
 import 'package:streambox/features/source/providers/source_provider.dart';
 
 void main() {
+  test('片源库只向健康任务传递真实 CMS；同 API 更新请求头后清除旧结果并单独重检', () async {
+    final checker = _ControlledChecker();
+    final library = _Library();
+    final container = ProviderContainer(
+      overrides: [
+        activePrivateConnectionProvider.overrideWithValue(null),
+        sourceLibraryProvider.overrideWith((_) => library),
+        sourceHealthCheckerProvider.overrideWithValue(checker),
+      ],
+    );
+    addTearDown(container.dispose);
+    const url = 'https://cms.example/custom';
+    final other = Site.fromUrl('https://other.example/vod');
+    void update(Map<String, String> headers) {
+      library.replace([
+        Site.fromJson({'key': 'cms', 'api': url, 'header': headers}),
+        other,
+        Site.fromJson({'api': 'csp_Jianpian'}),
+        Site.fromJson({'api': 'https://invalid.example/script.js'}),
+      ]);
+    }
+
+    update({'Referer': 'a', 'User-Agent': 'test'});
+    final notifier = container.read(sourceHealthProvider.notifier);
+    final initial = notifier.refreshAll();
+    expect(checker.calls.map((call) => call.url), [url, other.api]);
+    expect(checker.calls.first.site, same(library.state.siteFor(url)));
+    await checker.finishAll();
+    await initial;
+    final previous = notifier.state[url];
+    final unchanged = notifier.state[other.api];
+
+    update({'User-Agent': 'test', 'Referer': 'a'});
+    await container.pump();
+    expect(notifier.state[url], same(previous));
+    expect(checker.calls, hasLength(2));
+
+    update({'Referer': 'b', 'User-Agent': 'test'});
+    await container.pump();
+    expect(notifier.state[url]!.status, SourceHealthStatus.checking);
+    expect(notifier.state[url]!.checkedAt, isNull);
+    expect(notifier.state[other.api], same(unchanged));
+    expect(checker.calls, hasLength(3));
+    expect(checker.calls.last.site!.headers['Referer'], 'b');
+    await checker.finishAll();
+    expect(notifier.state[url]!.status, SourceHealthStatus.available);
+  });
+
+  test('请求头更新取消在途与排队任务，迟到旧结果不覆盖新检测', () async {
+    final checker = _ControlledChecker();
+    final notifier = SourceHealthNotifier(checker, maxConcurrentChecks: 1);
+    addTearDown(notifier.dispose);
+    List<Site> sites(String value) => [
+      for (final host in ['a', 'b'])
+        Site.fromJson({
+          'api': 'https://$host.example/vod',
+          'header': {'Referer': value},
+        }),
+    ];
+    notifier.setSites(sites('old'));
+    final old = notifier.refreshAll();
+    final first = checker.calls.single;
+    notifier.setSites(sites('old'));
+    expect(first.token!.isCancelled, isFalse);
+    final latest = sites('new');
+    notifier.setSites(latest);
+    expect(first.token!.isCancelled, isTrue);
+    await old;
+    await _flush();
+    expect(checker.calls, hasLength(2));
+    expect(checker.calls.last.site, same(latest.first));
+    final joined = notifier.refreshUrls([first.url]);
+    first.result.complete(SourceHealth.unavailable(message: '旧结果'));
+    await _flush();
+    expect(notifier.state[first.url]!.status, SourceHealthStatus.checking);
+    await checker.finishAll();
+    await joined;
+    expect(checker.calls, hasLength(3));
+    expect(checker.calls.last.site, same(latest.last));
+    expect(notifier.state[first.url]!.status, SourceHealthStatus.available);
+  });
+
   for (final target in ['cms', 'config', 'media']) {
     test('总超时会取消实际 $target 请求，不只结束界面等待', () async {
       final adapter = _CancellationAdapter(media: target == 'media');
@@ -166,11 +255,28 @@ void main() {
 
 Future<void> _flush() => Future<void>.delayed(Duration.zero);
 
+class _Library extends SourceLibraryNotifier {
+  _Library() : super(SourceStorage(), SourceParser(Dio()));
+
+  void replace(List<Site> sites) {
+    const url = 'https://config.example/box.json';
+    state = SourceLibrary(
+      groups: {
+        url: SourceGroup(
+          url: url,
+          config: SourceConfig(sites: sites),
+        ),
+      },
+    );
+  }
+}
+
 class _PendingCheck {
   final String url;
   final CancelToken? token;
+  final Site? site;
   final result = Completer<SourceHealth>();
-  _PendingCheck(this.url, this.token);
+  _PendingCheck(this.url, this.token, {this.site});
 }
 
 class _ControlledChecker extends SourceHealthChecker {
@@ -189,6 +295,13 @@ class _ControlledChecker extends SourceHealthChecker {
   Future<SourceHealth> checkCms(String sourceUrl, {CancelToken? cancelToken}) {
     cmsChecks++;
     return check(sourceUrl, cancelToken: cancelToken);
+  }
+
+  @override
+  Future<SourceHealth> checkCmsSite(Site site, {CancelToken? cancelToken}) {
+    final call = _PendingCheck(site.api, cancelToken, site: site);
+    calls.add(call);
+    return call.result.future;
   }
 
   Future<void> finishAll() async {

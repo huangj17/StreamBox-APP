@@ -40,10 +40,8 @@ Future<void> openTitle(BuildContext context, WidgetRef ref, VideoItem video) {
     siteKey: video.siteKey,
     videoId: video.id,
     title: video.title,
+    // 卡片里的历史下标可能已过期。详情加载后用最新记录的集名重新定位。
     listing: video,
-    initialGroupIndex: video.historyGroupIndex,
-    initialEpisodeIndex: video.historyEpisodeIndex,
-    initialPositionMs: video.historyPositionMs,
   );
 }
 
@@ -203,7 +201,7 @@ Future<bool> toggleFavorite(WidgetRef ref, VideoItem video) async {
       ),
     );
   } else {
-    await storage.remove('${video.id}_${video.siteKey}');
+    await storage.remove(FavoriteItem.keyFor(video.id, video.siteKey));
   }
   ref.invalidate(favoritesProvider);
   SbToast.show(
@@ -216,7 +214,9 @@ Future<bool> toggleFavorite(WidgetRef ref, VideoItem video) async {
 
 /// 从继续观看中移除（播放记录一起删除）
 Future<void> dropProgress(WidgetRef ref, VideoItem video) async {
-  await ref.read(historyStorageProvider).delete('${video.id}_${video.siteKey}');
+  await ref
+      .read(historyStorageProvider)
+      .delete(WatchHistory.keyFor(video.id, video.siteKey));
   ref.invalidate(watchHistoryProvider);
   SbToast.show(
     '已从继续观看中移除',

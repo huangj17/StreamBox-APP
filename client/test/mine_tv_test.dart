@@ -1,6 +1,8 @@
 // 「我的」v3：遥控器操作（继续观看 / 收藏 / 播放记录、移除后的焦点、空状态）
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:streambox/data/models/favorite_item.dart';
+import 'package:streambox/data/models/watch_history.dart';
 import 'package:streambox/features/mine/mine_screen.dart';
 import 'package:streambox/ui/overlays.dart';
 
@@ -17,6 +19,9 @@ import 'library_tv_test.dart'
         topLocation;
 
 String? toast() => SbToast.current.value?.message;
+
+String contFocus(String id) => 'mine-cont:${WatchHistory.keyFor(id, 'a')}';
+String favFocus(String id) => 'mine-fav:${FavoriteItem.keyFor(id, 'a')}';
 
 /// 快捷菜单里往下走到 [title] 再按 OK
 Future<void> pickMenu(WidgetTester tester, String debugLabel) async {
@@ -56,9 +61,9 @@ void main() {
     expect(find.text('4 条'), findsOneWidget);
     expect(find.text('第6集  剩 27 分钟'), findsOneWidget);
 
-    expect(focused(), 'mine-cont:1_a');
+    expect(focused(), contFocus('1'));
     await press(tester, LogicalKeyboardKey.arrowRight);
-    expect(focused(), 'mine-cont:2_a');
+    expect(focused(), contFocus('2'));
     await press(tester, LogicalKeyboardKey.arrowDown);
     expect(focused(), startsWith('mine-fav:'));
     await press(tester, LogicalKeyboardKey.arrowDown);
@@ -74,7 +79,7 @@ void main() {
       initial: '/mine',
       overrides: testOverrides(history: history, favorites: threeFavorites()),
     );
-    expect(focused(), 'mine-cont:1_a');
+    expect(focused(), contFocus('1'));
 
     await press(tester, LogicalKeyboardKey.contextMenu);
     expect(find.text('从继续观看中移除'), findsOneWidget);
@@ -82,17 +87,17 @@ void main() {
 
     expect(toast(), '已从继续观看中移除');
     expect(history.items.map((h) => h.videoId), isNot(contains('1')));
-    expect(focused(), 'mine-cont:2_a');
+    expect(focused(), contFocus('2'));
     expect(find.text('第6集  剩 27 分钟'), findsNothing);
     expect(find.text('2 部'), findsOneWidget);
     expect(find.text('3 条'), findsOneWidget);
 
     // 移除最后一张：焦点回到前一张
     await press(tester, LogicalKeyboardKey.arrowRight);
-    expect(focused(), 'mine-cont:3_a');
+    expect(focused(), contFocus('3'));
     await press(tester, LogicalKeyboardKey.contextMenu);
     await pickMenu(tester, 'menu-drop');
-    expect(focused(), 'mine-cont:2_a');
+    expect(focused(), contFocus('2'));
     expect(find.text('1 部'), findsOneWidget);
   });
 
@@ -105,16 +110,16 @@ void main() {
     );
     await press(tester, LogicalKeyboardKey.arrowDown);
     // 收藏按时间倒序：f2 在最前
-    expect(focused(), 'mine-fav:f2_a');
+    expect(focused(), favFocus('f2'));
 
     await press(tester, LogicalKeyboardKey.contextMenu);
     expect(find.text('取消收藏'), findsOneWidget);
     await pickMenu(tester, 'menu-fav');
 
     expect(toast(), '已从收藏移除');
-    expect(favorites.map.keys, isNot(contains('f2_a')));
+    expect(favorites.isFavorited('f2', 'a'), isFalse);
     expect(find.text('收藏的片子 2'), findsNothing);
-    expect(focused(), 'mine-fav:f1_a');
+    expect(focused(), favFocus('f1'));
   });
 
   testWidgets('播放记录：移除一行后焦点留在播放记录里', (tester) async {
@@ -126,12 +131,13 @@ void main() {
     );
     await press(tester, LogicalKeyboardKey.arrowDown);
     await press(tester, LogicalKeyboardKey.arrowDown);
-    expect(focused(), 'mine-hist:1_a');
+    final first = 'mine-hist:${WatchHistory.keyFor('1', 'a')}';
+    expect(focused(), first);
     await press(tester, LogicalKeyboardKey.contextMenu);
     await pickMenu(tester, 'menu-drop');
     expect(history.items, hasLength(3));
     expect(focused(), startsWith('mine-hist:'));
-    expect(focused(), isNot('mine-hist:1_a'));
+    expect(focused(), isNot(first));
     expect(find.text('3 条'), findsOneWidget);
   });
 

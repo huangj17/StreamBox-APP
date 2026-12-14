@@ -78,6 +78,7 @@ void main() {
     bool mobile = false,
     double textScale = 1,
     bool reduceMotion = false,
+    bool useRealSearch = false,
     List<Override> overrides = const [],
   }) async {
     // 离开搜索页时 searchProvider 会释放，回来时重新创建：每次给一个新的
@@ -172,7 +173,8 @@ void main() {
           phoneInputStarterProvider.overrideWithValue(
             (kind) async => phone = FakePhoneSession(kind),
           ),
-          searchProvider.overrideWith(() => search = _Search(queries)),
+          if (!useRealSearch)
+            searchProvider.overrideWith(() => search = _Search(queries)),
           searchHistoryStorageProvider.overrideWithValue(history),
           sitesProvider.overrideWith((ref) => [_site]),
           latestUpdatesProvider.overrideWith(
@@ -185,6 +187,56 @@ void main() {
     await settle(tester);
     await settle(tester);
   }
+
+  testWidgets('TV: 后台重排保留结果焦点，换站重搜时可从关键词继续操作', (tester) async {
+    final other = _site.copyWith(key: 'other');
+    final sites = StateProvider<List<Site>>((_) => [_site, other]);
+    final api = _UpdatingCms();
+    await pumpSearch(
+      tester,
+      initialKeyword: '测试影片',
+      useRealSearch: true,
+      overrides: [
+        searchSitesProvider.overrideWith((ref) => ref.watch(sites)),
+        cmsApiProvider.overrideWithValue(api),
+      ],
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(SearchScreen)),
+      listen: false,
+    );
+    final update = container.read(sites.notifier);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    final card = FocusManager.instance.primaryFocus;
+    expect(focus(), 'search-video-source-0');
+    update.state = [other, _site];
+    await settle(tester);
+    expect(FocusManager.instance.primaryFocus, same(card));
+    expect(api.calls, 2);
+    expect(find.text('没有可以搜索的站点'), findsNothing);
+
+    api.gate = Completer<void>();
+    update.state = [other];
+    await settle(tester);
+    expect(api.calls, 3);
+    expect(find.text('没有可以搜索的站点'), findsNothing);
+    expect(focus(), 'search-kw');
+    api.gate!.complete();
+    await settle(tester);
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'search-video-other-0');
+    update.state = [];
+    await settle(tester);
+    expect(find.text('没有可以搜索的站点'), findsOneWidget);
+    expect(focus(), 'search-kw');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'search-state-action');
+    update.state = [_site];
+    await settle(tester);
+    expect(find.text('没有可以搜索的站点'), findsNothing);
+    expect(focus(), 'search-kw');
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('TV: 聚合卡片推荐变化保留焦点，打开和返回聚合详情恢复原卡片', (tester) async {
     await pumpSearch(tester, initialKeyword: '测试影片');
@@ -1143,6 +1195,27 @@ void expectFocusVisible(WidgetTester tester) {
   final rect = focusRect();
   expect(rect.top, greaterThanOrEqualTo(0));
   expect(rect.bottom, lessThanOrEqualTo(tester.view.physicalSize.height));
+}
+
+class _UpdatingCms extends CmsApi {
+  _UpdatingCms() : super(Dio());
+  int calls = 0;
+  Completer<void>? gate;
+
+  @override
+  Future<VideoListResult> search({
+    required Site site,
+    required String keyword,
+    CancelToken? cancelToken,
+  }) async {
+    calls++;
+    await gate?.future;
+    return VideoListResult(
+      items: videos(1, site: site.key),
+      total: 1,
+      pageCount: 1,
+    );
+  }
 }
 
 class _Search extends SearchNotifier {

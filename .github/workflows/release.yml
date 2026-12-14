@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 defaults:
   run:
     working-directory: client
@@ -52,7 +56,8 @@ jobs:
               gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$NOTES"
             fi
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" "${CREATE_FLAGS[@]}"
+            # 客户端始终从 latest 读取清单，构建期间不能暴露一个空的正式版本。
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" "${CREATE_FLAGS[@]}"
           fi
 
   android:
@@ -213,10 +218,56 @@ jobs:
           gh release upload "$TAG" update.json --clobber
           echo 'apk_uploaded=true' >> "$GITHUB_OUTPUT"
 
+  publish:
+    name: Verify assets and publish
+    needs: [android, macos, windows]
+    # 手动补包时两个桌面 job 均跳过，不要因此跳过已发布版本的镜像同步。
+    if: >-
+      !cancelled() && needs.android.result == 'success' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (needs.macos.result == 'success' && needs.windows.result == 'success'))
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.finalize.outputs.published }}
+    steps:
+      - id: finalize
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          APK_UPLOADED: ${{ needs.android.outputs.apk_uploaded }}
+        run: |
+          set -euo pipefail
+          release="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)"
+          if [[ "$(jq -r '.isDraft' <<< "$release")" == true ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              echo "::notice::APK uploaded to a draft. Manual rebuilds never publish drafts."
+              exit 0
+            fi
+            required=("StreamBox-$TAG-macos.zip" "StreamBox-$TAG-windows.zip")
+            flags=(--draft=false)
+            if [[ "$APK_UPLOADED" == true ]]; then
+              required+=("StreamBox-$TAG-android.apk" "update.json")
+            else
+              # 缺少 Android 签名时仍可下载桌面包，但不要替换上个版本的更新清单。
+              flags+=(--latest=false)
+            fi
+            for asset in "${required[@]}"; do
+              if ! jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .size > 0 and .state == "uploaded")' <<< "$release" >/dev/null; then
+                echo "::error::Missing or incomplete asset: $asset"
+                exit 1
+              fi
+            done
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}"
+          fi
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
   gitee:
     name: Gitee code and APK
-    needs: android
-    if: needs.android.outputs.apk_uploaded == 'true'
+    needs: [android, publish]
+    if: >-
+      !cancelled() && needs.android.outputs.apk_uploaded == 'true' &&
+      needs.publish.outputs.published == 'true'
     uses: ./.github/workflows/gitee-sync.yml
     with:
       tag: ${{ inputs.tag || github.ref_name }}

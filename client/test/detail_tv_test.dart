@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
+import 'package:streambox/core/router/app_router.dart';
 import 'package:streambox/core/theme/app_theme.dart';
 import 'package:streambox/data/local/favorite_storage.dart';
 import 'package:streambox/data/local/history_storage.dart';
@@ -21,6 +22,7 @@ import 'package:streambox/features/detail/providers/detail_provider.dart';
 import 'package:streambox/features/detail/providers/similar_provider.dart';
 import 'package:streambox/features/detail/widgets/detail_widgets.dart';
 import 'package:streambox/features/home/providers/categories_provider.dart';
+import 'package:streambox/features/shared/title_actions.dart';
 import 'package:streambox/features/shared/title_page.dart';
 import 'package:streambox/ui/controls.dart';
 import 'package:streambox/ui/glass.dart';
@@ -70,7 +72,7 @@ class FakeFavorites extends FavoriteStorage {
   final keys = <String>{};
   @override
   bool isFavorited(String videoId, String siteKey) =>
-      keys.contains('${videoId}_$siteKey');
+      keys.contains(FavoriteItem.keyFor(videoId, siteKey));
   @override
   Future<void> add(FavoriteItem item) async => keys.add(item.storageKey);
   @override
@@ -111,25 +113,48 @@ Future<DetailPage> pumpPage(
   WidgetTester tester, {
   CmsVideoDetail? vod,
   List<WatchHistory> history = const [],
+  VideoItem? menuCard,
+  PlaybackResume? initial,
   List<VideoItem> similar = const [],
   List<Override> extra = const [],
 }) async {
   useTvScreen(tester);
   late final DetailPage page;
+  final production = menuCard == null ? null : buildAppRouter();
+  if (production != null) addTearDown(production.dispose);
   final router = GoRouter(
-    initialLocation: '/detail',
+    initialLocation: menuCard == null ? '/detail' : '/',
     routes: [
       GoRoute(
         path: '/',
-        builder: (_, _) => const Scaffold(body: Text('首页')),
+        builder: (_, _) => menuCard == null
+            ? const Scaffold(body: Text('首页'))
+            : Consumer(
+                builder: (context, ref, _) => SbButton(
+                  label: '继续观看菜单',
+                  autofocus: true,
+                  onPressed: () => showTitleMenu(context, ref, menuCard),
+                ),
+              ),
         routes: [
-          GoRoute(
-            path: 'detail',
-            builder: (_, _) =>
-                DetailScreen(site: site, videoId: 'v1', preloadedDetail: vod),
-          ),
+          if (menuCard == null)
+            GoRoute(
+              path: 'detail',
+              builder: (_, _) => DetailScreen(
+                site: site,
+                videoId: 'v1',
+                preloadedDetail: vod,
+                initialGroupIndex: initial?.groupIndex,
+                initialEpisodeIndex: initial?.episodeIndex,
+                initialPositionMs: initial?.positionMs,
+              ),
+            ),
         ],
       ),
+      if (production != null)
+        production.configuration.routes.whereType<GoRoute>().singleWhere(
+          (r) => r.path == '/detail',
+        ),
       GoRoute(
         path: '/player',
         builder: (_, state) {
@@ -148,6 +173,8 @@ Future<DetailPage> pumpPage(
         favoriteStorageProvider.overrideWithValue(page.favorites),
         historyStorageProvider.overrideWithValue(_History(history)),
         sitesProvider.overrideWith((ref) => [site]),
+        if (menuCard != null)
+          videoDetailProvider.overrideWith((ref, _) async => vod),
         similarTitlesProvider.overrideWith((ref, _) async => similar),
         ...extra,
       ],
@@ -184,6 +211,53 @@ List<VideoItem> titles(int n) => [
 ];
 
 void main() {
+  for (final found in [true, false]) {
+    testWidgets('继续观看菜单查看详情：${found ? '按集名找到新下标' : '缺集时不套用旧下标和时间'}', (
+      tester,
+    ) async {
+      final h = watched(found ? 'EP005' : '第99集', 1, 123000);
+      final page = await pumpPage(
+        tester,
+        vod: series(count: 6),
+        history: [h],
+        menuCard: VideoItem.fromHistory(h),
+      );
+      await key(tester, LogicalKeyboardKey.select);
+      expect(focus(), 'menu-play');
+      await key(tester, LogicalKeyboardKey.arrowDown);
+      expect(focus(), 'menu-info');
+      await key(tester, LogicalKeyboardKey.select);
+      await settle(tester);
+      expect(focus(), 'detail-play');
+      expect(find.text('从头播放'), found ? findsOneWidget : findsNothing);
+      await key(tester, LogicalKeyboardKey.select);
+      expect(page.played!['initialEpisodeIndex'], found ? 4 : 0);
+      expect(page.played!['initialPositionMs'], found ? 123000 : 0);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 2)); // 详情页 DNS 预热超时
+    });
+  }
+
+  testWidgets('显式换源定位失效时回到首个可播集，不继承旧时间或目标站历史', (tester) async {
+    final page = await pumpPage(
+      tester,
+      vod: series(count: 6),
+      history: [watched('第05集', 4, 60000)],
+      initial: const PlaybackResume(
+        groupIndex: 0,
+        episodeIndex: 9,
+        episodeName: '第10集',
+        positionMs: 123000,
+      ),
+    );
+    expect(find.text('从头播放'), findsNothing);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(page.played!['initialEpisodeIndex'], 0);
+    expect(page.played!['initialPositionMs'], 0);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
   testWidgets('有历史：默认焦点「继续观看」，播放键续播，从头播放从 0 开始', (tester) async {
     final page = await pumpPage(
       tester,
@@ -518,7 +592,7 @@ void main() {
 
     await key(tester, LogicalKeyboardKey.select);
     await settle(tester);
-    expect(page.favorites.keys, contains('v1_s'));
+    expect(page.favorites.isFavorited('v1', 's'), isTrue);
     expect(find.text('已收藏'), findsOneWidget);
     expect(find.text('已加入收藏'), findsOneWidget);
     expect(

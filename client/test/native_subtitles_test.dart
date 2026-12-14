@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/features/player/engine/native_subtitles.dart';
@@ -110,6 +112,62 @@ void main() {
 
     tearDown(() {
       messenger.setMockMethodCallHandler(method, null);
+    });
+
+    test('并发挂接时等待拆除的旧任务不能借用新代次', () async {
+      final subs = NativeSubtitles();
+      addTearDown(subs.dispose);
+      final first = subs.attach(7);
+      final second = subs.attach(8);
+      expect(await first, isFalse);
+      expect(await second, isTrue);
+      expect(calls.single.arguments['playerId'], 8);
+      expect(sinks.keys, [8]);
+    });
+
+    test('换片使尚未完成的原生挂接失效，迟到的会话被释放', () async {
+      final subs = NativeSubtitles();
+      addTearDown(subs.dispose);
+      final pending = Completer<bool>();
+      messenger.setMockMethodCallHandler(method, (call) async {
+        calls.add(call);
+        if (call.method == 'attach') return pending.future;
+        return null;
+      });
+      final first = subs.attach(7);
+      await pumpEventQueue();
+      expect(calls.single.method, 'attach');
+      subs.reset();
+      pending.complete(true);
+      expect(await first, isFalse);
+      expect(calls.last.method, 'detach');
+      expect(sinks, isEmpty);
+    });
+
+    test('旧会话恢复选轨失败不能覆盖新字幕选择', () async {
+      final subs = NativeSubtitles();
+      addTearDown(subs.dispose);
+      final pending = Completer<bool>();
+      messenger.setMockMethodCallHandler(method, (call) async {
+        calls.add(call);
+        if (call.method == 'select' && call.arguments['track'] == 'old') {
+          return pending.future;
+        }
+        return true;
+      });
+      await subs.select(const SubtitleChoice(id: 'old', label: '旧'));
+      final first = subs.attach(7);
+      await pumpEventQueue();
+      expect(calls.last.method, 'select');
+      subs.reset();
+      expect(await subs.attach(8), isTrue);
+      await subs.select(const SubtitleChoice(id: 'new', label: '新'));
+      pending.complete(false);
+      expect(await first, isFalse);
+      calls.clear();
+      expect(await subs.attach(7), isTrue);
+      expect(calls.last.method, 'select');
+      expect(calls.last.arguments['track'], 'new');
     });
 
     test('列出轨道和当前选择，选轨发给原生', () async {

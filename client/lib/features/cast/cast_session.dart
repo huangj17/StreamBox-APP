@@ -36,6 +36,7 @@ class CastSession extends ChangeNotifier {
     Future<String?> Function(String rendererIp)? hostFor,
     this.pollInterval = const Duration(seconds: 1),
     this.reportInterval = const Duration(seconds: 10),
+    this.startupTimeout = const Duration(seconds: 30),
   }) : _index = index,
        _start = start,
        _hostFor = hostFor ?? localAddressFor;
@@ -45,6 +46,7 @@ class CastSession extends ChangeNotifier {
   final bool autoNext;
   final Duration pollInterval;
   final Duration reportInterval;
+  final Duration startupTimeout;
   final Future<String?> Function(String) _hostFor;
 
   int _index;
@@ -68,13 +70,15 @@ class CastSession extends ChangeNotifier {
   int? get volume => _volume;
 
   CastMedia? _media;
-  Timer? _poll;
+  Timer? _poll, _startup;
+  Future<void> _commands = Future.value();
   DateTime _lastReport = DateTime.fromMillisecondsSinceEpoch(0);
   int _failures = 0;
   int _generation = 0;
+  bool _ownsTransport = false;
   bool _sawPlaying = false;
   bool _seekPending = false;
-  bool _busy = false;
+  int? _pollingGeneration;
 
   /// 这一集已经 [CastQueue.finish] 过（放完、电视停了）
   bool _finishedIndex = false;
@@ -97,14 +101,14 @@ class CastSession extends ChangeNotifier {
 
   /// 开始放第 [index] 集（从 [start] 开始）
   Future<void> load(int index, {Duration start = Duration.zero}) async {
+    if (_closed) return;
     final generation = ++_generation;
     _poll?.cancel();
+    _startup?.cancel();
     if (_media != null && _sawPlaying && !_finishedIndex) {
       unawaited(queue.finish(_index, _position, _duration));
     }
-    final old = _media;
-    _media = null;
-    unawaited(old?.release());
+    _releaseMedia();
     _set(() {
       _index = index;
       _start = start;
@@ -145,27 +149,56 @@ class CastSession extends ChangeNotifier {
         cover: queue.cover,
         duration: media.duration,
       );
-      try {
-        await control.setUri(media.url.toString(), metadata);
-      } on UpnpError {
-        // 有的电视正在放时不让换：先停再设
-        await control.stop();
+      // 解析可并发，但发给同一台电视的换片命令必须有序。上一集的迟到响应
+      // 不能让电视停掉新一集，也不能在新地址之后才设置旧地址。
+      final commands = _commands.then((_) async {
         if (!_current(generation)) return;
-        await control.setUri(media.url.toString(), metadata);
-      }
-      if (!_current(generation)) return;
-      await control.play();
+        try {
+          await control.setUri(media.url.toString(), metadata);
+        } on UpnpError {
+          if (!_current(generation)) return;
+          await control.stop();
+          if (!_current(generation)) return;
+          await control.setUri(media.url.toString(), metadata);
+        }
+        if (!_current(generation)) return;
+        _ownsTransport = true;
+        await control.play();
+      });
+      // 当前 load 处理错误；队列中的下一次 load 仍可执行。
+      _commands = commands.catchError((Object _) {});
+      await commands;
       if (!_current(generation)) return;
       _lastReport = DateTime.now();
-      _poll = Timer.periodic(pollInterval, (_) => _tick(generation));
-      unawaited(_readVolume());
-    } catch (e) {
-      if (!_current(generation)) return;
-      _set(() {
-        _phase = CastPhase.failed;
-        _error = _describe(e);
+      // 从电视确认 Play 开始计时，不把磁力元数据等片源准备时间算进去。
+      _startup = Timer(startupTimeout, () {
+        if (_current(generation) && !_sawPlaying) {
+          _failStartup('电视未能开始播放，按播放键重试');
+        }
       });
+      _poll = Timer.periodic(pollInterval, (_) => _tick(generation));
+      unawaited(_readVolume(generation));
+    } catch (e) {
+      if (_current(generation)) _failStartup(_describe(e));
     }
+  }
+
+  void _releaseMedia() {
+    _ownsTransport = false;
+    final old = _media;
+    _media = null;
+    unawaited(old?.release());
+  }
+
+  void _failStartup(String message) {
+    ++_generation;
+    _startup?.cancel();
+    _poll?.cancel();
+    _releaseMedia();
+    _set(() {
+      _phase = CastPhase.failed;
+      _error = message;
+    });
   }
 
   bool _current(int generation) => !_closed && generation == _generation;
@@ -177,34 +210,36 @@ class CastSession extends ChangeNotifier {
     _ => '连不上电视，请确认电视开着、和这台设备在同一个 Wi-Fi',
   };
 
-  Future<void> _readVolume() async {
+  Future<void> _readVolume(int generation) async {
     try {
       final v = await control.volume();
-      if (v != null) _set(() => _volume = v);
+      if (v != null && _current(generation)) _set(() => _volume = v);
     } catch (_) {}
   }
 
   Future<void> _tick(int generation) async {
-    if (_busy || !_current(generation)) return;
-    _busy = true;
+    if (_pollingGeneration == generation || !_current(generation)) return;
+    _pollingGeneration = generation;
     try {
       final transport = await control.transport();
+      if (!_current(generation)) return;
       final pos = await control.position();
       if (!_current(generation)) return;
       _failures = 0;
       final mine = _media?.url.toString();
-      final foreign =
-          _sawPlaying &&
-          pos.uri != null &&
-          pos.uri!.isNotEmpty &&
-          mine != null &&
-          pos.uri != mine;
-      if (foreign) {
+      if (pos.uri != null && pos.uri!.isNotEmpty) {
+        _ownsTransport = pos.uri == mine;
+      }
+      if (!_ownsTransport) {
+        // 切集时电视可能短暂回报旧地址。等到本集确认起播或超时，
+        // 不要把旧位置写进本集，也不要跳转别人的视频。
+        if (!_sawPlaying) return;
         _stopPolling('电视在放别的内容');
         return;
       }
       switch (transport) {
         case CastTransport.playing:
+          _startup?.cancel();
           final first = !_sawPlaying;
           _sawPlaying = true;
           _set(() {
@@ -212,19 +247,21 @@ class CastSession extends ChangeNotifier {
             if (pos.duration > Duration.zero) _duration = pos.duration;
             if (!_seekPending) _position = pos.position;
           });
+          if (!_current(generation)) return;
           if (_seekPending && (_duration > Duration.zero || !first)) {
             _seekPending = false;
             await control.seek(_start);
           }
-          _maybeReport();
+          if (_current(generation)) _maybeReport();
         case CastTransport.paused:
+          _startup?.cancel();
           _sawPlaying = true;
           _set(() {
             _phase = CastPhase.paused;
             if (pos.duration > Duration.zero) _duration = pos.duration;
             _position = pos.position;
           });
-          _maybeReport();
+          if (_current(generation)) _maybeReport();
         case CastTransport.stopped || CastTransport.noMedia:
           if (!_sawPlaying) return; // 还没开始放
           final nearEnd =
@@ -241,6 +278,10 @@ class CastSession extends ChangeNotifier {
     } catch (e) {
       if (!_current(generation)) return;
       if (++_failures >= 5) {
+        if (!_sawPlaying) {
+          _failStartup('电视没有响应');
+          return;
+        }
         _poll?.cancel();
         _set(() {
           _phase = CastPhase.failed;
@@ -248,7 +289,7 @@ class CastSession extends ChangeNotifier {
         });
       }
     } finally {
-      _busy = false;
+      if (_pollingGeneration == generation) _pollingGeneration = null;
     }
   }
 
@@ -275,7 +316,10 @@ class CastSession extends ChangeNotifier {
   }
 
   void _stopPolling(String notice) {
+    // 释放控制权：迟到的暂停响应不能覆盖停止状态，退出时不再向电视发 Stop。
+    ++_generation;
     _poll?.cancel();
+    _releaseMedia();
     _finishedIndex = true;
     unawaited(queue.finish(_index, _position, _duration));
     _set(() {
@@ -288,13 +332,17 @@ class CastSession extends ChangeNotifier {
   // 按键
 
   Future<void> playPause() async {
+    if (_closed) return;
+    final generation = _generation;
     try {
       switch (_phase) {
         case CastPhase.playing:
           await control.pause();
+          if (!_current(generation)) return;
           _set(() => _phase = CastPhase.paused);
         case CastPhase.paused:
           await control.play();
+          if (!_current(generation)) return;
           _set(() => _phase = CastPhase.playing);
         case CastPhase.stopped || CastPhase.ended || CastPhase.failed:
           // 电视停了：从停下的地方重新投
@@ -306,6 +354,7 @@ class CastSession extends ChangeNotifier {
           break;
       }
     } catch (e) {
+      if (!_current(generation)) return;
       _set(() {
         _phase = CastPhase.failed;
         _error = _describe(e);
@@ -314,6 +363,7 @@ class CastSession extends ChangeNotifier {
   }
 
   Future<void> seek(Duration to) async {
+    if (_closed) return;
     if (_phase != CastPhase.playing && _phase != CastPhase.paused) return;
     if (to.isNegative) to = Duration.zero;
     if (_duration > Duration.zero && to > _duration) to = _duration;
@@ -334,6 +384,7 @@ class CastSession extends ChangeNotifier {
   }
 
   Future<void> changeVolume(int delta) async {
+    if (_closed || !_ownsTransport) return;
     final v = ((_volume ?? 50) + delta).clamp(0, 100);
     _set(() => _volume = v);
     try {
@@ -346,12 +397,14 @@ class CastSession extends ChangeNotifier {
   Future<({int index, Duration position})> end({bool stopTv = true}) async {
     final result = (index: _index, position: _position);
     if (_closed) return result;
+    _closed = true;
     _generation++;
     _poll?.cancel();
+    _startup?.cancel();
     if (_sawPlaying && !_finishedIndex) {
       await queue.finish(_index, _position, _duration);
     }
-    if (stopTv && _media != null) {
+    if (stopTv && _ownsTransport && !_finishedIndex) {
       try {
         await control.stop().timeout(const Duration(seconds: 3));
       } catch (_) {}
@@ -360,7 +413,6 @@ class CastSession extends ChangeNotifier {
     _media = null;
     await media?.release();
     control.close();
-    _closed = true;
     return result;
   }
 

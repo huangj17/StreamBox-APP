@@ -8,8 +8,24 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeoutException
 
+internal class SpiderWebViewDirectory {
+    private var configured = false
+
+    @Synchronized
+    fun configure(setSuffix: (String) -> Unit) {
+        if (configured) return
+        setSuffix("spider")
+        configured = true
+    }
+}
+
 /** Separate process contains JNI crashes and allows stuck plugins to restart. */
 class SpiderService : Service() {
+    private companion object {
+        // 服务可在同一进程内重建，WebView 的数据目录只能在首次使用前设置一次。
+        val webViewDirectory = SpiderWebViewDirectory()
+    }
+
     private val workers = Executors.newFixedThreadPool(4)
     private val watchdog = Executors.newSingleThreadScheduledExecutor()
     private lateinit var runtime: SpiderRuntime
@@ -68,7 +84,9 @@ class SpiderService : Service() {
     })
     override fun onCreate() {
         super.onCreate()
-        if (Build.VERSION.SDK_INT >= 28) android.webkit.WebView.setDataDirectorySuffix("spider")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            webViewDirectory.configure { android.webkit.WebView.setDataDirectorySuffix(it) }
+        }
         File(cacheDir, "spider-responses").listFiles()?.forEach(File::delete)
         runtime = SpiderRuntime(applicationContext)
     }

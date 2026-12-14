@@ -29,6 +29,7 @@ import '../home/providers/categories_provider.dart'
     show playerSettingsStorageProvider;
 import '../player/engine/video_engine.dart';
 import '../player/engine/video_engine_factory.dart';
+import '../player/playback_timeline.dart';
 import '../player/player_buffering.dart';
 import '../player/player_open_ring.dart';
 import '../player/player_seek_bar.dart';
@@ -76,7 +77,7 @@ class MagnetPlayerTimeouts {
 }
 
 /// 这一次尝试（一条资源、一集）
-class _Session {
+class _Session extends PlaybackTimeline {
   _Session(
     this.source,
     this.season,
@@ -112,13 +113,7 @@ class _Session {
   /// 播放中连续缓冲了几秒（卡住提示）
   int stalledFor = 0;
 
-  Duration position = Duration.zero, duration = Duration.zero;
-  Duration? seekAnchor;
-  bool seekingBack = false,
-      started = false,
-      paused = false,
-      userPaused = false,
-      seeking = false;
+  bool started = false, paused = false, userPaused = false;
   Future<void> commands = Future.value();
 
   // 文件自带的字幕、音轨
@@ -204,6 +199,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   int _generation = 0;
   bool _controls = false,
       _foreground = true,
+      _casting = false,
+      _reopenOnResume = false,
       _exiting = false,
       _seekHint = false,
       _buffering = false,
@@ -373,8 +370,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     _tries = fallback ? _tries + 1 : 1;
     final previous = _retire();
     final generation = _generation;
-    bool current() =>
-        mounted && !_exiting && _foreground && generation == _generation;
+    // 查询和取元数据不依赖窗口可见性。只有启动解码器时才要求在前台。
+    bool current() => mounted && !_exiting && generation == _generation;
     setState(() {
       _error = null;
       _ended = _buffering = _controls = false;
@@ -424,7 +421,6 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     );
     _session = s;
     _tick = Timer.periodic(const Duration(seconds: 1), (_) => _onTick(s));
-    var decoding = false;
     try {
       // ── 启动引擎、取元数据、选文件 ──
       final stream = await _service.prepare(
@@ -464,52 +460,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         return;
       }
       s.relay = relay;
-      if (!current()) return;
-      decoding = true;
-      final engine = ref.read(magnetPlayerEngineFactoryProvider)(
-        hardwareDecode: ref.read(playerSettingsStorageProvider).hardwareDecode,
-        sessionUri: relay.uri,
-      );
-      s.engine = engine;
-      s.surface = engine.buildVideoView();
-      final startup = PlaybackProgressEvidence();
-      _listen(s, engine, startup, generation);
-      setState(() {});
-      Duration resumeAt() {
-        if (_replayFromStart) return Duration.zero;
-        final p = _recordOf(episode);
-        if (p == null || p.isFinished()) return Duration.zero;
-        return _bounded(s, p.position);
-      }
-
-      final start = resumeAt();
-      try {
-        await engine.open(relay.uri.toString(), start: start);
-      } catch (_) {
-        // 和播放中报错一样：算这条资源解码失败（起播前会换下一条）
-        if (current()) {
-          _fail(
-            _decodeError,
-            short: '解码失败',
-            outcome: MagnetOutcome.decodeError,
-          );
-        }
-        return;
-      }
-      if (!current()) return;
-      if (_speed != 1) await _bestEffort(() => engine.setRate(_speed));
-      if (_volume != 1) await _bestEffort(() => engine.setVolume(_volume));
-      if (!current()) return;
-      await s.mediaReady.future;
-      if (!current()) return;
-      _setStage(_MagnetStage.starting);
-      final target = resumeAt();
-      if (target != start) {
-        await engine.seek(target);
-        if (!current()) return;
-      }
-      s.position = target;
-      startup.arm(target);
+      if (current() && _foreground) unawaited(_startDecoder(s));
     } on MagnetPrepareException catch (e) {
       if (!current()) return;
       final (short, outcome) = switch (e.kind) {
@@ -525,11 +476,68 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       if (e.type == DioExceptionType.cancel) return;
       if (current()) _fail('磁力引擎出错');
     } catch (_) {
-      if (current()) _fail(decoding ? _decodeError : '本机中转启动失败');
+      if (current()) _fail('本机中转启动失败');
+    }
+  }
+
+  /// open 会立即播放。最小化时保留已准备好的流和中转，等恢复窗口再启动。
+  Future<void> _startDecoder(_Session s) async {
+    final relay = s.relay!;
+    bool current() => s == _session;
+    try {
+      final engine = ref.read(magnetPlayerEngineFactoryProvider)(
+        hardwareDecode: ref.read(playerSettingsStorageProvider).hardwareDecode,
+        sessionUri: relay.uri,
+      );
+      s.engine = engine;
+      s.surface = engine.buildVideoView();
+      final startup = PlaybackProgressEvidence();
+      _listen(s, engine, startup, _generation);
+      setState(() {});
+      Duration resumeAt() {
+        if (_replayFromStart) return Duration.zero;
+        final p = _recordOf(s.episode);
+        if (p == null || p.isFinished()) return Duration.zero;
+        return s.bounded(p.position);
+      }
+
+      final start = resumeAt();
+      // open 自带播放，最小化时的 pause 必须排在它之后，不能被迟到的 open 覆盖。
+      s.commands = _decoderCommand(
+        s,
+        () => engine.open(relay.uri.toString(), start: start),
+      );
+      await s.commands;
+      if (!current()) return;
+      if (_speed != 1) await _bestEffort(() => engine.setRate(_speed));
+      if (_volume != 1) await _bestEffort(() => engine.setVolume(_volume));
+      if (!current()) return;
+      await s.mediaReady.future;
+      if (!current()) return;
+      _setStage(_MagnetStage.starting);
+      final target = resumeAt();
+      if (target != start) {
+        await engine.seek(target);
+        if (!current()) return;
+      }
+      s.position = target;
+      startup.arm(target);
+    } catch (_) {
+      if (current()) _fail(_decodeError);
     }
   }
 
   static const _decodeError = '无法读取或解码这个文件：可能是封装或编码不支持，或者下载的数据有问题。';
+
+  Future<void> _decoderCommand(_Session s, Future<void> Function() run) async {
+    try {
+      await run();
+    } catch (_) {
+      if (s == _session) {
+        _fail(_decodeError, short: '解码失败', outcome: MagnetOutcome.decodeError);
+      }
+    }
+  }
 
   void _listen(
     _Session s,
@@ -537,8 +545,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     PlaybackProgressEvidence startup,
     int generation,
   ) {
-    bool current() =>
-        mounted && !_exiting && _foreground && generation == _generation;
+    bool current() => _session == s;
     s.listeners.addAll([
       engine.errorStream.listen((_) {
         if (_session == s) {
@@ -551,7 +558,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }),
       if (engine case final AudioPresence presence)
         presence.audioPresenceStream.listen((has) {
-          if (has || _session != s || !current()) return;
+          if (has || !_foreground || !current()) return;
           _report(s, MagnetOutcome.noAudio);
           SbToast.show(
             _sources.length > 1 ? '这条资源没有声音，可以按菜单键换资源' : '这条资源没有声音',
@@ -569,22 +576,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         if (p > Duration.zero && !s.mediaReady.isCompleted) {
           s.mediaReady.complete();
         }
-        if (s.seeking || p.isNegative) return;
+        if (!_foreground) return;
         if (!s.started) {
           if (p < s.position || !startup.observe(p)) return;
           _onStarted(s, generation);
         }
-        if (p == Duration.zero && s.position > Duration.zero) return;
-        final anchor = s.seekAnchor;
-        if (anchor != null) {
-          const tolerance = Duration(seconds: 2);
-          if (s.seekingBack ? p > anchor + tolerance : p < anchor - tolerance) {
-            return;
-          }
-          s.seekAnchor = null;
-        }
         final redraw = s.position.inSeconds != p.inSeconds;
-        s.position = p;
+        if (!s.updatePosition(p)) return;
         if (_controls && redraw) setState(() {});
       }),
       engine.bufferingStream.listen((b) {
@@ -624,7 +622,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   /// 每秒一次：问 rqbit 下载情况，起播前检查有没有节点、是不是停住了
   Future<void> _onTick(_Session s) async {
-    if (s != _session || s.finished) return;
+    if (s != _session || s.finished || !_foreground) return;
     s.age++;
     _stageAge++;
     final stream = s.stream;
@@ -660,7 +658,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         }
       }
     }
-    if (s != _session || !mounted) return;
+    if (s != _session || !mounted || !_foreground) return;
     if (!s.started && s.fastFallback && _layers == 0) {
       // 不把提前放弃当作确定失败回传。校验、持续下载和已经开始播放都不抢切。
       if (stream == null &&
@@ -723,14 +721,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   }
 
   void _complete(_Session s) {
-    if (s.duration > Duration.zero) {
-      s.position = s.duration;
-    } else {
-      s.duration = s.position;
-    }
+    final next = s.finishAtEnd(
+      next: _neighbour(1),
+      foreground: _foreground,
+      autoNext: ref.read(playerSettingsStorageProvider).autoNext,
+    );
     _closeLayers();
-    final next = _neighbour(1);
-    if (next != null && ref.read(playerSettingsStorageProvider).autoNext) {
+    if (next != null) {
       SbToast.show(
         '继续播放第 ${next.episode} 集',
         icon: Icons.skip_next_rounded,
@@ -786,14 +783,20 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       autoNext: ref.read(playerSettingsStorageProvider).autoNext,
       onPicked: () {
         handedOver = true;
+        _casting = true;
         unawaited(_retire());
         setState(() => _controls = false);
       },
     );
     if (!handedOver || !mounted || _exiting) return;
+    _casting = false;
     if (result != null) _episode = episodes[result.index];
     _replayFromStart = false;
     _ended = false;
+    if (!_foreground) {
+      _reopenOnResume = true;
+      return;
+    }
     unawaited(_open());
   }
 
@@ -940,12 +943,6 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     );
   }
 
-  Duration _bounded(_Session s, Duration target) => target.isNegative
-      ? Duration.zero
-      : s.duration > Duration.zero && target > s.duration
-      ? s.duration
-      : target;
-
   Future<void> _seek(Duration step) async {
     final s = _session;
     if (s != null) await _seekTo(s.position + step);
@@ -954,16 +951,14 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   Future<void> _seekTo(Duration to) async {
     final s = _session;
     if (s == null || !s.started || s.seeking || !_foreground) return;
-    final target = _bounded(s, to);
+    final target = s.bounded(to);
     if (target == s.position) return;
     s.seeking = true;
     try {
       await s.engine!.seek(target);
       if (_session != s) return;
       setState(() {
-        s.seekAnchor = target;
-        s.seekingBack = target < s.position;
-        s.position = target;
+        s.seekLanded(target);
         _seekHint = !_controls;
       });
       _seekHintTimer?.cancel();
@@ -1025,29 +1020,15 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     final paused = s.userPaused || !_foreground;
     if (s.paused == paused) return;
     setState(() => s.paused = paused);
-    if (paused) {
+    if (paused && s.started) {
       unawaited(_saveProgress(s));
       _showControls();
     } else {
       _scheduleHide();
     }
     s.commands = s.commands.then((_) async {
-      if (s != _session) return;
-      try {
-        if (paused) {
-          await s.engine!.pause();
-        } else {
-          await s.engine!.play();
-        }
-      } catch (_) {
-        if (s == _session) {
-          _fail(
-            _decodeError,
-            short: '解码失败',
-            outcome: MagnetOutcome.decodeError,
-          );
-        }
-      }
+      if (s != _session || s.paused != paused) return;
+      await _decoderCommand(s, paused ? s.engine!.pause : s.engine!.play);
     });
   }
 
@@ -1057,31 +1038,34 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     if (state == AppLifecycleState.detached) {
       _foreground = false;
       _awake(false);
+      _reopenOnResume = !_casting && !_ended && _error == null;
       unawaited(_retire());
     } else if (state == AppLifecycleState.resumed && !_foreground) {
       _foreground = true;
       _awake(true);
+      if (_casting) return;
       if (_ended) {
         _focusAfter(_play, _generation);
         return;
       }
       if (_error != null) return;
       final s = _session;
-      if (s == null) {
+      if (_reopenOnResume) {
+        _reopenOnResume = false;
         unawaited(_open());
-      } else if (s.started) {
+      } else if (s != null && s.engine != null) {
         _syncPause(s);
+      } else if (s != null && s.relay != null) {
+        unawaited(_startDecoder(s));
       }
     } else if (_foreground &&
         (state == AppLifecycleState.hidden ||
             state == AppLifecycleState.paused)) {
-      // 窗口最小化：在播的暂停；还在打开的接着下载（磁力起播慢，别白等）
+      _foreground = false;
+      _awake(false);
+      // 即使还没收到连续的时钟采样，已打开的解码器也可能出声。
       final s = _session;
-      if (s != null && s.started) {
-        _foreground = false;
-        _awake(false);
-        _syncPause(s);
-      }
+      if (s != null && s.engine != null) _syncPause(s);
     }
   }
 

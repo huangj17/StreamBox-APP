@@ -61,7 +61,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
   final _slots = List.generate(3, (i) => FocusNode(debugLabel: 'live:epg:$i'));
 
   /// 焦点所在的那一档：大标题换成它（null = 正在播出）
-  int? _peek;
+  ({int index, EpgProgramme programme})? _peek;
 
   /// 节目进度每半分钟刷新一次
   Timer? _tick;
@@ -114,11 +114,6 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
       ref.read(liveEpgProvider.notifier).refreshIfStale();
       if (ref.read(liveEpgProvider) == null) return;
       setState(() {});
-      // 节目单到头了（没有正在播出的节目）：焦点不能留在消失的节目单上
-      final catalog = _catalog;
-      if (_inEpg && catalog != null && _guide(catalog, _preview) == null) {
-        _leaveEpg();
-      }
     });
   }
 
@@ -718,9 +713,17 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
     final epg = ref.read(liveEpgProvider);
     final now = _now;
     final guide = liveGuideFor(epg, catalog, station, now);
-    if (compact && _inEpg) {
-      // 旋转屏幕时，宽屏的节目卡将卸载。把焦点交给仍然存在的频道。
-      _rail.currentState?.focusStation(station);
+    final peek = _peek;
+    if (_inEpg) {
+      if (compact || guide == null) {
+        _rail.currentState?.focusStation(station);
+      } else if (peek != null && peek.index > 0) {
+        // OK 按下到松开之间也可能切档。焦点跟随原节目，移走时取消旧卡片的按压。
+        final index = guide.slots.indexWhere(
+          (p) => sameLiveProgramme(p, peek.programme),
+        );
+        if (index != peek.index) _slots[index < 0 ? 0 : index].requestFocus();
+      }
     }
     return Stack(
       fit: StackFit.expand,
@@ -793,7 +796,7 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
               current: station == _current,
               subscription: state.selected?.name ?? '',
               guide: guide,
-              peek: _peek,
+              peek: peek?.index,
               now: now,
               slots: guide == null
                   ? null
@@ -821,9 +824,28 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
     EpgNowNext guide,
     DateTime now,
   ) {
-    final name = _nameOf(catalog, station);
+    final subscription = _subscription!.identity;
+    final channel = catalog.channelForStation(station);
+    final name = channel.name;
     final reservations = ref.read(liveReservationsProvider.notifier);
     final slots = guide.slots;
+    void reserve(EpgProgramme displayed) {
+      final latest = liveGuideSelection(
+        ref,
+        subscription,
+        channel,
+        displayed,
+        airing: false,
+      );
+      if (latest == null) {
+        // 开播临界点按 OK：只刷新节目单并回到当前档，不预约也不自动播放。
+        setState(() => _peek = null);
+        _slots.first.requestFocus();
+        return;
+      }
+      _toggleReservation(latest.channel.name, latest.programme);
+    }
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -841,13 +863,13 @@ class _LiveScreenState extends ConsumerState<LiveScreen>
                     focusNode: _slots[i],
                     onPressed: i == 0
                         ? () => _watch(station)
-                        : () => _toggleReservation(name, slots[i]),
+                        : () => reserve(slots[i]),
                     onPlay: () => _watch(station),
                     onFocusChange: (focused) {
                       if (!mounted) return;
                       if (focused) {
-                        if (_peek != i) setState(() => _peek = i);
-                      } else if (_peek == i) {
+                        setState(() => _peek = (index: i, programme: slots[i]));
+                      } else if (_peek?.index == i) {
                         setState(() => _peek = null);
                       }
                     },

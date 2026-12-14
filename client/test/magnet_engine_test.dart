@@ -24,6 +24,28 @@ RqbitFile _f(int i, String path, int length, {bool padding = false}) =>
 String _auth(String user, String pass) =>
     'Basic ${base64.encode(utf8.encode('$user:$pass'))}';
 
+class _Gate {
+  final entered = Completer<void>();
+  final resume = Completer<void>();
+
+  Future<void> wait() {
+    if (!entered.isCompleted) entered.complete();
+    return resume.future;
+  }
+}
+
+class _BlockedProbe extends RqbitClient {
+  _BlockedProbe(super.endpoint, this.gate);
+
+  final _Gate gate;
+
+  @override
+  Future<Map<String, dynamic>> hello({Duration? timeout}) async {
+    await gate.wait();
+    return {'server': 'rqbit'};
+  }
+}
+
 /// 一次请求
 class _Req {
   _Req(this.method, this.uri, this.auth, this.body, this.type);
@@ -69,6 +91,9 @@ class _FakeRqbit {
   Duration addDelay = Duration.zero;
   int addStatus = 200;
   int resolveStatus = 200;
+  _Gate? statsGate;
+  _Gate? pauseGate;
+  _Gate? forgetGate;
 
   /// 用种子文件（不是磁力）添加时回的 infoHash（模拟种子文件对不上）
   String? torrentHash;
@@ -151,13 +176,17 @@ class _FakeRqbit {
     }
     if (s.length >= 3 && s[0] == 'torrents' && s[1] == _hash) {
       switch (s[2]) {
-        case 'update_only_files' || 'forget' || 'delete':
+        case 'forget':
+          await forgetGate?.wait();
+          return json({});
+        case 'update_only_files' || 'delete':
           return json({});
         case 'start':
           if (state == 'live') return error('torrent is already live', 400);
           state = 'live';
           return json({});
         case 'pause':
+          await pauseGate?.wait();
           if (state == 'paused') return error('torrent is already paused', 400);
           state = 'paused';
           return json({});
@@ -166,11 +195,12 @@ class _FakeRqbit {
           res.add(metadata);
           return res.close();
         case 'stats':
+          await statsGate?.wait();
           return json({
             'state': state,
             'file_progress': [900, 250],
             'error': null,
-            'progress_bytes': 1150,
+            'progress_bytes': 250,
             'total_bytes': 1900,
             'finished': false,
             'live': state != 'live'
@@ -202,6 +232,28 @@ class _FakeRqbit {
 class _TestCache extends MagnetCache {
   _TestCache(super.root);
   final saved = Completer<void>();
+  final removed = Completer<void>();
+  _Gate? overflowGate;
+  _Gate? removeGate;
+  int scans = 0;
+
+  @override
+  Future<List<String>> overflow({
+    required int limitBytes,
+    Set<String> keep = const {},
+  }) async {
+    scans++;
+    final over = await super.overflow(limitBytes: limitBytes, keep: keep);
+    await overflowGate?.wait();
+    return over;
+  }
+
+  @override
+  Future<void> remove(String infoHash) async {
+    await removeGate?.wait();
+    await super.remove(infoHash);
+    if (!removed.isCompleted) removed.complete();
+  }
 
   @override
   Future<void> saveTorrentFile(String infoHash, Uint8List bytes) async {
@@ -216,6 +268,7 @@ class _FakeEngine implements MagnetEngine {
 
   final RqbitEndpoint endpoint;
   MagnetEngineException? error;
+  _Gate? startGate;
   bool _running = false;
   int shutdowns = 0;
 
@@ -227,6 +280,7 @@ class _FakeEngine implements MagnetEngine {
 
   @override
   Future<RqbitEndpoint> ensureStarted() async {
+    await startGate?.wait();
     if (error != null) throw error!;
     _running = true;
     return endpoint;
@@ -461,6 +515,24 @@ void main() {
       expect(Directory('${tmp.path}/not-a-hash').existsSync(), isTrue);
     });
 
+    test('稀疏文件按根标记计量；缺失或无效记录退回递归计量，保留 LRU 顺序', () async {
+      final cache = MagnetCache(() async => tmp);
+      await fill(_hash, _gib, DateTime(2020));
+      await cache.touch(_hash, downloaded: 100);
+      final nested = Directory('${tmp.path}/$_other/season')
+        ..createSync(recursive: true);
+      File('${nested.path}/video').writeAsBytesSync(List.filled(500, 1));
+      final marker = File('${nested.parent.path}/.streambox-used')
+        ..writeAsStringSync('old\n-1\n')
+        ..setLastModifiedSync(DateTime(2020));
+      expect(await cache.size(), 600 + marker.lengthSync());
+      expect(await cache.overflow(limitBytes: 550), [_other]);
+      marker.deleteSync();
+      expect(await cache.size(), 600);
+      await cache.touch(_hash, downloaded: 0);
+      expect(await cache.size(), 500);
+    });
+
     test('种子文件存下来，下次直接用', () async {
       final cache = MagnetCache(() async => Directory('${tmp.path}/root'));
       expect(await cache.torrentFile(_hash), isNull);
@@ -600,14 +672,87 @@ void main() {
   });
 
   group('rqbit 子进程', () {
-    RqbitProcess make(_Starter starter, {bool found = true}) => RqbitProcess(
+    RqbitProcess make(
+      _Starter starter, {
+      bool found = true,
+      ProcessStarter? start,
+      _Gate? probe,
+    }) => RqbitProcess(
       downloads: () async => Directory('${tmp.path}/downloads'),
       state: () async => Directory('${tmp.path}/state'),
       locate: () => found ? File('${tmp.path}/rqbit') : null,
-      start: starter.call,
+      start: start ?? starter.call,
+      client: probe == null ? null : (ep) => _BlockedProbe(ep, probe),
       supported: true,
-      readyTimeout: const Duration(seconds: 2),
+      readyTimeout: Duration(seconds: probe == null ? 2 : 8),
     );
+
+    test('退出中断未完成的就绪检查，立即清理 pid，迟到的 hello 不能复活进程', () async {
+      final starter = _Starter();
+      final probe = _Gate();
+      final engine = make(starter, probe: probe);
+      final failed = expectLater(
+        engine.ensureStarted(),
+        throwsA(isA<MagnetEngineException>()),
+      );
+      await probe.entered.future;
+      expect(engine.running, isFalse);
+      final pid = File('${tmp.path}/state/rqbit.pid');
+      if (Platform.isMacOS) expect(pid.existsSync(), isTrue);
+      await Future.wait([
+        engine.close(),
+        engine.shutdown(),
+      ]).timeout(const Duration(seconds: 1));
+      await failed;
+      expect(starter.processes.single.signals, [ProcessSignal.sigkill]);
+      expect(pid.existsSync(), isFalse);
+      probe.resume.complete();
+      await pumpEventQueue();
+      expect(engine.running, isFalse);
+      await expectLater(
+        engine.ensureStarted(),
+        throwsA(isA<MagnetEngineException>()),
+      );
+      expect(starter.calls, hasLength(1));
+    });
+
+    test('Process.start 在关停后才返回：接管并结束，不重试；空闲关停后允许重新启动', () async {
+      final starter = _Starter();
+      final gate = _Gate();
+      final engine = make(
+        starter,
+        start: (exe, args, env) async {
+          await gate.wait();
+          return starter.call(exe, args, env);
+        },
+      );
+      final failed = expectLater(
+        engine.ensureStarted(),
+        throwsA(isA<MagnetEngineException>()),
+      );
+      await gate.entered.future;
+      final stopped = engine.shutdown();
+      gate.resume.complete();
+      await stopped.timeout(const Duration(seconds: 1));
+      await failed;
+      expect(starter.processes.single.signals, [ProcessSignal.sigkill]);
+      expect(engine.running, isFalse);
+      await engine.ensureStarted();
+      expect(starter.calls, hasLength(2));
+      await engine.shutdown();
+    });
+
+    test('启动准备阶段退出，不会启动子进程', () async {
+      final starter = _Starter();
+      final engine = make(starter);
+      final failed = expectLater(
+        engine.ensureStarted(),
+        throwsA(isA<MagnetEngineException>()),
+      );
+      await engine.shutdown();
+      await failed;
+      expect(starter.calls, isEmpty);
+    });
 
     test('随机端口和口令只经环境变量传，准备好后返回地址，并发启动只起一个', () async {
       final starter = _Starter();
@@ -1028,6 +1173,156 @@ void main() {
       expect(service.active, isEmpty);
     });
 
+    test('旧流等 stats 时下一集已启动：不暂停、不覆盖进度，重复放手无效', () async {
+      final service = make();
+      final old = await service.prepare(source(), episode: 1);
+      final gate = rq.statsGate = _Gate();
+      final releasing = service.release(old);
+      await gate.entered.future;
+      final next = await service.prepare(source(), episode: 2);
+      gate.resume.complete();
+      await releasing;
+      await service.release(old);
+      expect(service.active, {_hash});
+      expect(rq.named('pause'), isEmpty);
+      expect(rq.state, 'live');
+      await service.release(next);
+      expect(rq.named('pause'), hasLength(1));
+      expect(await service.cacheSize(), 1150);
+    });
+
+    test('新一集还在启动引擎时，旧流不暂停，同哈希不会被空闲关机或清缓存', () async {
+      final service = make(idleShutdown: const Duration(milliseconds: 30));
+      final old = await service.prepare(source(), episode: 1);
+      final stats = rq.statsGate = _Gate();
+      final releasing = service.release(old);
+      await stats.entered.future;
+      final start = engine.startGate = _Gate();
+      final preparing = service.prepare(source(), episode: 2);
+      await start.entered.future;
+      stats.resume.complete();
+      await releasing;
+      expect(await service.clearCache(), isFalse);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(engine.shutdowns, 0);
+      expect(rq.named('pause'), isEmpty);
+      start.resume.complete();
+      await service.release(await preparing);
+      expect(rq.named('pause'), hasLength(1));
+    });
+
+    test('已发出的 pause 先结束，再让同哈希的新流启动', () async {
+      final service = make();
+      final old = await service.prepare(source(), episode: 1);
+      final pause = rq.pauseGate = _Gate();
+      final releasing = service.release(old);
+      await pause.entered.future;
+      final preparing = service.prepare(source(), episode: 2);
+      await pumpEventQueue();
+      expect(rq.named('start'), hasLength(1));
+      pause.resume.complete();
+      await releasing;
+      await preparing;
+      expect(rq.named('start'), hasLength(2));
+      expect(rq.state, 'live');
+    });
+
+    test('接手下载的请求在 add 之前取消，最后一个持有者仍然负责暂停', () async {
+      final service = make();
+      final old = await service.prepare(source(), episode: 1);
+      final gate = engine.startGate = _Gate();
+      final cancel = CancelToken();
+      final preparing = service.prepare(source(), episode: 2, cancel: cancel);
+      await gate.entered.future;
+      await service.release(old);
+      expect(rq.named('pause'), isEmpty);
+      final pause = rq.pauseGate = _Gate();
+      cancel.cancel();
+      gate.resume.complete();
+      await expectLater(preparing, throwsA(isA<DioException>()));
+      await pause.entered.future.timeout(const Duration(seconds: 1));
+      pause.resume.complete();
+      expect(rq.named('pause'), hasLength(1));
+      expect(service.active, isEmpty);
+    });
+
+    test('扫描完成后种子进入准备阶段，旧淘汰名单失效', () async {
+      final service = make();
+      limit = 1;
+      await cache.touch(_hash, downloaded: 500);
+      final gate = cache.overflowGate = _Gate();
+      final evict = service.evict();
+      await gate.entered.future;
+      final start = engine.startGate = _Gate();
+      final preparing = service.prepare(source(), episode: 1);
+      await start.entered.future;
+      gate.resume.complete();
+      await evict;
+      expect(cache.removed.isCompleted, isFalse);
+      expect(await service.clearCache(), isFalse);
+      start.resume.complete();
+      await preparing;
+      await service.evict();
+      expect(cache.removed.isCompleted, isFalse);
+      expect(rq.named('forget'), isEmpty);
+    });
+
+    test('清理等待 forget 时同种子重新准备：不删目录，等 forget 完再添加', () async {
+      final service = make();
+      final old = await service.prepare(source(), episode: 1);
+      await service.release(old);
+      final gate = rq.forgetGate = _Gate();
+      final clear = service.clearCache();
+      await gate.entered.future;
+      final preparing = service.prepare(source(), episode: 2);
+      await pumpEventQueue();
+      expect(rq.named('start'), hasLength(1));
+      gate.resume.complete();
+      expect(await clear, isFalse);
+      await preparing;
+      expect(cache.removed.isCompleted, isFalse);
+      expect(rq.state, 'live');
+    });
+
+    test('删除已开始时，新流等删除结束再使用目录', () async {
+      final service = make();
+      await cache.touch(_hash, downloaded: 500);
+      limit = 1;
+      final gate = cache.removeGate = _Gate();
+      final evict = service.evict();
+      await gate.entered.future;
+      final stages = <MagnetPrepareStage>[];
+      final preparing = service.prepare(
+        source(),
+        episode: 1,
+        onStage: stages.add,
+      );
+      await pumpEventQueue();
+      expect(stages, [MagnetPrepareStage.engine]);
+      gate.resume.complete();
+      await evict;
+      await preparing;
+      await cache.saved.future;
+      expect(await cache.torrentFile(_hash), rq.metadata);
+    });
+
+    test('连续放手不等待缓存扫描，后台只执行一轮淘汰', () async {
+      final service = make();
+      final a = await service.prepare(source(), episode: 1);
+      final b = await service.prepare(source(), episode: 2);
+      final gate = cache.overflowGate = _Gate();
+      await service.release(a).timeout(const Duration(seconds: 1));
+      await service.release(b).timeout(const Duration(seconds: 1));
+      await gate.entered.future.timeout(const Duration(seconds: 2));
+      expect(cache.scans, 1);
+      expect(rq.named('pause'), hasLength(1));
+      final clear = service.clearCache();
+      expect(cache.removed.isCompleted, isFalse);
+      gate.resume.complete();
+      expect(await clear, isTrue);
+      expect(cache.removed.isCompleted, isTrue);
+    });
+
     test('放手：暂停、淘汰超限的旧缓存；都不播了过一会儿关掉引擎', () async {
       final service = make(idleShutdown: const Duration(milliseconds: 100));
       final old = Directory('${tmp.path}/downloads/$_other')
@@ -1043,6 +1338,7 @@ void main() {
       await service.release(a);
       // 另一集还在播：不暂停，正在播的不删
       expect(rq.named('pause'), isEmpty);
+      await cache.removed.future.timeout(const Duration(seconds: 2));
       expect(old.existsSync(), isFalse);
       expect(Directory('${tmp.path}/downloads/$_hash').existsSync(), isTrue);
       expect(await service.clearCache(), isFalse);

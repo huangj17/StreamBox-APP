@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import '../../core/network/bounded_response.dart';
 import '../../core/network/url_policy.dart';
 import '../models/cms_video_detail.dart';
+import '../models/site.dart';
 import '../models/source_health.dart';
 import 'cms_xml_decoder.dart';
 import 'source_parser.dart';
@@ -48,7 +49,7 @@ class SourceHealthChecker {
         return SourceHealth.unavailable(message: '旧 JAR Bridge 已停用');
       }
       if (SourceParser.isCmsApiUrl(sourceUrl)) {
-        return await _checkCms(sourceUrl, cancelToken: cancelToken);
+        return await checkCms(sourceUrl, cancelToken: cancelToken);
       }
       return await _checkConfig(sourceUrl, cancelToken: cancelToken);
     } catch (error) {
@@ -57,15 +58,17 @@ class SourceHealthChecker {
   }
 
   /// 已由配置解析器确认的 CMS 接口，无需再根据 URL 路径猜测格式。
-  Future<SourceHealth> checkCms(
-    String sourceUrl, {
+  Future<SourceHealth> checkCms(String sourceUrl, {CancelToken? cancelToken}) =>
+      _checkCms(sourceUrl, const {}, cancelToken: cancelToken);
+
+  Future<SourceHealth> checkCmsSite(
+    Site site, {
     CancelToken? cancelToken,
   }) async {
-    try {
-      return await _checkCms(sourceUrl, cancelToken: cancelToken);
-    } catch (error) {
-      return SourceHealth.unavailable(message: _friendlyError(error));
+    if (site.retiredBridge) {
+      return SourceHealth.unavailable(message: '旧 JAR Bridge 已停用');
     }
+    return _checkCms(site.api, site.headers, cancelToken: cancelToken);
   }
 
   Future<SourceHealth> _checkConfig(
@@ -96,15 +99,26 @@ class SourceHealthChecker {
   }
 
   Future<SourceHealth> _checkCms(
-    String sourceUrl, {
+    String sourceUrl,
+    Map<String, String> headers, {
     CancelToken? cancelToken,
   }) async {
-    final site = SourceParser.wrapCmsUrl(sourceUrl).sites.single;
-    final origin = Uri.parse(site.api);
-    final headers = site.headers;
+    try {
+      final origin = UrlPolicy.requireCmsApiUrl(sourceUrl);
+      return await _probeCms(origin, headers, cancelToken: cancelToken);
+    } catch (error) {
+      return SourceHealth.unavailable(message: _friendlyError(error));
+    }
+  }
+
+  Future<SourceHealth> _probeCms(
+    Uri origin,
+    Map<String, String> headers, {
+    CancelToken? cancelToken,
+  }) async {
     Future<String> fetch(Map<String, dynamic> query) => getBoundedText(
       _dio,
-      site.api,
+      origin.toString(),
       queryParameters: query,
       headers: headers,
       sendTimeout: _requestTimeout,
@@ -150,7 +164,9 @@ class SourceHealthChecker {
       try {
         await _probePlayback(
           candidate,
-          headers: headers,
+          headersFor: (uri) => _sameOrigin(origin, uri)
+              ? headers
+              : _withoutSensitiveHeaders(headers),
           cancelToken: cancelToken,
         );
         return SourceHealth.available(
@@ -212,25 +228,29 @@ class SourceHealthChecker {
 
   Future<void> _probePlayback(
     Uri uri, {
-    Map<String, dynamic>? headers,
+    required Map<String, dynamic> Function(Uri) headersFor,
     CancelToken? cancelToken,
   }) async {
     final validated = UrlPolicy.requirePlaybackUrl(uri.toString());
     if (validated.path.toLowerCase().endsWith('.m3u8')) {
       await _probeHls(
         validated,
-        headers: headers,
+        headersFor: headersFor,
         depth: 0,
         cancelToken: cancelToken,
       );
     } else {
-      await _probeBinary(validated, headers: headers, cancelToken: cancelToken);
+      await _probeBinary(
+        validated,
+        headers: headersFor(validated),
+        cancelToken: cancelToken,
+      );
     }
   }
 
   Future<void> _probeHls(
     Uri playlist, {
-    Map<String, dynamic>? headers,
+    required Map<String, dynamic> Function(Uri) headersFor,
     required int depth,
     CancelToken? cancelToken,
   }) async {
@@ -239,7 +259,7 @@ class SourceHealthChecker {
     final response = await getBoundedTextResponse(
       _dio,
       playlist.toString(),
-      headers: headers,
+      headers: headersFor(playlist),
       sendTimeout: _requestTimeout,
       receiveTimeout: _requestTimeout,
       redirectValidator: (uri) => _validateRedirect(uri),
@@ -255,7 +275,11 @@ class SourceHealthChecker {
     final playlistBase = response.uri;
     final key = _hlsKeyUri(text, playlistBase);
     if (key != null) {
-      await _probeBinary(key, headers: headers, cancelToken: cancelToken);
+      await _probeBinary(
+        key,
+        headers: headersFor(key),
+        cancelToken: cancelToken,
+      );
     }
 
     final media = _firstHlsUri(text, playlistBase);
@@ -264,12 +288,16 @@ class SourceHealthChecker {
     if (_isMasterPlaylist(text)) {
       await _probeHls(
         media,
-        headers: headers,
+        headersFor: headersFor,
         depth: depth + 1,
         cancelToken: cancelToken,
       );
     } else {
-      await _probeBinary(media, headers: headers, cancelToken: cancelToken);
+      await _probeBinary(
+        media,
+        headers: headersFor(media),
+        cancelToken: cancelToken,
+      );
     }
   }
 

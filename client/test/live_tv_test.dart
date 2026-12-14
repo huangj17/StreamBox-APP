@@ -702,6 +702,83 @@ void main() {
     },
   );
 
+  testWidgets('TV: 两次刷新间节目开播不能预约，焦点回当前档，节目耗尽回频道', (tester) async {
+    await pumpApp(tester, guide: true);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focus(), 'live:epg:1');
+    clock = programme(1, 1).start;
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems, isEmpty);
+    expect(engines, isEmpty);
+    expect(find.text('节目 1-3'), findsOneWidget);
+    expect(focus(), 'live:epg:0');
+
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    clock = programme(1, 3).stop;
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems, isEmpty);
+    expect(find.byType(LiveEpgSlot), findsNothing);
+    expect(focus(), 'live:channel:0');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'live:channel:1');
+  });
+
+  testWidgets('TV: 预约时节目从第三档移到第二档，预约和焦点跟随同一节目', (tester) async {
+    await pumpApp(tester, guide: true);
+    for (var i = 0; i < 3; i++) {
+      await key(tester, LogicalKeyboardKey.arrowRight);
+    }
+    expect(focus(), 'live:epg:2');
+    clock = programme(1, 1).start;
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems.single.title, '节目 1-2');
+    expect(focus(), 'live:epg:1');
+    expect(find.text('OK 取消预约'), findsOneWidget);
+  });
+
+  testWidgets('TV: 按住确认键期间节目单刷新，松开不会预约同一位置的新节目', (tester) async {
+    await pumpApp(tester, guide: true);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+    clock = programme(1, 1).start;
+    await tester.pump(const Duration(seconds: 30));
+    await settle(tester);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(storage.reservationItems, isEmpty);
+    expect(engines, isEmpty);
+    expect(focus(), 'live:epg:0');
+  });
+
+  testWidgets('TV: 确认时节目单已改名，不能按相同时间或旧下标预约新节目', (tester) async {
+    await pumpApp(tester, guide: true);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(LiveScreen)),
+      listen: false,
+    );
+    final programmes = container
+        .read(liveEpgProvider)!
+        .of(liveChannels().first);
+    final old = programmes[1];
+    programmes[1] = EpgProgramme(
+      title: '临时调整',
+      start: old.start,
+      stop: old.stop,
+    );
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems, isEmpty);
+    expect(focus(), 'live:epg:0');
+    expect(find.text('临时调整'), findsOneWidget);
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(storage.reservationItems.single.title, '临时调整');
+  });
+
   testWidgets('TV: 节目单正在播出按 OK 全屏观看；播放器顶栏、信息条和频道列表显示节目', (tester) async {
     await pumpApp(tester, guide: true, lastIndex: 2);
     expect(focus(), 'live:channel:2');

@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
 import 'package:streambox/data/local/source_storage.dart';
+import 'package:streambox/data/local/storage_key.dart';
 import 'package:streambox/data/models/official_source_catalog.dart';
 import 'package:streambox/data/models/site.dart';
 import 'package:streambox/data/models/source_config.dart';
@@ -28,6 +30,76 @@ void main() {
 
     expect(storage.getAll(), [SourceStorage.officialUrl]);
     expect(storage.getSelected(), SourceStorage.defaultSelectedUrl);
+  });
+
+  test('多字节及超长 URL 的目录、仓库、配置隔离，删除后刷新不恢复', () async {
+    final first = 'https://订阅.example/${'片' * 95}';
+    final second = '$first${'a' * 300}';
+    expect(first.length, lessThan(255));
+    expect(utf8.encode(first).length, greaterThan(255));
+    for (final url in [first, second]) {
+      await storage.importCatalogSource(url, '标题 $url');
+      await storage.setSelectedWarehouse(url, '$url/仓库');
+      await storage.cacheConfig(url, const SourceConfig(sites: []));
+    }
+    final keys = Hive.box<String>('source_urls').keys.whereType<String>();
+    expect(keys.where((k) => k.startsWith('v2:')), hasLength(8));
+    expect(keys.every((k) => utf8.encode(k).length <= 255), isTrue);
+    await Hive.close();
+    await storage.init();
+    for (final url in [first, second]) {
+      expect(storage.getName(url), '标题 $url');
+      expect(storage.getSelectedWarehouse(url), '$url/仓库');
+      expect(storage.getCachedConfig(url)?.configUrl, url);
+    }
+    await storage.remove(first);
+    await storage.clearCachedConfig(second);
+    await Hive.close();
+    await storage.init();
+    await storage.importCatalogSource(first, '新标题');
+    expect(storage.getAll(), [second]);
+    expect(storage.getName(first), isNull);
+    expect(storage.getSelectedWarehouse(first), isNull);
+    expect(storage.getCachedConfig(first), isNull);
+    expect(storage.getCachedConfig(second), isNull);
+    expect(storage.getSelectedWarehouse(second), '$second/仓库');
+  });
+
+  test('旧 URL 键按字段迁移，保留已删除订阅的导入标记及中断前已写入的新值', () async {
+    const url = 'https://example.org/配置:源?q=a_b';
+    const removed = 'https://example.org/removed';
+    final box = Hive.box<String>('source_urls');
+    await storage.add(url);
+    await storage.setSelectedWarehouse(url, '新仓库');
+    await box.putAll({
+      '_wh:$url': '旧仓库',
+      '_name:$url': '旧标题',
+      '_config:$url': '{"sites":[]}',
+      '_catalog_imported:$removed': '1',
+      '_merged_lite:$removed': removed,
+      '_other:$url': '保留',
+    });
+    for (var i = 0; i < 2; i++) {
+      await Hive.close();
+      await storage.init();
+      expect(storage.getName(url), '旧标题');
+      expect(storage.getSelectedWarehouse(url), '新仓库');
+      expect(storage.getCachedConfig(url)?.configUrl, url);
+      await storage.importCatalogSource(removed, '已删除');
+      expect(storage.getAll(), [url]);
+      final migrated = Hive.box<String>('source_urls');
+      expect(migrated.get('_other:$url'), '保留');
+      expect(migrated.get(storageKeyFor(['_merged_lite:', removed])), removed);
+      expect(
+        migrated.keys.whereType<String>().where((k) => k.contains('https:')),
+        ['_other:$url'],
+      );
+    }
+    await storage.remove(url);
+    await Hive.close();
+    await storage.init();
+    expect(storage.getSelectedWarehouse(url), isNull);
+    expect(storage.getCachedConfig(url), isNull);
   });
 
   test('重复 Lite 订阅升级归入官方，保留缓存、其他订阅和 API 偏好，可手动恢复', () async {
@@ -66,7 +138,8 @@ void main() {
     expect(storage.getHomeSite(), api);
     expect(storage.getOfficialSnapshot()!.catalog.toJson(), catalog.toJson());
     expect(storage.getCachedConfig(lite)!.sites.single.identity, api);
-    expect(Hive.box<String>('source_urls').get('_merged_lite:$lite'), lite);
+    final archive = storageKeyFor(['_merged_lite:', lite]);
+    expect(Hive.box<String>('source_urls').get(archive), lite);
 
     await storage.add(lite);
     await storage.setSelected(lite);

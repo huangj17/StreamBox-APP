@@ -1,3 +1,5 @@
+import '../local/storage_key.dart';
+
 /// 收藏项，用于收藏列表展示和详情页收藏状态判断
 class FavoriteItem {
   final String videoId;
@@ -21,7 +23,10 @@ class FavoriteItem {
   });
 
   /// Hive 存储 key
-  String get storageKey => '${videoId}_$siteKey';
+  String get storageKey => keyFor(videoId, siteKey);
+
+  static String keyFor(String videoId, String siteKey) =>
+      videoStorageKey(videoId, siteKey);
 
   Map<String, dynamic> toMap() => {
     'videoId': videoId,
