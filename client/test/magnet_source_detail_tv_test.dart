@@ -117,7 +117,11 @@ class _Engine implements MagnetEngine {
 
 late _Engine _engine;
 
-Future<void> _pump(WidgetTester t, _Index index) async {
+Future<void> _pump(
+  WidgetTester t,
+  _Index index, {
+  VoidCallback? onDeactivate,
+}) async {
   _engine = _Engine();
   useTvScreen(t);
   _played = null;
@@ -126,20 +130,26 @@ Future<void> _pump(WidgetTester t, _Index index) async {
     routes: [
       GoRoute(
         path: '/magnet-player',
-        builder: (_, s) {
+        pageBuilder: (_, s) {
           final r = _played = s.extra! as MagnetPlayRequest;
-          return Center(child: Text('磁力播放 ${r.title} ${r.episode}'));
+          return sbPage(s, Center(child: Text('磁力播放 ${r.title} ${r.episode}')));
         },
       ),
       ShellRoute(
-        pageBuilder: (_, s, child) =>
-            sbPage(s, SbShell(location: s.uri.path, child: child)),
+        pageBuilder: (_, s, child) => sbPage(
+          s,
+          SbShell(location: s.uri.path, child: child),
+          name: 'shell',
+        ),
         routes: [
           GoRoute(
             path: '/library',
             pageBuilder: (_, s) => sbSectionPage(
               s,
-              PrivateSection(connection: _magnet, path: '/library'),
+              _MountProbe(
+                onDeactivate: onDeactivate,
+                child: PrivateSection(connection: _magnet, path: '/library'),
+              ),
             ),
           ),
         ],
@@ -171,6 +181,26 @@ Future<void> _pump(WidgetTester t, _Index index) async {
   await t.pumpAndSettle();
 }
 
+class _MountProbe extends StatefulWidget {
+  const _MountProbe({required this.child, this.onDeactivate});
+  final Widget child;
+  final VoidCallback? onDeactivate;
+
+  @override
+  State<_MountProbe> createState() => _MountProbeState();
+}
+
+class _MountProbeState extends State<_MountProbe> {
+  @override
+  void deactivate() {
+    widget.onDeactivate?.call();
+    super.deactivate();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 /// 片库第一张卡片进详情页
 Future<void> _openFirst(WidgetTester t) async {
   await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
@@ -182,6 +212,90 @@ Future<void> _openFirst(WidgetTester t) async {
 }
 
 void main() {
+  testWidgets('返回键已分发、片库刚被摘下但还没有 dispose：不再查旧页面的路由', (t) async {
+    final index = _Index();
+    index.routes['/api/v1/media/list'] = (_) => {
+      'items': [_card('m1', '电影', type: 'MOVIE')],
+      'total': 1,
+    };
+    index.routes['/api/v1/media/m1'] = (_) =>
+        _detail('m1', '电影', type: 'MOVIE', magnets: 1);
+    await _pump(t, index);
+    await _openFirst(t);
+    final listener = find.descendant(
+      of: find.byType(PrivateSection),
+      matching: find.byType(BackButtonListener),
+    );
+    final oldContext = t.element(listener);
+    final back = t.widget<BackButtonListener>(listener).onBackButtonPressed;
+    final shellBack = t
+        .widget<BackButtonListener>(
+          find.ancestor(
+            of: find.byType(PrivateSection),
+            matching: find.byType(BackButtonListener),
+          ),
+        )
+        .onBackButtonPressed;
+    late Future<List<bool>> handled;
+    await t.pumpWidget(
+      Builder(
+        builder: (_) {
+          expect(oldContext.mounted, isTrue);
+          handled = Future.wait([back(), shellBack()]);
+          return const SizedBox.shrink();
+        },
+      ),
+    );
+    expect(await handled, [false, false]);
+    expect(await back(), isFalse);
+    expect(await shellBack(), isFalse);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('连续打开多部电影再返回：转场不摘下片库，焦点按播放器、详情、海报逐层恢复', (t) async {
+    final index = _Index();
+    index.routes['/api/v1/media/list'] = (_) => {
+      'items': [
+        for (var i = 1; i <= 4; i++) _card('m$i', '电影$i', type: 'MOVIE'),
+      ],
+      'total': 4,
+    };
+    for (var i = 1; i <= 4; i++) {
+      index.routes['/api/v1/media/m$i'] = (_) =>
+          _detail('m$i', '电影$i', type: 'MOVIE', magnets: 1);
+    }
+    var deactivations = 0;
+    await _pump(t, index, onDeactivate: () => deactivations++);
+    final initial = deactivations;
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await t.pumpAndSettle();
+    final visited = <String>{};
+    for (var i = 1; i <= 4; i++) {
+      if (i > 1) {
+        await t.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+        await t.pumpAndSettle();
+      }
+      final card = FocusManager.instance.primaryFocus;
+      expect(home.focusLabel, startsWith('lib-card-'));
+      await t.sendKeyEvent(LogicalKeyboardKey.select);
+      await t.pumpAndSettle();
+      expect(home.focusLabel, 'private-detail-play');
+      await t.sendKeyEvent(LogicalKeyboardKey.select);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 80));
+      if (i.isEven) await t.pumpAndSettle();
+      expect(visited.add(_played!.media), isTrue);
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(home.focusLabel, 'private-detail-play');
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus, same(card));
+      expect(t.takeException(), isNull);
+    }
+    expect(deactivations, initial, reason: '播放器转场中片库应保留在原来的组件树上');
+  });
+
   testWidgets('剧集还没有资源：播放按钮写索引的搜索状态，搜到后自动出现分集文字卡片', (t) async {
     final index = _Index();
     var found = false;

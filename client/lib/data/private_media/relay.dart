@@ -6,6 +6,10 @@ import 'dart:math';
 import '../lan/phone_input_server.dart';
 import 'transport.dart';
 
+/// 本机播放可观察实际响应的偏移、处理流式正文。必须保持字节数和偏移不变。
+typedef RelayBody =
+    Stream<List<int>> Function(int offset, Stream<List<int>> source);
+
 /// One loopback capability for one direct-play resource. No client-supplied
 /// URL, path, cookie or authorization header selects the upstream request.
 /// The server's own redirects may leave its origin, without credentials (see
@@ -18,9 +22,11 @@ final class PrivateRelay {
     this._headers,
     this._foreign,
     this.uri, {
+    RelayBody? mapBody,
     bool lan = false,
     bool allowLoopback = false,
-  }) : _lan = lan,
+  }) : _mapBody = mapBody,
+       _lan = lan,
        _allowLoopback = allowLoopback;
 
   final HttpServer _server;
@@ -28,6 +34,7 @@ final class PrivateRelay {
   final Map<String, String> _headers;
   final ForeignMediaCheck _foreign;
   final Uri uri;
+  final RelayBody? _mapBody;
 
   /// 投屏用的局域网中转：只接受私网 IPv4 来的连接，不算播放会话
   final bool _lan;
@@ -47,6 +54,7 @@ final class PrivateRelay {
     Uri media,
     Map<String, String> headers, {
     ForeignMediaCheck foreign = PrivateTransport.publicHttps,
+    RelayBody? mapBody,
   }) async {
     PrivateTransport.checkUrl(base, media);
     final random = Random.secure();
@@ -67,6 +75,7 @@ final class PrivateRelay {
       Map.of(headers),
       foreign,
       uri,
+      mapBody: mapBody,
     );
     _live.add(uri);
     server.listen(relay._accept);
@@ -157,7 +166,7 @@ final class PrivateRelay {
 
   // dart:io decodes HTTP transfer framing. Re-frame an originally chunked
   // response so an upstream failure can't masquerade as a clean end of file.
-  static Stream<List<int>> _chunked(HttpClientResponse source) async* {
+  static Stream<List<int>> _chunked(Stream<List<int>> source) async* {
     await for (final bytes in source) {
       if (bytes.isEmpty) continue;
       yield ascii.encode('${bytes.length.toRadixString(16)}\r\n');
@@ -218,6 +227,22 @@ final class PrivateRelay {
         if (values != null) headers[name] = values.join(', ');
       }
       final source = await _open(client, request.method, headers);
+      Stream<List<int>> body = source;
+      if (_mapBody != null && request.method == 'GET') {
+        final encoding = source.headers.value(
+          HttpHeaders.contentEncodingHeader,
+        );
+        if (encoding == null || encoding == 'identity') {
+          if (source.statusCode == HttpStatus.ok) {
+            body = _mapBody(0, source);
+          } else if (source.statusCode == HttpStatus.partialContent) {
+            final range = source.headers.value(HttpHeaders.contentRangeHeader);
+            final start = RegExp(r'^bytes (\d+)-').firstMatch(range ?? '')?[1];
+            final offset = int.tryParse(start ?? '');
+            if (offset != null) body = _mapBody(offset, source);
+          }
+        }
+      }
       final chunked =
           source.headers.chunkedTransferEncoding &&
           request.method != 'HEAD' &&
@@ -245,7 +270,7 @@ final class PrivateRelay {
       socket.add(latin1.encode(head.toString()));
       started = true;
       await socket.flush();
-      await socket.addStream(chunked ? _chunked(source) : source);
+      await socket.addStream(chunked ? _chunked(body) : body);
       await socket.close();
     } catch (_) {
       if (!started && downstream != null && _closing == null) {

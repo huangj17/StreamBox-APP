@@ -37,6 +37,9 @@ class RqbitException implements Exception {
 
   bool get notFound => status == 404 || kind == 'torrent_not_found';
 
+  bool get initializingConflict =>
+      message.toLowerCase().contains("can't update initializing torrent");
+
   @override
   String toString() => 'RqbitException($status, $kind, $message)';
 }
@@ -48,6 +51,7 @@ class RqbitFile {
     required this.path,
     required this.length,
     this.padding = false,
+    this.included,
   });
 
   /// 种子 info 里 files 的原始顺序（`/stream/{index}`）
@@ -59,6 +63,9 @@ class RqbitFile {
 
   /// BEP 47 的填充文件，不是真文件
   final bool padding;
+
+  /// 添加返回的是引擎当前的选择（复用旧种子时可能不是这次要求的文件）。
+  final bool? included;
 }
 
 /// 添加（或只列文件）的结果
@@ -89,6 +96,7 @@ class RqbitTorrent {
                   _ => f['name'] as String? ?? '',
                 },
                 length: (f['length'] as num?)?.toInt() ?? 0,
+                included: f['included'] is bool ? f['included'] as bool : null,
                 padding: switch (f['attributes']) {
                   final Map a => a['padding'] == true,
                   _ => false,
@@ -107,6 +115,9 @@ class RqbitTorrent {
   final String name;
   final List<RqbitFile> files;
 
+  bool selectsOnly(int index) =>
+      files.every((f) => f.padding || f.included == (f.index == index));
+
   /// 只列文件（list_only）时找到的节点，正式添加时交回去能更快连上
   final List<String> seenPeers;
 }
@@ -115,6 +126,7 @@ class RqbitTorrent {
 class RqbitStats {
   const RqbitStats({
     required this.state,
+    this.initializingPaused = false,
     this.progressBytes = 0,
     this.totalBytes = 0,
     this.fileProgress = const [],
@@ -145,6 +157,7 @@ class RqbitStats {
     final fp = j['file_progress'];
     return RqbitStats(
       state: j['state'] as String? ?? '',
+      initializingPaused: j['initializing_paused'] == true,
       progressBytes: asInt(j['progress_bytes']) ?? 0,
       totalBytes: asInt(j['total_bytes']) ?? 0,
       fileProgress: [
@@ -161,6 +174,7 @@ class RqbitStats {
 
   /// initializing（校验已有数据）/ live / paused / error
   final String state;
+  final bool initializingPaused;
   final int progressBytes;
   final int totalBytes;
 
@@ -221,6 +235,29 @@ class RqbitClient {
   /// 播放器要读的流（不带认证，交给中转）
   Uri streamUri(String id, int fileIndex) =>
       _uri('torrents/${_id(id)}/stream/$fileIndex');
+
+  /// rqbit 9.1 的活跃流会优先调度读取位置附近的分片。响应头会立即返回，
+  /// 必须保持读取直到正文到达或取消，不能只发 HEAD。数据由 rqbit 自己缓存。
+  Future<void> primeRange(
+    String id,
+    int fileIndex, {
+    required int start,
+    required int end,
+    required CancelToken cancel,
+  }) async {
+    final response = await _dio.getUri<ResponseBody>(
+      streamUri(id, fileIndex),
+      cancelToken: cancel,
+      options: Options(
+        headers: {..._auth, HttpHeaders.rangeHeader: 'bytes=$start-$end'},
+        followRedirects: false,
+        validateStatus: (status) => status == HttpStatus.partialContent,
+        receiveDataWhenStatusError: false,
+        responseType: ResponseType.stream,
+      ),
+    );
+    await response.data!.stream.drain<void>();
+  }
 
   /// `GET /`：`{server: rqbit, version: 9.1.0}`
   Future<Map<String, dynamic>> hello({Duration? timeout}) =>
@@ -288,15 +325,41 @@ class RqbitClient {
   }
 
   /// 只下载这些文件
-  Future<void> selectFiles(String id, List<int> files) => _json(
-    'POST',
-    'torrents/${_id(id)}/update_only_files',
-    body: utf8.encode(jsonEncode({'only_files': files})),
-    contentType: 'application/json',
-  );
+  Future<void> selectFiles(String id, List<int> files, {CancelToken? cancel}) =>
+      _json(
+        'POST',
+        'torrents/${_id(id)}/update_only_files',
+        body: utf8.encode(jsonEncode({'only_files': files})),
+        contentType: 'application/json',
+        cancel: cancel,
+      );
 
-  Future<RqbitStats> stats(String id) async =>
-      RqbitStats.fromJson(await _json('GET', 'torrents/${_id(id)}/stats/v1'));
+  Future<RqbitStats> stats(String id, {CancelToken? cancel}) async =>
+      RqbitStats.fromJson(
+        await _json('GET', 'torrents/${_id(id)}/stats/v1', cancel: cancel),
+      );
+
+  /// 默认响应是给网页画图用的 SVG，二进制响应才有逐片的校验状态。
+  Future<Uint8List?> haves(
+    String id, {
+    required int count,
+    CancelToken? cancel,
+  }) async {
+    const binary = 'application/octet-stream';
+    final res = await _send(
+      'GET',
+      'torrents/${_id(id)}/haves',
+      accept: binary,
+      type: ResponseType.bytes,
+      timeout: const Duration(seconds: 2),
+      cancel: cancel,
+    );
+    if (res.headers.value(HttpHeaders.contentTypeHeader) != binary ||
+        res.headers.value('x-bitfield-len') != '$count') {
+      return null;
+    }
+    return res.data as Uint8List;
+  }
 
   /// 种子文件内容（缓存起来，下次不用再等元数据）
   Future<Uint8List> metadata(String id) async {
@@ -309,8 +372,10 @@ class RqbitClient {
   }
 
   /// 继续下载；已经在下载时不算错
-  Future<void> start(String id) =>
-      _quiet(() => _json('POST', 'torrents/${_id(id)}/start'), 'already');
+  Future<void> start(String id, {CancelToken? cancel}) => _quiet(
+    () => _json('POST', 'torrents/${_id(id)}/start', cancel: cancel),
+    'already',
+  );
 
   /// 暂停；已经暂停时不算错
   Future<void> pause(String id) =>
@@ -388,6 +453,7 @@ class RqbitClient {
     Map<String, String>? query,
     List<int>? body,
     String? contentType,
+    String? accept,
     Duration? timeout,
     CancelToken? cancel,
     ResponseType type = ResponseType.plain,
@@ -401,6 +467,7 @@ class RqbitClient {
           method: method,
           headers: {
             ..._auth,
+            HttpHeaders.acceptHeader: ?accept,
             if (body != null) Headers.contentLengthHeader: body.length,
             Headers.contentTypeHeader: ?contentType,
           },

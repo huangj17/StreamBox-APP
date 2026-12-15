@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/data/magnet/magnet_cache.dart';
 import 'package:streambox/data/magnet/magnet_file_pick.dart';
 import 'package:streambox/data/magnet/magnet_models.dart';
+import 'package:streambox/data/magnet/magnet_pieces.dart';
 import 'package:streambox/data/magnet/magnet_stream_service.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_client.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
@@ -92,13 +93,20 @@ class _FakeRqbit {
   int addStatus = 200;
   int resolveStatus = 200;
   _Gate? statsGate;
+  _Gate? streamGate;
+  final ranges = <String?>[];
   _Gate? pauseGate;
   _Gate? forgetGate;
 
   /// 用种子文件（不是磁力）添加时回的 infoHash（模拟种子文件对不上）
   String? torrentHash;
   String state = 'live';
-  final metadata = Uint8List.fromList(utf8.encode('d4:infod4:name4:showee'));
+  bool initializingPaused = false;
+  bool conflictOnce = false;
+  String? selectError;
+  var metadata = Uint8List.fromList(utf8.encode('d4:infod4:name4:showee'));
+  int bitCount = 10;
+  List<int> bits = [0x8d, 0x40];
 
   RqbitEndpoint get endpoint => RqbitEndpoint(
     base: Uri.parse('http://127.0.0.1:${_server.port}/'),
@@ -179,7 +187,17 @@ class _FakeRqbit {
         case 'forget':
           await forgetGate?.wait();
           return json({});
-        case 'update_only_files' || 'delete':
+        case 'update_only_files':
+          if (state == 'initializing' || conflictOnce) {
+            conflictOnce = false;
+            return error(
+              "error updating only_files: can't update initializing torrent",
+              500,
+            );
+          }
+          if (selectError != null) return error(selectError!, 400);
+          return json({});
+        case 'delete':
           return json({});
         case 'start':
           if (state == 'live') return error('torrent is already live', 400);
@@ -194,10 +212,19 @@ class _FakeRqbit {
           res.headers.contentType = ContentType.binary;
           res.add(metadata);
           return res.close();
+        case 'haves':
+          if (req.headers.value('accept') != 'application/octet-stream') {
+            return error('binary required', 406);
+          }
+          res.headers.contentType = ContentType.binary;
+          res.headers.set('x-bitfield-len', bitCount);
+          res.add(bits);
+          return res.close();
         case 'stats':
           await statsGate?.wait();
           return json({
             'state': state,
+            'initializing_paused': initializingPaused,
             'file_progress': [900, 250],
             'error': null,
             'progress_bytes': 250,
@@ -217,9 +244,14 @@ class _FakeRqbit {
           });
         case 'stream':
           final range = req.headers.value('range');
+          ranges.add(range);
           res.statusCode = range == null ? 200 : 206;
           res.headers.set('accept-ranges', 'bytes');
           if (range != null) res.headers.set('content-range', 'bytes 0-3/10');
+          if (streamGate case final gate?) {
+            await res.flush();
+            await gate.wait();
+          }
           res.add(utf8.encode('abcd'));
           return res.close();
       }
@@ -652,9 +684,16 @@ void main() {
     test('中转带上认证读流，播放器只看到本机令牌地址', () async {
       final media = client.streamUri(_hash, 1);
       expect(media.path, '/torrents/$_hash/stream/1');
-      final relay = await PrivateRelay.start(rq.endpoint.base, media, {
-        'authorization': rq.endpoint.authorization,
-      });
+      final offsets = <int>[];
+      final relay = await PrivateRelay.start(
+        rq.endpoint.base,
+        media,
+        {'authorization': rq.endpoint.authorization},
+        mapBody: (offset, source) {
+          offsets.add(offset);
+          return source;
+        },
+      );
       addTearDown(relay.close);
       expect(relay.uri.userInfo, isEmpty);
       expect(relay.uri.toString(), isNot(contains('torrents')));
@@ -668,6 +707,7 @@ void main() {
       expect(utf8.decode(body), 'abcd');
       final hit = rq.named('1').single;
       expect(hit.auth, rq.endpoint.authorization);
+      expect(offsets, [0]);
     });
   });
 
@@ -916,6 +956,7 @@ void main() {
 
     MagnetStreamService make({
       Duration metadataTimeout = const Duration(seconds: 5),
+      Duration initializationTimeout = const Duration(seconds: 5),
       Duration idleShutdown = const Duration(minutes: 10),
     }) {
       final s = MagnetStreamService(
@@ -923,6 +964,7 @@ void main() {
         cache: cache,
         cacheLimit: () => limit,
         metadataTimeout: metadataTimeout,
+        initializationTimeout: initializationTimeout,
         idleShutdown: idleShutdown,
       );
       addTearDown(s.dispose);
@@ -948,6 +990,282 @@ void main() {
       limit = 10 * _gib;
     });
     tearDown(() => rq.close());
+
+    test('位图按高位优先，跳过上集和填充，截断跨文件分片并保留中间空洞', () async {
+      rq.files.insert(1, {
+        'name': 'padding',
+        'length': 50,
+        'attributes': {'padding': true},
+      });
+      rq.metadata = Uint8List.fromList(
+        ascii.encode('d4:infod5:filesld6:lengthi900eee12:piece lengthi200eee'),
+      );
+      final service = make();
+      final stream = await service.prepare(source(), season: 1, episode: 2);
+      expect(stream.fileIndex, 2);
+      final pieces = await service.cachedPieces(stream);
+      // 第 0、4、5、7、9 片已校验。第 0 片和本集无关，4、9 两片只有部分落在本集。
+      expect(pieces?.bytes, 600);
+      expect(pieces?.ranges, [(0.0, .25), (.45, .65), (.85, 1.0)]);
+      expect(rq.named('haves').single.auth, rq.endpoint.authorization);
+      expect(rq.named('metadata'), isEmpty);
+      rq.bits = [0xff, 0xff];
+      expect((await service.cachedPieces(stream))?.ranges, [(0.0, 1.0)]);
+      rq.bits = [0, 0];
+      expect((await service.cachedPieces(stream))?.ranges, isEmpty);
+      rq.bits = [0xff];
+      expect(await service.cachedPieces(stream), isNull);
+      rq.bitCount = 8;
+      expect(await service.cachedPieces(stream), isNull);
+      await service.release(stream);
+    });
+
+    test('种子缺少可信的分片长度时不猜测，忽略注释里伪装的字段', () {
+      for (final metadata in [
+        'd7:comment19:12:piece lengthi10e4:infodee',
+        'd4:infod12:piece lengthi0eee',
+        'd4:infod12:piece lengthi200',
+        'd4:infod6:pieces99999:x',
+      ]) {
+        expect(
+          MagnetPieceLayout.fromTorrent(
+            Uint8List.fromList(ascii.encode(metadata)),
+            offset: 0,
+            length: 100,
+            total: 100,
+          ),
+          isNull,
+        );
+      }
+    });
+
+    test('重开已缓存的一集：等校验完成，已选对文件不再提交 only_files', () async {
+      final service = make();
+      final first = await service.prepare(source(), episode: 2);
+      await cache.saved.future;
+      await service.release(first);
+      rq.requests.clear();
+      rq.files[0]['included'] = false;
+      rq.files[1]['included'] = true;
+      rq.state = 'initializing';
+      final checking = Completer<void>();
+      final opening = service.prepare(
+        source(),
+        episode: 2,
+        onStage: (stage) {
+          if (stage == MagnetPrepareStage.checking) checking.complete();
+        },
+      );
+      await checking.future.timeout(const Duration(seconds: 2));
+      expect(service.active, isEmpty);
+      expect(rq.named('update_only_files'), isEmpty);
+      rq.state = 'live';
+      final reopened = await opening;
+      expect(reopened.fileIndex, 1);
+      expect(rq.named('update_only_files'), isEmpty);
+      expect(rq.named('resolve_magnet'), isEmpty);
+      await service.release(reopened);
+    });
+
+    test('暂停在校验中的合集：先恢复校验，再从上集切到本集', () async {
+      final service = make();
+      rq.state = 'initializing';
+      rq.initializingPaused = true;
+      rq.files[0]['included'] = true;
+      rq.files[1]['included'] = false;
+      final stream = await service.prepare(source(), episode: 2);
+      final start = rq.named('start').single;
+      final change = rq.named('update_only_files').single;
+      expect(rq.requests.indexOf(start), lessThan(rq.requests.indexOf(change)));
+      expect(jsonDecode(utf8.decode(change.body)), {
+        'only_files': [1],
+      });
+      expect(stream.fileIndex, 1);
+      await service.release(stream);
+    });
+
+    test('查询就绪后更新仍撞上初始化时重试，其他拒绝不盲目重试', () async {
+      final service = make();
+      rq.conflictOnce = true;
+      final stream = await service.prepare(source(), episode: 1);
+      expect(rq.named('update_only_files'), hasLength(2));
+      await service.release(stream);
+      rq.requests.clear();
+      rq.selectError = 'only_files contains invalid value';
+      await expectLater(
+        service.prepare(source(), episode: 2),
+        throwsA(
+          isA<MagnetPrepareException>().having(
+            (e) => e.kind,
+            'kind',
+            MagnetPrepareFailure.rejected,
+          ),
+        ),
+      );
+      expect(rq.named('update_only_files'), hasLength(1));
+    });
+
+    test('校验中取消，不再更新文件', () async {
+      rq.state = 'initializing';
+      final service = make();
+      final cancel = CancelToken();
+      await expectLater(
+        service.prepare(
+          source(),
+          episode: 1,
+          cancel: cancel,
+          onStage: (stage) {
+            if (stage == MagnetPrepareStage.checking) cancel.cancel();
+          },
+        ),
+        throwsA(
+          isA<DioException>().having(
+            (e) => e.type,
+            'type',
+            DioExceptionType.cancel,
+          ),
+        ),
+      );
+      expect(service.active, isEmpty);
+      expect(rq.named('update_only_files'), isEmpty);
+    });
+
+    test('校验有独立超时，不误报元数据失败', () async {
+      rq.state = 'initializing';
+      final service = make(
+        initializationTimeout: const Duration(milliseconds: 100),
+      );
+      await expectLater(
+        service.prepare(source(), episode: 1),
+        throwsA(
+          isA<MagnetPrepareException>().having(
+            (e) => e.message,
+            'message',
+            contains('校验本机缓存超时'),
+          ),
+        ),
+      );
+      expect(rq.named('update_only_files'), isEmpty);
+      expect(service.active, isEmpty);
+    });
+
+    test('续播 11:33：跳过已校验的头尾，按历史时长从续播窗口首个缺口顺序预读', () async {
+      final service = make();
+      rq.files[1]['length'] = 1440 << 20;
+      final stream = await service.prepare(source(), episode: 2);
+      final ready = Completer<void>();
+      await service.prioritizeStartup(
+        stream,
+        position: const Duration(minutes: 11, seconds: 33),
+        duration: const Duration(minutes: 24),
+        pieces: (
+          bytes: 10 << 20,
+          ranges: [
+            (0.0, 4 / 1440),
+            (692 / 1440, 694 / 1440),
+            (696 / 1440, 699 / 1440),
+            (1439 / 1440, 1.0),
+          ],
+        ),
+        until: ready.future,
+      );
+      ready.complete();
+      expect(rq.ranges, ['bytes=${694 << 20}-${(701 << 20) - 1}']);
+      await service.release(stream);
+    });
+
+    test('缺少时长时从头填空洞；启动窗口、尾部索引都已缓存则不重复读取', () async {
+      final service = make();
+      rq.files[1]['length'] = 16 << 20;
+      final stream = await service.prepare(source(), episode: 2);
+      final ready = Completer<void>();
+      await service.prioritizeStartup(
+        stream,
+        position: const Duration(minutes: 11),
+        pieces: (bytes: 5 << 20, ranges: [(0.0, .25), (15 / 16, 1.0)]),
+        until: ready.future,
+      );
+      expect(rq.ranges, ['bytes=4194304-8388607']);
+      rq.ranges.clear();
+      await service.prioritizeStartup(
+        stream,
+        pieces: (bytes: 9 << 20, ranges: [(0.0, .5), (15 / 16, 1.0)]),
+        until: ready.future,
+      );
+      ready.complete();
+      expect(rq.ranges, isEmpty);
+      await service.release(stream);
+    });
+
+    test('MKV 从头只预读连续片头，续播则包含 Cues 和目标窗口', () async {
+      final service = make();
+      rq.files[1]['length'] = 64 << 20;
+      final stream = await service.prepare(source(), season: 1, episode: 2);
+      final ready = Completer<void>();
+      await service.prioritizeStartup(stream, until: ready.future);
+      expect(rq.ranges, ['bytes=0-8388607']);
+      rq.ranges.clear();
+      await service.prioritizeStartup(
+        stream,
+        until: ready.future,
+        position: const Duration(minutes: 1),
+        duration: const Duration(minutes: 2),
+      );
+      ready.complete();
+      expect(
+        rq.ranges,
+        unorderedEquals([
+          'bytes=0-262143',
+          'bytes=${31 << 20}-${(40 << 20) - 1}',
+          'bytes=${63 << 20}-${(64 << 20) - 1}',
+        ]),
+      );
+      await service.release(stream);
+    });
+
+    test('MP4 从头仍预读所选集的连续窗口和尾部索引，使用有界 Range 和本机认证', () async {
+      final service = make();
+      rq.files[1]['length'] = 16 << 20;
+      rq.files[1]['components'] = ['Show', 'Show.S01E02.1080p.mp4'];
+      final stream = await service.prepare(source(), season: 1, episode: 2);
+      final ready = Completer<void>();
+      await service.prioritizeStartup(stream, until: ready.future);
+      ready.complete();
+      expect(
+        rq.ranges,
+        unorderedEquals(['bytes=0-8388607', 'bytes=15728640-16777215']),
+      );
+      final reads = rq.requests.where((r) => r.segs.contains('stream'));
+      expect(reads, hasLength(2));
+      for (final read in reads) {
+        expect(read.method, 'GET');
+        expect(read.path, '/torrents/$_hash/stream/1');
+        expect(read.auth, rq.endpoint.authorization);
+      }
+      await service.release(stream);
+    });
+
+    test('小文件只读一次；收到响应头后仍在等分片时，媒体就绪可立即取消预读', () async {
+      final service = make();
+      final stream = await service.prepare(source(), season: 1, episode: 1);
+      final gate = rq.streamGate = _Gate();
+      final ready = Completer<void>();
+      var done = false;
+      final work = service
+          .prioritizeStartup(stream, until: ready.future)
+          .whenComplete(() => done = true);
+      try {
+        await gate.entered.future.timeout(const Duration(seconds: 2));
+        expect(rq.ranges, ['bytes=0-899']);
+        expect(done, isFalse);
+        ready.complete();
+        await work.timeout(const Duration(seconds: 2));
+        expect(rq.state, 'live');
+      } finally {
+        gate.resume.complete();
+        await service.release(stream);
+      }
+    });
 
     test('索引给了文件：直接添加只下这个文件，存下种子文件', () async {
       final service = make();
@@ -981,7 +1299,7 @@ void main() {
           'only_files': [1],
         },
       );
-      expect(rq.named('start'), hasLength(1));
+      expect(rq.named('start'), isEmpty, reason: 'live 无需再次启动');
       expect(service.active, {_hash});
       await cache.saved.future;
       expect(await cache.torrentFile(_hash), rq.metadata);
@@ -1179,6 +1497,7 @@ void main() {
       final gate = rq.statsGate = _Gate();
       final releasing = service.release(old);
       await gate.entered.future;
+      rq.statsGate = null; // 只挂起旧流的统计，新一集应能独立检查初始化状态。
       final next = await service.prepare(source(), episode: 2);
       gate.resume.complete();
       await releasing;
@@ -1219,11 +1538,11 @@ void main() {
       await pause.entered.future;
       final preparing = service.prepare(source(), episode: 2);
       await pumpEventQueue();
-      expect(rq.named('start'), hasLength(1));
+      expect(rq.named('start'), isEmpty);
       pause.resume.complete();
       await releasing;
       await preparing;
-      expect(rq.named('start'), hasLength(2));
+      expect(rq.named('start'), hasLength(1));
       expect(rq.state, 'live');
     });
 
@@ -1276,7 +1595,7 @@ void main() {
       await gate.entered.future;
       final preparing = service.prepare(source(), episode: 2);
       await pumpEventQueue();
-      expect(rq.named('start'), hasLength(1));
+      expect(rq.named('start'), isEmpty);
       gate.resume.complete();
       expect(await clear, isFalse);
       await preparing;
@@ -1392,7 +1711,7 @@ void main() {
       await service.release(stream);
 
       rq.requests.clear();
-      await service.prepare(
+      final next = await service.prepare(
         source(),
         season: 1,
         episode: 1,
@@ -1402,6 +1721,7 @@ void main() {
       for (final r in rq.adds) {
         expect(r.body, fromIndex);
       }
+      await service.release(next);
     });
 
     test('索引的种子文件对不上、拿不到：照常用磁力', () async {
@@ -1430,13 +1750,14 @@ void main() {
       final other = make();
       await Directory('${tmp.path}/downloads/$_hash').delete(recursive: true);
       rq.requests.clear();
-      await other.prepare(
+      final fallback = await other.prepare(
         source(),
         season: 1,
         episode: 1,
         torrentFile: () => throw Exception('连不上索引'),
       );
       expect(utf8.decode(rq.adds.first.body), startsWith('magnet:'));
+      await other.release(fallback);
     });
 
     test('预热：启动引擎，没人播时照样过一会儿关掉；启动失败不报错', () async {

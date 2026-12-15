@@ -84,7 +84,7 @@ class _Browser extends StatefulWidget {
   State<_Browser> createState() => _BrowserState();
 }
 
-class _BrowserState extends State<_Browser> {
+class _BrowserState extends State<_Browser> with SbTreeAttachment {
   final _stack = <({PrivateItem item, FocusNode? from})>[];
 
   @override
@@ -100,16 +100,22 @@ class _BrowserState extends State<_Browser> {
   }
 
   void _openFolder(PrivateItem item, [FocusNode? origin]) {
+    if (!attachedToTree) return;
     final from = origin ?? FocusManager.instance.primaryFocus;
     setState(() => _stack.add((item: item, from: from)));
   }
 
   void _up() {
-    if (_stack.isEmpty) return;
+    if (!attachedToTree || _stack.isEmpty) return;
     final from = _stack.last.from;
     setState(_stack.removeLast);
+    final depth = _stack.length;
     sbAfterFrame((_) {
-      if (!mounted) return;
+      if (!attachedToTree ||
+          _stack.length != depth ||
+          !_routeVisible(context)) {
+        return;
+      }
       if (sbNodeAlive(from) && from!.canRequestFocus) {
         from.requestFocus();
         return;
@@ -123,7 +129,9 @@ class _BrowserState extends State<_Browser> {
 
   Future<bool> _back() async {
     // 一级分区在嵌套 Navigator 中：上层有片子菜单、输入框或播放器时必须先退上层。
-    if (_stack.isEmpty || !_routeVisible(context)) return false;
+    if (!attachedToTree || _stack.isEmpty || !_routeVisible(context)) {
+      return false;
+    }
     _up();
     return true;
   }

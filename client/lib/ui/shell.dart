@@ -26,7 +26,27 @@ class SbShell extends StatefulWidget {
   State<SbShell> createState() => _SbShellState();
 }
 
-class _SbShellState extends State<SbShell> {
+/// 外壳和分区都可能收到已经在分发中的返回键。BackButtonListener 在 dispose
+/// 才注销，而 deactivate 后 mounted 仍为真，此时不能再用 context 查路由。
+mixin SbTreeAttachment<T extends StatefulWidget> on State<T> {
+  bool _attached = true;
+
+  bool get attachedToTree => _attached && mounted;
+
+  @override
+  void deactivate() {
+    _attached = false;
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _attached = true;
+  }
+}
+
+class _SbShellState extends State<SbShell> with SbTreeAttachment {
   final _nav = SbNavController();
   final _toTop = _Signal();
   final _entry = <SbSection, FocusNode>{};
@@ -81,6 +101,7 @@ class _SbShellState extends State<SbShell> {
   }
 
   Future<bool> _onBack() async {
+    if (!attachedToTree) return false;
     final route = ModalRoute.of(context);
     if (route != null && !route.isCurrent) return false;
     if (!_nav.hasFocus) {

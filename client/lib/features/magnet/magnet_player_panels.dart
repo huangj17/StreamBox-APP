@@ -5,50 +5,26 @@ part of 'magnet_player_screen.dart';
 
 const _magnetPickCloseDelay = Duration(milliseconds: 160);
 
-/// 打开一条磁力资源走到了哪一步。前几步按时间估，下载那一步跟着 rqbit 报的
-/// 真实数据走（节点数、这个文件下载了多少）。
-enum _MagnetStage {
-  query(.05, 1500),
-  engine(.12, 3000),
-  metadata(.30, 40000),
-  download(.40, 15000),
-  starting(.96, 3000);
-
-  const _MagnetStage(this.ceiling, this.millis);
-
-  /// 这一步走完时停在哪
-  final double ceiling;
-
-  /// 走到 [ceiling] 大概要多久
-  final int millis;
-}
-
-/// 播放器起播要先下载这么多（估计值：开头的索引和头几秒画面）
-int _bufferTarget(int fileLength) {
-  const min = 8 << 20, max = 48 << 20;
-  final want = (fileLength * 0.01).round().clamp(min, max);
-  return fileLength > 0 && fileLength < want ? fileLength : want;
-}
+enum _MagnetStage { query, engine, metadata, checking, download, starting }
 
 extension _MagnetPanels on _MagnetPlayerScreenState {
-  /// 起播缓冲的百分比（0–1）
-  double _bufferFraction(_Session s) {
-    final st = s.stream;
-    if (st == null) return 0;
-    return (s.downloaded / _bufferTarget(st.fileLength)).clamp(0.0, 1.0);
-  }
-
-  double _ringCeiling(_Session? s) {
-    if (_stage == _MagnetStage.download && s != null && s.downloaded > 0) {
-      return .40 + .52 * _bufferFraction(s);
+  String? _cacheNote(_Session s) {
+    final cache = s.fileCache;
+    if (cache == null) return null;
+    final (:bytes, :total) = cache;
+    // 向下取到 0.1%，最后一个分片通过校验前不能显示 100%。
+    final tenths = bytes * 1000 ~/ total;
+    final percent = tenths == 0 && bytes > 0
+        ? '<0.1'
+        : (tenths / 10).toStringAsFixed(tenths % 10 == 0 ? 0 : 1);
+    String size(int n) {
+      if (n < 1024) return '$n B';
+      if (n < 1 << 20) return '${n ~/ 1024} KB';
+      return magnetSize(n);
     }
-    return _stage.ceiling;
-  }
 
-  Duration _ringDuration(_Session? s) =>
-      _stage == _MagnetStage.download && s != null && s.downloaded > 0
-      ? const Duration(milliseconds: 900)
-      : Duration(milliseconds: _stage.millis);
+    return '已缓存 ${size(bytes)} / ${size(total)}（$percent%）';
+  }
 
   String _stageText(_Session? s) {
     final waited = _stageAge >= 3 ? ' · 已等 $_stageAge 秒' : '';
@@ -59,36 +35,41 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
         return '正在启动磁力引擎';
       case _MagnetStage.metadata:
         return '正在获取元数据$waited';
+      case _MagnetStage.checking:
+        return '正在校验已缓存的部分$waited';
       case _MagnetStage.starting:
-        return '即将开始播放';
       case _MagnetStage.download:
-        final stats = s?.stats;
-        if (s == null || stats == null) return '正在连接节点$waited';
-        if (stats.initializing) return '正在校验已缓存的部分';
-        if (s.complete) return '已经下载完，正在打开';
-        final peers = stats.livePeers ?? 0;
-        final speed = stats.downloadSpeed;
-        final tail = [
-          '$peers 个节点',
-          if (speed != null && speed > 0) magnetSpeed(speed),
+        if (s == null) return '正在连接节点$waited';
+        final stats = s.stats;
+        if (stats?.initializing == true) return '正在校验已缓存的部分$waited';
+        final peers = stats?.livePeers ?? 0;
+        final ahead = s.progress.bufferAhead.inSeconds;
+        return [
+          if (ahead > 0)
+            '已缓冲 $ahead 秒，等待起播'
+          else if (_stage == _MagnetStage.starting)
+            '正在等待首帧'
+          else if (peers == 0 && (s.fileCache?.bytes ?? s.downloaded) == 0)
+            '正在连接节点'
+          else
+            '正在读取视频信息',
+          if (s.sincePrepared >= 3) '已等 ${s.sincePrepared} 秒',
         ].join(' · ');
-        if (peers == 0 && s.downloaded == 0) return '正在连接节点$waited';
-        return '正在缓冲 ${(_bufferFraction(s) * 100).floor()}% · $tail';
     }
   }
 
-  /// 控件上的一行小字：资源、下载进度、速度、节点
+  /// 控件上的一行小字：文件缓存量、当前位置往后能播多久、资源和下载状态。
   String _downloadNote(_Session s) {
     final stats = s.stats;
+    final ahead = s.progress.bufferAhead.inSeconds;
     return [
-      magnetSourceTitle(s.source),
-      if (s.complete)
-        '已下载完'
-      else if (stats != null) ...[
-        '已下载 ${(s.fileFraction * 100).floor()}%',
-        if ((stats.downloadSpeed ?? 0) > 0) magnetSpeed(stats.downloadSpeed!),
+      ?_cacheNote(s),
+      if (s.started && ahead > 0) '已缓冲 $ahead 秒',
+      if (stats != null && !s.complete) ...[
         if (stats.livePeers != null) '${stats.livePeers} 个节点',
+        if ((stats.downloadSpeed ?? 0) > 0) magnetSpeed(stats.downloadSpeed!),
       ],
+      magnetSourceTitle(s.source),
     ].join(' · ');
   }
 
@@ -461,6 +442,129 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
   }
 
   // ───────────────────────── 控件行 ─────────────────────────
+
+  /// 起播和播放共用底栏。起播时只画文件分片，不让焦点落到尚不能跳转的轨道上。
+  Widget _playerPanel(BuildContext context, _Session? s, double side) {
+    final started = s?.started == true;
+    final passive = started && !_controls;
+    final progress = s != null && started
+        ? s.progress
+        : const PlaybackProgressState();
+    final ranges = s?.cachedRanges ?? const <(double, double)>[];
+    return SafeArea(
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(side, 0, side, side / 2),
+          child: IgnorePointer(
+            ignoring: passive,
+            child: Glass(
+              over: GlassOver.video,
+              dark: true,
+              radius: 36,
+              padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    _title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: SbText.h3,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    s == null ? '正在打开磁力资源' : _downloadNote(s),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: SbText.sub,
+                  ),
+                  const SizedBox(height: 1),
+                  if (s != null && started && !passive)
+                    PlayerSeekBar(
+                      controller: _seekBar,
+                      focusNode: _seekNode,
+                      position: s.position,
+                      duration: s.duration,
+                      buffered: progress.bufferedRatio,
+                      cachedRanges: ranges,
+                      onActivate: () => _setUserPaused(!s.userPaused),
+                      onInteract: _scheduleHide,
+                    )
+                  else
+                    PlayerSeekRail(
+                      played: progress.progressRatio,
+                      shown: progress.progressRatio,
+                      buffered: progress.bufferedRatio,
+                      cachedRanges: ranges,
+                      focused: false,
+                      previewing: false,
+                    ),
+                  if (!passive) ...[
+                    const SizedBox(height: 5),
+                    if (s != null && started)
+                      _actionRow(s)
+                    else
+                      _openingRow(context, s),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _openingRow(BuildContext context, _Session? s) {
+    final duration = s?.duration ?? Duration.zero;
+    return Row(
+      children: [
+        if (context.sbReduceMotion)
+          const Icon(
+            Icons.hourglass_top_rounded,
+            size: 32,
+            color: SbColors.text,
+          )
+        else
+          const SizedBox.square(
+            dimension: 32,
+            child: CircularProgressIndicator(
+              color: SbColors.text,
+              strokeWidth: 3,
+            ),
+          ),
+        const SizedBox(width: 18),
+        if (!context.design.compact) ...[
+          Text(
+            '${playerClock(s?.position ?? Duration.zero)}  /  ${duration > Duration.zero ? playerClock(duration) : '--:--'}',
+            style: SbText.sub,
+          ),
+          const SizedBox(width: 28),
+        ],
+        Expanded(child: Text(_stageText(s), style: SbText.label)),
+        if (_sources.length > 1) ...[
+          SbButton(
+            label: '换资源',
+            icon: Icons.swap_horiz_rounded,
+            debugLabel: 'magnetPlayer:openingSources',
+            over: GlassOver.glass,
+            onPressed: _openSources,
+          ),
+          const SizedBox(width: 16),
+        ],
+        SbButton(
+          key: ObjectKey(_back),
+          label: '返回',
+          icon: Icons.arrow_back_rounded,
+          focusNode: _back,
+          over: GlassOver.glass,
+          onPressed: _exit,
+        ),
+      ],
+    );
+  }
 
   Widget _actionRow(_Session s) {
     Widget round(

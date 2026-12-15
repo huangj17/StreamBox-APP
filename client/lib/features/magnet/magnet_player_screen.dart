@@ -8,8 +8,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/platform/platform_service.dart';
+import '../../data/magnet/magnet_fast_start.dart';
 import '../../data/magnet/magnet_index_api.dart';
 import '../../data/magnet/magnet_models.dart';
+import '../../data/magnet/magnet_pieces.dart';
 import '../../data/magnet/magnet_providers.dart';
 import '../../data/magnet/magnet_source_adapter.dart' show magnetEpisodeNote;
 import '../../data/magnet/magnet_stream_service.dart';
@@ -18,6 +20,7 @@ import '../../data/private_media/models.dart';
 import '../../data/private_media/relay.dart';
 import '../../data/private_media/runtime.dart';
 import '../../data/private_media/store.dart';
+import '../../ui/appearance.dart';
 import '../../ui/controls.dart';
 import '../../ui/design_canvas.dart';
 import '../../ui/focus.dart';
@@ -48,8 +51,14 @@ Future<MagnetRelay> _openRelay(
   Uri base,
   Uri media,
   Map<String, String> headers,
+  RelayBody mapBody,
 ) async {
-  final relay = await PrivateRelay.start(base, media, headers);
+  final relay = await PrivateRelay.start(
+    base,
+    media,
+    headers,
+    mapBody: mapBody,
+  );
   return (uri: relay.uri, close: relay.close);
 }
 
@@ -62,7 +71,8 @@ final magnetPlayerEngineFactoryProvider = Provider(
 class MagnetPlayerTimeouts {
   const MagnetPlayerTimeouts({
     this.noPeers = 45,
-    this.firstFrame = 150,
+    this.downloadStall = 60,
+    this.firstFrame = 90,
     this.stallHint = 30,
   });
 
@@ -70,6 +80,9 @@ class MagnetPlayerTimeouts {
   final int noPeers;
 
   /// 起播前这么久没有下载到新数据
+  final int downloadStall;
+
+  /// 取到流后还没有确认播放时钟推进。下载增长、下载完成都不能延长它。
   final int firstFrame;
 
   /// 播放中连续缓冲这么久：提示可以换资源
@@ -92,6 +105,36 @@ class _Session extends PlaybackTimeline {
   final cancel = CancelToken();
   final listeners = <StreamSubscription<dynamic>>[];
   final mediaReady = Completer<void>();
+  final primingDone = Completer<void>();
+  bool fastStart = false;
+
+  void stopPriming() {
+    if (!primingDone.isCompleted) primingDone.complete();
+  }
+
+  Stream<List<int>> mapBody(int offset, Stream<List<int>> source) {
+    // 文件头与尾部索引是探测，不是续播落点。一旦播放器自己定位到正文，
+    // 让 rqbit 的流式优先队列只跟随真正的读取位置。
+    if (stream?.isPayloadOffset(offset) == true) stopPriming();
+    if (kDebugMode && !started) {
+      // 只记录本次打开的相对时间和字节位置，不记录地址、片名或认证信息。
+      final requested = clock.elapsedMilliseconds;
+      debugPrint('[磁力起播] +${requested}ms 请求偏移 $offset');
+      var waiting = true;
+      source = source.map((bytes) {
+        if (waiting && bytes.isNotEmpty) {
+          waiting = false;
+          debugPrint(
+            '[磁力起播] 偏移 $offset 首包等待 ${clock.elapsedMilliseconds - requested}ms',
+          );
+        }
+        return bytes;
+      });
+    }
+    return fastStart && offset == 0
+        ? matroskaFastStart(source, stream!.fileLength)
+        : source;
+  }
 
   /// 从开始这次尝试算起（起播用了多久，回传给索引）
   final clock = Stopwatch()..start();
@@ -104,11 +147,14 @@ class _Session extends PlaybackTimeline {
   Widget? surface;
   RqbitStats? stats;
   bool finished = false, polling = false;
+  bool readingPieces = false;
+  MagnetPieces? pieces;
 
-  /// 打开以来、准备好流以来、上次下载到新数据以来各过了几秒
-  int age = 0, sincePrepared = 0, sinceGrowth = 0;
+  /// 前台等待起播、等待新数据的秒数，校验已有缓存期间不计时。
+  int sincePrepared = 0, sinceGrowth = 0;
   int downloaded = 0;
-  int idlePolls = 0, noPeerPolls = 0;
+  int noPeerPolls = 0;
+  Duration bufferedEnd = Duration.zero;
 
   /// 播放中连续缓冲了几秒（卡住提示）
   int stalledFor = 0;
@@ -122,24 +168,43 @@ class _Session extends PlaybackTimeline {
   List<AudioChoice> audios = const [];
   AudioChoice? audio;
 
-  /// 这个文件已经整个在本机了（不用再等节点）
-  bool get complete {
+  /// 只取当前文件已校验的字节，合集的总下载量不能代表这一集。缺少统计时
+  /// 不显示百分比，和确实下载了 0 字节区分开。
+  ({int bytes, int total})? get fileCache {
     final st = stream, s = stats;
-    return st != null &&
-        s != null &&
-        s.fileBytes(st.fileIndex) >= st.fileLength;
+    if (st == null || st.fileLength <= 0 || s?.initializing == true) {
+      return null;
+    }
+    final bytes =
+        s != null && st.fileIndex >= 0 && st.fileIndex < s.fileProgress.length
+        ? s.fileBytes(st.fileIndex)
+        : pieces?.bytes;
+    if (bytes == null) return null;
+    return (bytes: bytes.clamp(0, st.fileLength), total: st.fileLength);
   }
 
-  /// 这个文件下载了多少（0–1）
-  double get fileFraction {
-    final st = stream, s = stats;
-    if (st == null || s == null || st.fileLength <= 0) return 0;
-    return (s.fileBytes(st.fileIndex) / st.fileLength).clamp(0.0, 1.0);
+  bool get complete {
+    final cache = fileCache;
+    return cache != null && cache.bytes == cache.total;
   }
+
+  List<(double, double)> get cachedRanges {
+    if (stats?.initializing == true) return const [];
+    if (complete) return const [(0.0, 1.0)];
+    return pieces?.ranges ?? const [];
+  }
+
+  /// 播放器实际读到的时间点，和可能散落在文件各处的磁力分片分开。
+  PlaybackProgressState get progress => PlaybackProgressState(
+    position: position,
+    duration: duration,
+    buffered: bounded(bufferedEnd),
+  );
 
   Future<void> finish(MagnetStreamService service) async {
     if (finished) return;
     finished = true;
+    stopPriming();
     if (!mediaReady.isCompleted) mediaReady.complete();
     if (!cancel.isCancelled) cancel.cancel();
     for (final l in listeners) {
@@ -438,6 +503,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           _setStage(switch (stage) {
             MagnetPrepareStage.engine => _MagnetStage.engine,
             MagnetPrepareStage.metadata => _MagnetStage.metadata,
+            MagnetPrepareStage.checking => _MagnetStage.checking,
           });
         },
       );
@@ -454,6 +520,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         stream.endpoint.base,
         stream.media,
         stream.headers,
+        s.mapBody,
       );
       if (s.finished) {
         await _bestEffort(relay.close);
@@ -480,6 +547,25 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     }
   }
 
+  Future<void> _primeStartup(
+    _Session s,
+    Duration position,
+    Duration duration,
+  ) async {
+    // 和底栏共享首次位图。即使旧引擎不支持或位图迟到，也不阻塞播放器开流。
+    await _refreshPieces(
+      s,
+    ).timeout(const Duration(milliseconds: 350), onTimeout: () {});
+    if (s != _session || s.primingDone.isCompleted || s.complete) return;
+    await _service.prioritizeStartup(
+      s.stream!,
+      position: position,
+      duration: duration,
+      pieces: s.pieces,
+      until: s.primingDone.future,
+    );
+  }
+
   /// open 会立即播放。最小化时保留已准备好的流和中转，等恢复窗口再启动。
   Future<void> _startDecoder(_Session s) async {
     final relay = s.relay!;
@@ -494,14 +580,11 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       final startup = PlaybackProgressEvidence();
       _listen(s, engine, startup, _generation);
       setState(() {});
-      Duration resumeAt() {
-        if (_replayFromStart) return Duration.zero;
-        final p = _recordOf(s.episode);
-        if (p == null || p.isFinished()) return Duration.zero;
-        return s.bounded(p.position);
-      }
-
-      final start = resumeAt();
+      final record = _replayFromStart ? null : _recordOf(s.episode);
+      final start = s.bounded(record?.resumePosition() ?? Duration.zero);
+      s.position = start;
+      s.fastStart = start == Duration.zero && s.stream!.matroska;
+      unawaited(_primeStartup(s, start, record?.duration ?? Duration.zero));
       // open 自带播放，最小化时的 pause 必须排在它之后，不能被迟到的 open 覆盖。
       s.commands = _decoderCommand(
         s,
@@ -514,8 +597,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       if (!current()) return;
       await s.mediaReady.future;
       if (!current()) return;
+      if (start == Duration.zero) s.stopPriming();
       _setStage(_MagnetStage.starting);
-      final target = resumeAt();
+      final target = s.bounded(start);
       if (target != start) {
         await engine.seek(target);
         if (!current()) return;
@@ -571,6 +655,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         if (!s.mediaReady.isCompleted) s.mediaReady.complete();
         if (s.duration != d) setState(() => s.duration = d);
       }),
+      engine.bufferedStream.listen((end) {
+        // 和节点、速度一起每秒刷新；这是播放器缓冲到的时间点，不是下载字节数。
+        if (current() && !s.seeking) s.bufferedEnd = end;
+      }),
       engine.positionStream.listen((p) {
         if (!current()) return;
         if (p > Duration.zero && !s.mediaReady.isCompleted) {
@@ -609,6 +697,10 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   }
 
   void _onStarted(_Session s, int generation) {
+    if (kDebugMode) {
+      debugPrint('[磁力起播] 播放时钟已推进 +${s.clock.elapsedMilliseconds}ms');
+    }
+    s.stopPriming();
     s.started = true;
     _replayFromStart = false;
     _failed.remove(s.source.infoHash);
@@ -620,10 +712,41 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     _focusAfter(_root, generation);
   }
 
+  /// 位图独立于超时检查。旧引擎或种子缺少分片信息时只显示已知的缓存量。
+  Future<void> _refreshPieces(_Session s) async {
+    final stream = s.stream;
+    if (stream == null ||
+        s.readingPieces ||
+        s.complete ||
+        s.stats?.initializing == true ||
+        !_foreground ||
+        (s.started && !_controls && !_buffering)) {
+      return;
+    }
+    final stats = s.stats;
+    if (stats != null &&
+        stream.fileIndex < stats.fileProgress.length &&
+        s.pieces?.bytes == stats.fileBytes(stream.fileIndex)) {
+      return;
+    }
+    s.readingPieces = true;
+    try {
+      final pieces = await _service.cachedPieces(stream, cancel: s.cancel);
+      if (s != _session || !mounted || pieces == null || s.complete) return;
+      if (pieces.bytes != s.pieces?.bytes ||
+          !listEquals(pieces.ranges, s.pieces?.ranges)) {
+        setState(() => s.pieces = pieces);
+      }
+    } catch (_) {
+      // 校验中或引擎暂时不可用，不影响播放、换源和返回。
+    } finally {
+      s.readingPieces = false;
+    }
+  }
+
   /// 每秒一次：问 rqbit 下载情况，起播前检查有没有节点、是不是停住了
   Future<void> _onTick(_Session s) async {
     if (s != _session || s.finished || !_foreground) return;
-    s.age++;
     _stageAge++;
     final stream = s.stream;
     if (stream != null) {
@@ -635,15 +758,14 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           final stats = await _service.stats(stream);
           if (s != _session) return;
           s.stats = stats;
-          final have = stats.fileBytes(stream.fileIndex);
-          final idle =
+          unawaited(_refreshPieces(s));
+          final have = s.fileCache?.bytes ?? 0;
+          final noPeers =
               stats.state == 'live' &&
-              have == s.downloaded &&
+              have == 0 &&
+              stats.livePeers == 0 &&
               (stats.downloadSpeed ?? 0) <= 0;
-          s.idlePolls = idle ? s.idlePolls + 1 : 0;
-          s.noPeerPolls = idle && have == 0 && stats.livePeers == 0
-              ? s.noPeerPolls + 1
-              : 0;
+          s.noPeerPolls = noPeers ? s.noPeerPolls + 1 : 0;
           // 校验已缓存的部分时不算停住，也还没开始连节点
           if (have > s.downloaded || stats.initializing) {
             s.downloaded = have;
@@ -652,7 +774,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           if (stats.initializing) s.sincePrepared = 0;
         } catch (_) {
           // 引擎一时没回：下一秒再问
-          s.idlePolls = s.noPeerPolls = 0;
+          s.noPeerPolls = 0;
         } finally {
           s.polling = false;
         }
@@ -660,7 +782,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     }
     if (s != _session || !mounted || !_foreground) return;
     if (!s.started && s.fastFallback && _layers == 0) {
-      // 不把提前放弃当作确定失败回传。校验、持续下载和已经开始播放都不抢切。
+      // 不把提前放弃当作确定失败回传。下载有进展不代表播放器拿到了起播分片。
       if (stream == null &&
           _stage == _MagnetStage.metadata &&
           _stageAge >= 30) {
@@ -669,15 +791,22 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }
       if (_stage == _MagnetStage.download &&
           !s.complete &&
-          (s.noPeerPolls >= 20 || s.idlePolls >= 45)) {
-        _fail('等待下载时间过长', short: s.noPeerPolls >= 20 ? '暂时没连上节点' : '下载较慢');
+          s.noPeerPolls >= 20) {
+        _fail('等待下载时间过长', short: '暂时没连上节点');
+        return;
+      }
+      if (stream != null && s.sincePrepared >= 45) {
+        _fail('等待起播时间过长', short: '起播较慢');
         return;
       }
     }
-    if (!s.started && stream != null && !s.complete) {
+    if (!s.started && stream != null && _layers == 0) {
       final t = widget.timeouts;
       final peers = s.stats?.livePeers ?? 0;
-      if (peers == 0 && s.downloaded == 0 && s.sincePrepared >= t.noPeers) {
+      if (!s.complete &&
+          peers == 0 &&
+          s.downloaded == 0 &&
+          s.sincePrepared >= t.noPeers) {
         _fail(
           '等了 ${t.noPeers} 秒一个节点都没有连上：这条资源可能没人做种了',
           short: '连不上节点',
@@ -685,10 +814,18 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         );
         return;
       }
-      if (s.sinceGrowth >= t.firstFrame) {
+      if (!s.complete && s.sinceGrowth >= t.downloadStall) {
         _fail(
-          '下载停住了：${t.firstFrame} 秒没有新的数据',
+          '下载停住了：${t.downloadStall} 秒没有新的数据',
           short: '下载停住了',
+          outcome: MagnetOutcome.stalled,
+        );
+        return;
+      }
+      if (s.sincePrepared >= t.firstFrame) {
+        _fail(
+          '已等 ${t.firstFrame} 秒仍未开始播放，${_sources.length > 1 ? '请重试或换资源' : '请重试'}。',
+          short: '起播超时',
           outcome: MagnetOutcome.stalled,
         );
         return;
@@ -706,7 +843,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         );
       }
     }
-    if (!s.started || _controls) setState(() {});
+    if (!s.started || _controls || _buffering) setState(() {});
   }
 
   Future<void> _saveProgress(_Session s) async {
@@ -959,6 +1096,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       if (_session != s) return;
       setState(() {
         s.seekLanded(target);
+        s.bufferedEnd = Duration.zero;
         _seekHint = !_controls;
       });
       _seekHintTimer?.cancel();
@@ -1093,6 +1231,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     if (!_controls) {
       setState(() => _controls = true);
       _focusAfter(_play, _generation);
+      if (_session case final s?) unawaited(_refreshPieces(s));
     }
     _scheduleHide();
   }
@@ -1238,7 +1377,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
               fit: StackFit.expand,
               children: [
                 ?s?.surface,
-                if (s == null || !s.started)
+                if (!opening)
                   SafeArea(
                     child: SingleChildScrollView(
                       child: ConstrainedBox(
@@ -1249,14 +1388,6 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                         ),
                         child: SbStateView(
                           key: ValueKey((_error != null, _ended, _exiting)),
-                          leading: opening
-                              ? PlayerOpenRing(
-                                  key: ValueKey(_generation),
-                                  ceiling: _ringCeiling(s),
-                                  duration: _ringDuration(s),
-                                )
-                              : null,
-                          detail: opening ? _stageText(s) : null,
                           icon: _ended
                               ? Icons.check_circle_outline_rounded
                               : _error != null
@@ -1266,9 +1397,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                               ? '正在退出播放'
                               : _ended
                               ? '播放完毕'
-                              : _error != null
-                              ? '无法播放这条资源'
-                              : '正在打开磁力资源',
+                              : '无法播放这条资源',
                           text:
                               _error ??
                               [
@@ -1316,6 +1445,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                       ),
                     ),
                   )
+                else if (s == null || !s.started)
+                  _playerPanel(context, s, side)
                 else ...[
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
@@ -1365,55 +1496,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
                         ),
                       ),
                     ),
-                  if (_controls)
-                    SafeArea(
-                      child: Align(
-                        alignment: Alignment.bottomCenter,
-                        child: Padding(
-                          padding: EdgeInsets.fromLTRB(side, 0, side, side / 2),
-                          child: Glass(
-                            over: GlassOver.video,
-                            dark: true,
-                            radius: 36,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 32,
-                              vertical: 22,
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(
-                                  _title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: SbText.h3,
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  _downloadNote(s),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: SbText.sub,
-                                ),
-                                const SizedBox(height: 1),
-                                PlayerSeekBar(
-                                  controller: _seekBar,
-                                  focusNode: _seekNode,
-                                  position: s.position,
-                                  duration: s.duration,
-                                  onActivate: () =>
-                                      _setUserPaused(!s.userPaused),
-                                  onInteract: _scheduleHide,
-                                ),
-                                const SizedBox(height: 5),
-                                _actionRow(s),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
+                  if (_controls || _buffering) _playerPanel(context, s, side),
                 ],
               ],
             ),

@@ -328,12 +328,7 @@ class _PageMotion extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (context.sbReduceMotion) {
-      return FadeTransition(
-        opacity: ReverseAnimation(secondary),
-        child: FadeTransition(opacity: animation, child: child),
-      );
-    }
+    final reduce = context.sbReduceMotion;
     return AnimatedBuilder(
       animation: Listenable.merge([animation, secondary]),
       builder: (context, child) {
@@ -341,17 +336,22 @@ class _PageMotion extends StatelessWidget {
         final s = secondary.value;
         final forward = animation.status != AnimationStatus.reverse;
         // 进入：0.08s 后 0.4s expo.out 上浮 24 淡入；离开（被盖住）：0.2s 上移 18 淡出
-        final inT = forward
+        final inT = reduce
+            ? a
+            : forward
             ? SbMotion.expoOut.transform(((a - .2) / .8).clamp(0.0, 1.0))
             : Curves.easeIn.transform(a);
-        final outT = Curves.easeIn.transform((s / .5).clamp(0.0, 1.0));
-        final dy = forward ? 24 * (1 - inT) : 24 * (1 - inT);
-        final opacity = (inT * (1 - outT)).clamp(0.0, 1.0);
-        if (opacity == 1 && dy == 0) return child!;
+        final outT = reduce
+            ? s
+            : Curves.easeIn.transform((s / .5).clamp(0.0, 1.0));
+        // 动画结束也保留相同的父节点。直接返回 child 会让 Flutter 重新挂载
+        // ModalRoute 的 GlobalKey 子树，连同底下的嵌套 Navigator 和返回键监听。
         return Opacity(
-          opacity: opacity,
+          opacity: (inT * (1 - outT)).clamp(0.0, 1.0),
           child: Transform.translate(
-            offset: Offset(0, dy - 18 * outT),
+            offset: reduce
+                ? Offset.zero
+                : Offset(0, 24 * (1 - inT) - 18 * outT),
             child: child,
           ),
         );

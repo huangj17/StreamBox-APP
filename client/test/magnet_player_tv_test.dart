@@ -11,12 +11,14 @@ import 'package:streambox/data/cover/providers.dart';
 import 'package:streambox/data/magnet/magnet_cache.dart';
 import 'package:streambox/data/magnet/magnet_index_api.dart';
 import 'package:streambox/data/magnet/magnet_models.dart';
+import 'package:streambox/data/magnet/magnet_pieces.dart';
 import 'package:streambox/data/magnet/magnet_providers.dart';
 import 'package:streambox/data/magnet/magnet_source_adapter.dart';
 import 'package:streambox/data/magnet/magnet_stream_service.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_client.dart';
 import 'package:streambox/data/magnet/rqbit/rqbit_process.dart';
 import 'package:streambox/data/private_media/models.dart';
+import 'package:streambox/data/private_media/relay.dart';
 import 'package:streambox/data/private_media/runtime.dart';
 import 'package:streambox/data/private_media/store.dart';
 import 'package:streambox/features/cast/cast_control_screen.dart';
@@ -159,9 +161,15 @@ class _Service extends MagnetStreamService {
   /// 每条资源准备时拿到的索引种子文件（没给取种子文件的办法时不记）
   final torrents = <String, Uint8List?>{};
   final released = <String>[];
+  final priming = <String>[];
+  final hints = <(Duration, Duration, MagnetPieces?)>[];
   Completer<void>? gate;
+  bool checking = false;
   final failures = <String, MagnetPrepareException>{};
   RqbitStats now = const RqbitStats(state: 'live', fileProgress: [0]);
+  int fileIndex = 0;
+  MagnetPieces? pieces;
+  Completer<MagnetPieces?>? pendingPieces;
 
   static const length = 100 << 20;
 
@@ -178,6 +186,7 @@ class _Service extends MagnetStreamService {
     if (torrentFile != null) torrents[source.infoHash] = await torrentFile();
     onStage?.call(MagnetPrepareStage.engine);
     onStage?.call(MagnetPrepareStage.metadata);
+    if (checking) onStage?.call(MagnetPrepareStage.checking);
     await gate?.future;
     if (cancel?.isCancelled ?? false) {
       throw DioException.requestCancelled(
@@ -190,16 +199,38 @@ class _Service extends MagnetStreamService {
     final base = Uri.parse('http://127.0.0.1:9/');
     return MagnetStream(
       infoHash: source.infoHash,
-      fileIndex: 0,
+      fileIndex: fileIndex,
       filePath: 'Show/E0${episode ?? 0}.mkv',
       fileLength: length,
       endpoint: RqbitEndpoint(base: base, authorization: 'Basic secret'),
-      media: base.resolve('torrents/${source.infoHash}/stream/0'),
+      media: base.resolve('torrents/${source.infoHash}/stream/$fileIndex'),
     );
   }
 
   @override
+  Future<void> prioritizeStartup(
+    MagnetStream stream, {
+    required Future<void> until,
+    Duration position = Duration.zero,
+    Duration duration = Duration.zero,
+    MagnetPieces? pieces,
+  }) async {
+    hints.add((position, duration, pieces));
+    priming.add(stream.infoHash);
+    await until;
+    priming.remove(stream.infoHash);
+  }
+
+  @override
   Future<RqbitStats> stats(MagnetStream stream) async => now;
+
+  @override
+  Future<MagnetPieces?> cachedPieces(
+    MagnetStream stream, {
+    CancelToken? cancel,
+  }) async {
+    return pendingPieces == null ? pieces : await pendingPieces!.future;
+  }
 
   @override
   Future<void> release(MagnetStream stream) async =>
@@ -227,6 +258,7 @@ class _Engine extends FakeLiveEngine
   final audioList = StreamController<List<AudioChoice>>.broadcast();
   final currentAudio = StreamController<AudioChoice?>.broadcast();
   final durations = StreamController<Duration>.broadcast();
+  final buffered = StreamController<Duration>.broadcast();
   final completed = StreamController<bool>.broadcast();
   final seeks = <Duration>[];
   final starts = <Duration>[];
@@ -255,6 +287,8 @@ class _Engine extends FakeLiveEngine
   Stream<AudioChoice?> get currentAudioStream => currentAudio.stream;
   @override
   Stream<Duration> get durationStream => durations.stream;
+  @override
+  Stream<Duration> get bufferedStream => buffered.stream;
   @override
   Stream<bool> get completedStream => completed.stream;
   @override
@@ -290,6 +324,7 @@ class _Engine extends FakeLiveEngine
     await audioList.close();
     await currentAudio.close();
     await durations.close();
+    await buffered.close();
     await completed.close();
     await presence.close();
   }
@@ -302,12 +337,14 @@ class _Harness {
   final settings = _Settings();
   final engines = <_Engine>[];
   final relays = <(Uri, Uri, Map<String, String>)>[];
+  late RelayBody mapBody;
   var closedRelays = 0;
   void Function(_Engine engine)? setupEngine;
   List<Override> extra = const [];
   MagnetPlayerTimeouts timeouts = const MagnetPlayerTimeouts(
     noPeers: 5,
-    firstFrame: 8,
+    downloadStall: 8,
+    firstFrame: 12,
     stallHint: 3,
   );
 
@@ -331,7 +368,7 @@ class _Harness {
     await t.pumpWidget(
       ProviderScope(
         overrides: [
-          // 关掉动效：起播进度环按真实步骤走，不让 pumpAndSettle 把假时钟推过超时
+          // 关掉动效，不让起播动画把 pumpAndSettle 的假时钟推过超时
           coverResolverProvider.overrideWithValue(SbNoCover()),
           appearanceProvider.overrideWith(
             (ref) => AppearanceNotifier(null)..setReduceMotion(true),
@@ -347,7 +384,9 @@ class _Harness {
             base,
             media,
             headers,
+            transform,
           ) async {
+            mapBody = transform;
             relays.add((base, media, headers));
             return (uri: _loopback, close: () async => closedRelays++);
           }),
@@ -422,12 +461,14 @@ Finder _textHas(String part) => find.byWidgetPredicate(
 );
 
 void main() {
-  testWidgets('起播：查资源、等元数据、连节点、缓冲百分比，开播后收起；中转带认证、播放器只拿令牌地址', (t) async {
+  testWidgets('起播：预读不阻塞开流，缓冲按播放器时间显示；中转带认证、播放器只拿令牌地址', (t) async {
     final h = _Harness()
       ..service.gate = Completer()
       ..setupEngine = (e) => e.sendMetadata = false;
     await h.open(t, start: false);
-    expect(find.text('正在打开磁力资源'), findsOneWidget);
+    expect(find.byType(PlayerSeekRail), findsOneWidget);
+    expect(find.byType(PlayerSeekBar), findsNothing);
+    expect(find.text('0:00  /  --:--'), findsOneWidget);
     expect(_textHas('某剧 · 第 2 集'), findsOneWidget);
     expect(_textHas('正在获取元数据'), findsOneWidget);
     await _seconds(t, 3);
@@ -441,23 +482,181 @@ void main() {
     expect(media.path, '/torrents/$_a/stream/0');
     expect(headers, {'authorization': 'Basic secret'});
     expect(h.engines.single.opens, [_loopback.toString()]);
+    expect(h.service.priming, [_a]);
     expect(_textHas('正在连接节点'), findsOneWidget);
 
     h.service.now = const RqbitStats(
       state: 'live',
-      fileProgress: [4 << 20],
+      fileProgress: [50 << 20],
       livePeers: 5,
       downloadSpeed: 2.5 * 1024 * 1024,
     );
     await _seconds(t, 1);
-    expect(_textHas('正在缓冲 50% · 5 个节点 · 2.5 MB/s'), findsOneWidget);
+    expect(_textHas('正在读取视频信息'), findsOneWidget);
+    expect(_textHas('5 个节点 · 2.5 MB/s'), findsOneWidget);
+    expect(
+      t.widget<PlayerSeekRail>(find.byType(PlayerSeekRail)).cachedRanges,
+      isEmpty,
+    );
+    expect(_textHas('已缓存 50 MB / 100 MB（50%）'), findsOneWidget);
+    expect(_textHas('已缓冲'), findsNothing);
 
     h.engines.single.durations.add(const Duration(minutes: 40));
     await t.pumpAndSettle();
-    expect(_textHas('即将开始播放'), findsOneWidget);
+    expect(h.service.priming, isEmpty);
+    expect(_textHas('正在等待首帧'), findsOneWidget);
+    h.engines.single.buffered.add(_s(4));
+    await _seconds(t, 2);
+    expect(_textHas('已缓冲 4 秒，等待起播 · 已等 3 秒'), findsOneWidget);
     await h.advance(t);
-    expect(find.text('正在打开磁力资源'), findsNothing);
+    expect(find.byType(PlayerSeekRail), findsNothing);
+    h.engines.single.buffered.add(_s(12));
+    await _seconds(t, 1);
+    await _key(t, LogicalKeyboardKey.select);
+    expect(_textHas('已缓存 50 MB / 100 MB（50%） · 已缓冲 10 秒'), findsOneWidget);
+    final bar = t.widget<PlayerSeekBar>(find.byType(PlayerSeekBar));
+    expect(bar.buffered, closeTo(12 / 2400, 0.0001));
     expect(tester(t), isNull);
+  });
+
+  testWidgets('还没有时长就显示离散分片，换源与返回可聚焦；起播后在同一进度条跳转', (t) async {
+    const ranges = [(0.0, .1), (.4, .6), (.9, 1.0)];
+    final h = _Harness()
+      ..service.now = const RqbitStats(state: 'live')
+      ..service.pieces = (bytes: 40 << 20, ranges: ranges)
+      ..setupEngine = (e) => e.sendMetadata = false;
+    await h.open(t, start: false);
+    PlayerSeekRail rail() =>
+        t.widget<PlayerSeekRail>(find.byType(PlayerSeekRail));
+    expect(rail().cachedRanges, ranges);
+    expect(rail().buffered, 0);
+    expect(_textHas('已缓存 40 MB / 100 MB（40%）'), findsOneWidget);
+    expect(
+      t.getCenter(find.byType(PlayerSeekRail)).dy,
+      greaterThan(t.getCenter(find.byType(Scaffold).last).dy),
+    );
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'magnetPlayer:back');
+    await _key(t, LogicalKeyboardKey.arrowLeft);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'magnetPlayer:openingSources',
+    );
+    await _key(t, LogicalKeyboardKey.select);
+    expect(_textHas('正在打开'), findsWidgets);
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      'magnetPlayer:openingSources',
+    );
+    final e = h.engines.single;
+    e.durations.add(const Duration(minutes: 40));
+    await t.pumpAndSettle();
+    await h.advance(t);
+    expect(find.byType(PlayerSeekRail), findsNothing);
+    e.buffers.add(true);
+    await t.pump();
+    await t.pump();
+    expect(rail().cachedRanges, ranges);
+    expect(find.byType(PlayerSeekBar), findsNothing);
+    e.buffers.add(false);
+    await t.pump();
+    await _key(t, LogicalKeyboardKey.select);
+    expect(find.byType(PlayerSeekBar), findsOneWidget);
+    expect(rail().cachedRanges, ranges);
+    expect(rail().played, closeTo(2 / 2400, 0.00001));
+  });
+
+  testWidgets('等待旧分片位图不阻塞切源，迟到的位图不会画到新资源', (t) async {
+    final gate = Completer<MagnetPieces?>();
+    final h = _Harness()..service.pendingPieces = gate;
+    await h.open(t, start: false);
+    await _key(t, LogicalKeyboardKey.contextMenu);
+    h.service.pendingPieces = null;
+    await _pick(t, 'magnet-source-1');
+    expect(h.service.prepared.last, (_b, 2));
+    gate.complete((bytes: 50 << 20, ranges: [(0.5, 1.0)]));
+    await t.pumpAndSettle();
+    expect(
+      t.widget<PlayerSeekRail>(find.byType(PlayerSeekRail)).cachedRanges,
+      isEmpty,
+    );
+    await _key(t, LogicalKeyboardKey.escape);
+  });
+
+  testWidgets('合集只显示当前集已校验的数据，缺少统计不猜测，未下完不显示 100%', (t) async {
+    final h = _Harness()
+      ..service.fileIndex = 1
+      ..service.now = const RqbitStats(
+        state: 'live',
+        progressBytes: _Service.length,
+        fileProgress: [_Service.length],
+      );
+    await h.open(t, start: false);
+    await _seconds(t, 1);
+    expect(_textHas('已缓存'), findsNothing);
+    for (final (bytes, value) in [
+      (0, '0 B / 100 MB（0%）'),
+      (1024, '1 KB / 100 MB（<0.1%）'),
+      (512 << 10, '512 KB / 100 MB（0.5%）'),
+      (_Service.length - 1, '99.9%'),
+      (_Service.length, '100 MB / 100 MB（100%）'),
+    ]) {
+      h.service.now = RqbitStats(
+        state: 'live',
+        fileProgress: [_Service.length, bytes],
+      );
+      await _seconds(t, 1);
+      expect(_textHas(value), findsOneWidget);
+    }
+    expect(_textHas('正在等待首帧'), findsOneWidget);
+    await _key(t, LogicalKeyboardKey.escape);
+  });
+
+  testWidgets('本机校验不消耗元数据或起播时限，也不提前换源；返回可取消', (t) async {
+    final h = _Harness()
+      ..service.checking = true
+      ..service.gate = Completer();
+    await h.open(t, start: false);
+    await _seconds(t, 35);
+    expect(_textHas('正在校验已缓存的部分 · 已等 35 秒'), findsOneWidget);
+    expect(h.service.prepared, [(_a, 2)]);
+    expect(h.engines, isEmpty);
+    await _key(t, LogicalKeyboardKey.escape);
+    h.service.gate!.complete();
+    await t.pumpAndSettle();
+    expect(h.engines, isEmpty);
+    expect(h.index.outcomes, isEmpty);
+  });
+
+  testWidgets('续播 11:33 预读复用位图，文件头尾探测不取消，正文定位后立即让路', (t) async {
+    final h = _Harness()..setupEngine = (e) => e.sendMetadata = false;
+    const cached = (bytes: 10 << 20, ranges: [(0.0, 0.1)]);
+    h.service.pieces = cached;
+    h.store.items.add(
+      PrivateItem(
+        id: 'm1:1:2',
+        title: '第 2 集',
+        kind: MediaKind.episode,
+        position: _s(693),
+        duration: _s(1440),
+        source: _a,
+      ),
+    );
+    await h.open(t, start: false);
+    expect(h.service.hints.single, (_s(693), _s(1440), cached));
+    expect(h.engines.single.starts.single, _s(693));
+    const body = Stream<List<int>>.empty();
+    h.mapBody(0, body);
+    h.mapBody(_Service.length - 1024, body);
+    await t.pump();
+    expect(h.service.priming, [_a]);
+    h.mapBody(43 << 20, body);
+    await t.pump();
+    expect(h.service.priming, isEmpty);
+    h.engines.single.durations.add(_s(1440));
+    await t.pump();
+    await h.advance(t);
+    expect(h.index.outcomes, [(_a, 'started')]);
   });
 
   testWidgets('先试挑好的资源；没挑时先试上次播的那条，从上次的位置接着播', (t) async {
@@ -472,9 +671,13 @@ void main() {
         source: _b,
       ),
     );
-    await h.open(t);
+    await h.open(t, start: false);
     expect(h.service.prepared, [(_b, 2)]);
     expect(h.engines.single.starts, [_s(90)]);
+    h.engines.single.buffered.add(_s(95));
+    await _seconds(t, 1);
+    expect(_textHas('已缓冲 5 秒'), findsOneWidget);
+    await h.advance(t);
     await _key(t, LogicalKeyboardKey.escape);
     expect(find.text('打开磁力'), findsOneWidget);
 
@@ -851,23 +1054,94 @@ void main() {
       expect(h.index.outcomes, isEmpty);
     });
 
-    testWidgets('下载有进展就重计，连着节点但 45 秒没下到数据才提前换源', (t) async {
+    testWidgets('持续高速下载但读不到视频信息，自动选源 45 秒换下一条并停止旧预读', (t) async {
       final h = _Harness()
         ..timeouts = const MagnetPlayerTimeouts()
-        ..service.now = const RqbitStats(state: 'live', livePeers: 2)
         ..setupEngine = (e) => e.sendMetadata = false;
       await h.open(t, start: false);
-      await _seconds(t, 40);
-      h.service.now = const RqbitStats(
-        state: 'live',
-        livePeers: 2,
-        fileProgress: [1024],
-      );
-      await _seconds(t, 45);
+      for (var i = 1; i <= 44; i++) {
+        h.service.now = RqbitStats(
+          state: 'live',
+          livePeers: 36,
+          downloadSpeed: 10.2 * 1024 * 1024,
+          fileProgress: [i << 20],
+        );
+        await _seconds(t, 1);
+      }
       expect(h.service.prepared, [(_a, 2)]);
+      expect(_textHas('已等 44 秒'), findsOneWidget);
+      expect(_textHas('已缓存 44 MB / 100 MB（44%）'), findsOneWidget);
+      expect(_textHas('已缓冲'), findsNothing);
       await _seconds(t, 1);
       await t.pumpAndSettle();
       expect(h.service.prepared, [(_a, 2), (_b, 2)]);
+      expect(h.service.priming, [_b]);
+      expect(h.service.released, [_a]);
+      expect(h.index.outcomes, isEmpty);
+      await _key(t, LogicalKeyboardKey.escape);
+      expect(h.service.priming, isEmpty);
+      SbToast.current.value = null;
+    });
+
+    testWidgets('已下载完、拿到时长但没有首帧：后台和校验不计时，超时后遥控器可重试', (t) async {
+      final h = _Harness()
+        ..service.now = const RqbitStats(state: 'initializing');
+      h.index.sources[2] = [_src(_a)];
+      await h.open(t, start: false);
+      await _seconds(t, 15);
+      h.service.now = const RqbitStats(
+        state: 'live',
+        fileProgress: [_Service.length],
+      );
+      await _seconds(t, 5);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await _seconds(t, 15);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await _seconds(t, 6);
+      expect(_textHas('已缓存 100 MB / 100 MB（100%）'), findsOneWidget);
+      expect(_textHas('正在等待首帧 · 已等 11 秒'), findsOneWidget);
+      await _seconds(t, 1);
+      await t.pumpAndSettle();
+      expect(_textHas('已等 12 秒仍未开始播放'), findsOneWidget);
+      expect(h.index.outcomes, [(_a, 'stalled')]);
+      expect(h.service.released, [_a]);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'magnetPlayer:retry',
+      );
+      await _key(t, LogicalKeyboardKey.select);
+      expect(h.service.prepared, [(_a, 2), (_a, 2)]);
+      await h.advance(t);
+      await _seconds(t, 13);
+      expect(h.index.outcomes.last, (_a, 'started'));
+      expect(find.text('无法播放这条资源'), findsNothing);
+    });
+
+    testWidgets('手选资源开流未返回：超时不抢走选源焦点，方向键和确认键仍可换源', (t) async {
+      final opening = Completer<void>();
+      final h = _Harness()..setupEngine = (e) => e.pendingOpen = opening;
+      await h.open(t, preferred: _src(_a), start: false);
+      h.setupEngine = null;
+      for (var i = 1; i <= 11; i++) {
+        h.service.now = RqbitStats(state: 'live', fileProgress: [i << 20]);
+        await _seconds(t, 1);
+      }
+      await _key(t, LogicalKeyboardKey.contextMenu);
+      await _key(t, LogicalKeyboardKey.arrowDown);
+      await _seconds(t, 2);
+      expect(h.service.released, isEmpty);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'magnetPlayerSource:1',
+      );
+      await _key(t, LogicalKeyboardKey.select);
+      await t.pump(const Duration(milliseconds: 200));
+      await t.pumpAndSettle();
+      expect(h.service.released, [_a]);
+      expect(h.service.prepared.last, (_b, 2));
+      opening.complete();
+      await h.advance(t);
+      expect(h.index.outcomes, [(_b, 'started')]);
     });
 
     testWidgets('起播前资源不行自动换下一条；回传每条的结果和起播用时', (t) async {

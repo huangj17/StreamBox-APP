@@ -140,6 +140,7 @@ class PlayerSeekBar extends StatefulWidget {
     required this.position,
     required this.duration,
     this.buffered = 0,
+    this.cachedRanges = const [],
     this.focusNode,
     this.onActivate,
     this.onInteract,
@@ -151,6 +152,9 @@ class PlayerSeekBar extends StatefulWidget {
 
   /// 已经缓冲到哪里（0–1）
   final double buffered;
+
+  /// 本机缓存的离散区间（按文件字节位置归一化），不参与时间预览和跳转。
+  final List<(double, double)> cachedRanges;
   final FocusNode? focusNode;
 
   /// 聚焦时按 OK 且没有在预览：播放 / 暂停
@@ -347,6 +351,7 @@ class _PlayerSeekBarState extends State<PlayerSeekBar> {
                     child: PlayerSeekRail(
                       played: played,
                       buffered: widget.buffered.clamp(played, 1.0),
+                      cachedRanges: widget.cachedRanges,
                       shown: shown,
                       focused: _focused || _hover != null,
                       previewing: preview != null,
@@ -454,6 +459,7 @@ class PlayerSeekRail extends StatelessWidget {
     required this.shown,
     required this.focused,
     required this.previewing,
+    this.cachedRanges = const [],
     this.hover,
   });
 
@@ -462,6 +468,7 @@ class PlayerSeekRail extends StatelessWidget {
   final double shown;
   final bool focused;
   final bool previewing;
+  final List<(double, double)> cachedRanges;
 
   /// 鼠标悬停的位置（0–1）
   final double? hover;
@@ -489,6 +496,12 @@ class PlayerSeekRail extends StatelessWidget {
                   color: const Color(0x2EFFFFFF),
                   borderRadius: BorderRadius.circular(h / 2),
                 ),
+                child: cachedRanges.isEmpty
+                    ? null
+                    : CustomPaint(
+                        size: Size(w, h),
+                        painter: _CachedSegments(cachedRanges),
+                      ),
               ),
               AnimatedContainer(
                 duration: dur,
@@ -572,6 +585,34 @@ class PlayerSeekRail extends StatelessWidget {
       },
     );
   }
+}
+
+/// 合并后的区间一次绘制，不为每个离散分片创建控件或动画。
+class _CachedSegments extends CustomPainter {
+  const _CachedSegments(this.ranges);
+  final List<(double, double)> ranges;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = const Color(0x88FFFFFF);
+    canvas.save();
+    canvas.clipRRect(
+      RRect.fromRectAndRadius(
+        Offset.zero & size,
+        Radius.circular(size.height / 2),
+      ),
+    );
+    for (final (start, end) in ranges) {
+      canvas.drawRect(
+        Rect.fromLTRB(start * size.width, 0, end * size.width, size.height),
+        paint,
+      );
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_CachedSegments old) => old.ranges != ranges;
 }
 
 /// 预览气泡（`.bubble`）：目标时间和前进 / 后退多少。片源没有缩略图。

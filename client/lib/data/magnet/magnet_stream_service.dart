@@ -7,6 +7,7 @@ import 'magnet_cache.dart';
 import 'magnet_file_pick.dart';
 import 'magnet_link.dart';
 import 'magnet_models.dart';
+import 'magnet_pieces.dart';
 import 'rqbit/rqbit_client.dart';
 import 'rqbit/rqbit_process.dart';
 
@@ -17,6 +18,9 @@ enum MagnetPrepareStage {
 
   /// 从节点取元数据（文件列表）
   metadata,
+
+  /// 元数据已就绪，正在校验本机已有分片。
+  checking,
 }
 
 /// 为什么这条资源播不了（播放器据此决定换下一条、回传什么结果）
@@ -62,6 +66,7 @@ class MagnetStream {
     required this.fileLength,
     required this.endpoint,
     required this.media,
+    this.pieceLayout,
   });
 
   final String infoHash;
@@ -69,11 +74,20 @@ class MagnetStream {
   final String filePath;
   final int fileLength;
   final RqbitEndpoint endpoint;
+  final Future<MagnetPieceLayout?>? pieceLayout;
 
   /// `http://127.0.0.1:<端口>/torrents/<hash>/stream/<文件>`
   final Uri media;
 
   Map<String, String> get headers => {'authorization': endpoint.authorization};
+
+  String get extension => filePath.split('.').last.toLowerCase();
+  bool get matroska => extension == 'mkv' || extension == 'webm';
+
+  static const _headerBytes = 256 << 10, _indexBytes = 1 << 20;
+
+  bool isPayloadOffset(int offset) =>
+      offset >= _headerBytes && offset < fileLength - _indexBytes;
 }
 
 /// 同一下载可能同时被本机播放、投屏和下一集的准备流程持有。
@@ -95,6 +109,7 @@ class MagnetStreamService {
     required this.cacheLimit,
     RqbitClient Function(RqbitEndpoint endpoint)? client,
     this.metadataTimeout = const Duration(seconds: 90),
+    this.initializationTimeout = const Duration(minutes: 2),
     this.idleShutdown = const Duration(minutes: 10),
   }) : _client = client ?? RqbitClient.new;
 
@@ -104,6 +119,7 @@ class MagnetStreamService {
   /// 缓存上限（字节），淘汰时读（设置里随时会改）
   final int Function() cacheLimit;
   final Duration metadataTimeout;
+  final Duration initializationTimeout;
   final Duration idleShutdown;
   final RqbitClient Function(RqbitEndpoint) _client;
 
@@ -282,16 +298,29 @@ class MagnetStreamService {
         );
       }
       final file = torrent.files[pick];
-      try {
-        // 同一个种子之前加过（换了一集）时，再添加不会改已选的文件
-        await client.selectFiles(hash, [pick]);
-      } on RqbitException catch (e) {
-        throw _failure(e);
-      }
-      // 之前播过暂停了的要继续；本来就在下载时不算错
-      await _quietly(() => client.start(hash));
+      await _activate(
+        client,
+        hash,
+        pick,
+        select: !torrent.selectsOnly(pick),
+        onStage: onStage,
+        cancel: cancel,
+      );
       _checkCancel(cancel);
 
+      // 和缓存写入复用同一份种子，不为绘制分片延迟开流。文件偏移包括填充文件。
+      final metadata = cached == null
+          ? client.metadata(hash)
+          : Future.value(cached);
+      final layout = metadata.then<MagnetPieceLayout?>(
+        (bytes) => MagnetPieceLayout.fromTorrent(
+          bytes,
+          offset: torrent.files.take(pick).fold<int>(0, (n, f) => n + f.length),
+          length: file.length,
+          total: torrent.files.fold<int>(0, (n, f) => n + f.length),
+        ),
+        onError: (Object _) => null,
+      );
       final stream = MagnetStream(
         infoHash: hash,
         fileIndex: pick,
@@ -299,14 +328,14 @@ class MagnetStreamService {
         fileLength: file.length,
         endpoint: ep,
         media: client.streamUri(hash, pick),
+        pieceLayout: layout,
       );
       use.streams.add(stream);
       unawaited(_write(hash, () => cache.touch(hash)));
       if (local == null || !identical(local, cached)) {
-        final resolved = cached;
         unawaited(
           _quietly(() async {
-            final bytes = resolved ?? await client.metadata(hash);
+            final bytes = await metadata;
             // 网络请求回来时，缓存可能已被清空，不能重新创建已删的目录。
             if (identical(_uses[hash], use)) {
               await _write(hash, () => cache.saveTorrentFile(hash, bytes));
@@ -321,6 +350,69 @@ class MagnetStreamService {
         // 最后一个准备请求失败或取消。即使它尚未 add，也可能接手了上一集的下载。
         unawaited(_finish(hash, use, failed: true));
       }
+    }
+  }
+
+  /// add 返回文件列表时，磁盘校验可能还未完成。此时 rqbit 允许恢复校验，
+  /// 但拒绝 update_only_files。等待不占用同一哈希的写队列，也不消耗元数据时限。
+  Future<void> _activate(
+    RqbitClient client,
+    String hash,
+    int pick, {
+    required bool select,
+    required void Function(MagnetPrepareStage)? onStage,
+    required CancelToken? cancel,
+  }) async {
+    final clock = Stopwatch()..start();
+    var checking = false;
+    var resumedCheck = false;
+    try {
+      while (true) {
+        _checkCancel(cancel);
+        if (checking && clock.elapsed >= initializationTimeout) {
+          throw const MagnetPrepareException(
+            MagnetPrepareFailure.engine,
+            '校验本机缓存超时，请重试。',
+          );
+        }
+        final stats = await client.stats(hash, cancel: cancel);
+        _checkCancel(cancel);
+        if (stats.state == 'error') {
+          throw const MagnetPrepareException(
+            MagnetPrepareFailure.engine,
+            '磁力引擎校验缓存失败，请重试。',
+          );
+        }
+        if (!stats.initializing) {
+          try {
+            if (select) await client.selectFiles(hash, [pick], cancel: cancel);
+            if (stats.state == 'paused') {
+              await client.start(hash, cancel: cancel);
+            }
+            return;
+          } on RqbitException catch (e) {
+            // 查询状态和提交选择之间仍可能发生状态切换。只重试这个明确的冲突。
+            if (!e.initializingConflict) rethrow;
+          }
+        } else if (stats.initializingPaused && !resumedCheck) {
+          await client.start(hash, cancel: cancel);
+          resumedCheck = true;
+        }
+        if (!checking) {
+          checking = true;
+          onStage?.call(MagnetPrepareStage.checking);
+        }
+        _checkCancel(cancel);
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
+    } on RqbitException catch (e) {
+      if (e.timeout) {
+        throw const MagnetPrepareException(
+          MagnetPrepareFailure.engine,
+          '磁力引擎准备播放超时，请重试。',
+        );
+      }
+      throw _failure(e);
     }
   }
 
@@ -454,9 +546,87 @@ class MagnetStreamService {
     }
   }
 
+  /// rqbit 在活跃的读取窗口间轮流调度。只给播放区一个顺序流，另一个流
+  /// 串行取文件头和尾部索引，避免为每个空洞建一个相互竞争的窗口。
+  Future<void> prioritizeStartup(
+    MagnetStream stream, {
+    required Future<void> until,
+    Duration position = Duration.zero,
+    Duration duration = Duration.zero,
+    MagnetPieces? pieces,
+  }) async {
+    final length = stream.fileLength;
+    if (length <= 0 || pieces?.bytes == length) return;
+    final client = _clientFor(stream.endpoint);
+    final cancel = CancelToken();
+    final deadline = Timer(const Duration(seconds: 12), cancel.cancel);
+    unawaited(until.then((_) => cancel.cancel()));
+
+    // 窗口为左闭右开，HTTP Range 则包含右端。从第一处缺口顺序读下去，
+    // 窗口内部已校验的块由 rqbit 直接读本地，不会再向节点下载。
+    Future<void> prime(int start, int end) async {
+      if (start >= end || cancel.isCancelled) return;
+      final gap = pieces == null
+          ? start
+          : pieces.firstMissing(length, start, end);
+      if (gap == null) return;
+      await _quietly(
+        () => client.primeRange(
+          stream.infoHash,
+          stream.fileIndex,
+          start: gap,
+          end: end - 1,
+          cancel: cancel,
+        ),
+      );
+    }
+
+    const ahead = 8 << 20;
+    // 时间和字节并非线性对应。只用历史时长提供短期提示，并为前一个关键帧
+    // 留出 1 MiB。实际播放仍由解码器按时间定位。
+    final target = position > Duration.zero && position < duration
+        ? (length * (position.inMicroseconds / duration.inMicroseconds)).floor()
+        : 0;
+    final start = (target - (1 << 20)).clamp(0, length);
+    final end = (target + ahead).clamp(0, length);
+    // MKV 从头播放时 Cues 可以延后到第一次跳转。不要让尾部窗口与片头抢节点。
+    // MP4 则可能需要尾部的 moov 才能起播，仍然提前取尾部。
+    const indexed = {'mp4', 'm4v', 'mov', '3gp', 'avi'};
+    final needTail = stream.matroska
+        ? position > Duration.zero
+        : indexed.contains(stream.extension);
+    Future<void> indexes() async {
+      if (start > 0) await prime(0, start.clamp(0, MagnetStream._headerBytes));
+      if (end < length && needTail) {
+        await prime(
+          (length - MagnetStream._indexBytes).clamp(end, length),
+          length,
+        );
+      }
+    }
+
+    try {
+      await Future.wait([prime(start, end), indexes()]);
+    } finally {
+      deadline.cancel();
+    }
+  }
+
   /// 正在播的这条流的下载情况
   Future<RqbitStats> stats(MagnetStream stream) =>
       _clientFor(stream.endpoint).stats(stream.infoHash);
+
+  Future<MagnetPieces?> cachedPieces(
+    MagnetStream stream, {
+    CancelToken? cancel,
+  }) async {
+    final layout = await stream.pieceLayout;
+    if (layout == null || cancel?.isCancelled == true) return null;
+    final bits = await _clientFor(
+      stream.endpoint,
+    ).haves(stream.infoHash, count: layout.count, cancel: cancel);
+    return bits == null ? null : layout.map(bits);
+  }
 
   /// 放手只等这个种子的暂停和标记，目录扫描与淘汰交给后台合并处理。
   Future<void> release(MagnetStream stream) async {
