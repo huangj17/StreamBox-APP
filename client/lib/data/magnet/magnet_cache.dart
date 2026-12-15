@@ -36,11 +36,15 @@ class MagnetCache {
   }
 
   /// 记一下刚用过；[downloaded]：rqbit 报的已下载字节数（不给时留着上次记的）
-  Future<void> touch(String infoHash, {int? downloaded}) async {
+  Future<void> touch(
+    String infoHash, {
+    int? downloaded,
+    bool resetSize = false,
+  }) async {
     try {
       final dir = await folderFor(infoHash);
       final f = File(_join(dir.path, _usedName));
-      final bytes = downloaded ?? await _recorded(f);
+      final bytes = downloaded ?? (resetSize ? null : await _recorded(f));
       // 后台淘汰可能同时读标记，不能让它读到截断中的文件并按稀疏文件全长淘汰。
       final pending = File('${f.path}.tmp');
       await pending.writeAsString(
@@ -119,6 +123,42 @@ class MagnetCache {
 
   Future<int> size() async =>
       (await entries()).fold<int>(0, (sum, e) => sum + e.bytes);
+
+  /// 只删指定视频，不能用合集的 infoHash 直接删掉整季。路径来自种子，
+  /// 逐层确认是缓存目录下的真实目录和普通文件，不跟随符号链接。
+  Future<bool> removeVideo(String infoHash, String relativePath) async {
+    if (!_hash.hasMatch(infoHash)) return false;
+    final parts = relativePath.split('/');
+    if (parts.any(
+      (part) =>
+          part.isEmpty ||
+          part == '.' ||
+          part == '..' ||
+          part.contains(RegExp(r'[\\:\x00]')) ||
+          part.toLowerCase().startsWith('.streambox'),
+    )) {
+      return false;
+    }
+    try {
+      var path = (await root()).path;
+      for (final dir in [infoHash, ...parts.take(parts.length - 1)]) {
+        path = _join(path, dir);
+        if (await FileSystemEntity.type(path, followLinks: false) !=
+            FileSystemEntityType.directory) {
+          return false;
+        }
+      }
+      final file = File(_join(path, parts.last));
+      if (await FileSystemEntity.type(file.path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        return false;
+      }
+      await file.delete();
+      return true;
+    } on FileSystemException {
+      return false;
+    }
+  }
 
   /// 超过 [limitBytes] 时挑出要删的种子（最久没用的先删），[keep] 里的不动。
   /// 只挑不删：调用方先让 rqbit 放手再 [remove]。

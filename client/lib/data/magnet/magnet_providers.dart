@@ -46,6 +46,8 @@ final magnetStreamServiceProvider = Provider<MagnetStreamService>((ref) {
     engine: ref.watch(magnetEngineProvider),
     cache: ref.watch(magnetCacheProvider),
     cacheLimit: () => ref.read(magnetSettingsProvider).cacheLimitBytes,
+    deleteAfterPlayback: () =>
+        ref.read(magnetSettingsProvider).deleteAfterPlayback,
   );
   ref.onDispose(service.dispose);
   return service;

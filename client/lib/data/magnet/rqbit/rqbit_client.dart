@@ -339,6 +339,34 @@ class RqbitClient {
         await _json('GET', 'torrents/${_id(id)}/stats/v1', cancel: cancel),
       );
 
+  /// 重新分派前记住本机连通过的节点。入站连接的对端端口不一定是监听端口。
+  Future<List<String>> connectedPeers(String id) async {
+    final json = await _json(
+      'GET',
+      'torrents/${_id(id)}/peer_stats',
+      query: {'state': 'live'},
+      timeout: const Duration(seconds: 2),
+    );
+    final peers = json['peers'];
+    if (peers is! Map) return const [];
+    return [
+      for (final entry in peers.entries)
+        if ((entry.key, entry.value) case (
+          String address,
+          {'counters': {'connections': int n}},
+        ) when n > 0)
+          address,
+    ];
+  }
+
+  Future<void> addPeers(String id, List<String> peers) => _json(
+    'POST',
+    'torrents/${_id(id)}/add_peers',
+    body: utf8.encode(peers.join('\n')),
+    contentType: 'text/plain',
+    timeout: const Duration(seconds: 2),
+  );
+
   /// 默认响应是给网页画图用的 SVG，二进制响应才有逐片的校验状态。
   Future<Uint8List?> haves(
     String id, {
@@ -372,14 +400,22 @@ class RqbitClient {
   }
 
   /// 继续下载；已经在下载时不算错
-  Future<void> start(String id, {CancelToken? cancel}) => _quiet(
-    () => _json('POST', 'torrents/${_id(id)}/start', cancel: cancel),
-    'already',
-  );
+  Future<void> start(String id, {CancelToken? cancel, Duration? timeout}) =>
+      _quiet(
+        () => _json(
+          'POST',
+          'torrents/${_id(id)}/start',
+          cancel: cancel,
+          timeout: timeout,
+        ),
+        'already',
+      );
 
   /// 暂停；已经暂停时不算错
-  Future<void> pause(String id) =>
-      _quiet(() => _json('POST', 'torrents/${_id(id)}/pause'), 'already');
+  Future<void> pause(String id, {Duration? timeout}) => _quiet(
+    () => _json('POST', 'torrents/${_id(id)}/pause', timeout: timeout),
+    'already',
+  );
 
   /// 不再管这个种子，留着文件；本来就没有时不算错
   Future<void> forget(String id) =>

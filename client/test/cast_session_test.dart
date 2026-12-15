@@ -26,6 +26,8 @@ class _DelayedTv extends FakeTv {
 class _Queue extends CastQueue {
   final log = <String>[];
   final released = <int>[];
+  final completed = <int>[];
+  bool cleanupOnCompletion = false;
   final hosts = <String>[];
 
   @override
@@ -47,6 +49,9 @@ class _Queue extends CastQueue {
       url: Uri.parse('http://$host:9000/$i.mp4'),
       mime: 'video/mp4',
       release: () async => released.add(i),
+      releaseCompleted: cleanupOnCompletion
+          ? () async => completed.add(i)
+          : null,
     );
   }
 
@@ -188,7 +193,25 @@ void main() {
     s.dispose();
   });
 
+  test('片尾清理只在投屏播完时触发，退出投屏不重复释放', () async {
+    queue.cleanupOnCompletion = true;
+    final s = session(autoNext: false);
+    await s.load(0);
+    tv
+      ..dur = const Duration(minutes: 40)
+      ..pos = const Duration(minutes: 39, seconds: 58);
+    await _until(() => s.position == tv.pos);
+    tv.state = CastTransport.stopped;
+    await _until(() => s.phase == CastPhase.ended);
+    expect(queue.completed, [0]);
+    await s.end();
+    expect(queue.released, isEmpty);
+    expect(queue.completed, [0]);
+    s.dispose();
+  });
+
   test('中途被电视停掉：显示已停止，不自动下一集', () async {
+    queue.cleanupOnCompletion = true;
     final s = session();
     await s.load(0);
     tv
@@ -199,6 +222,7 @@ void main() {
     await _until(() => s.phase == CastPhase.stopped);
     expect(s.notice, '电视已停止播放');
     expect(queue.log, ['finish 0 600']);
+    expect(queue.completed, isEmpty);
     expect(tv.calls.where((c) => c.startsWith('setUri')), hasLength(1));
     await s.end();
     s.dispose();

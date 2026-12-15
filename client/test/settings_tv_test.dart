@@ -497,7 +497,7 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('电脑: 磁力只有缓存上限和磁力缓存，索引站在配置源里新增', (tester) async {
+  testWidgets('电脑: 磁力看完自动删除默认开启，遥控器可切换且保留焦点', (tester) async {
     final magnet = MagnetSettings.memory();
     await pumpPage(
       tester,
@@ -522,6 +522,15 @@ void main() {
     await key(tester, LogicalKeyboardKey.select);
     expect(magnet.cacheLimitGiB, 20);
     expect(focus(), 'magnet-cache-limit');
+    await key(tester, LogicalKeyboardKey.arrowDown);
+    expect(focus(), 'magnet-delete-after-playback');
+    expect(find.text('看完自动删除缓存'), findsOneWidget);
+    expect(magnet.deleteAfterPlayback, isTrue);
+    await key(tester, LogicalKeyboardKey.select);
+    expect(magnet.deleteAfterPlayback, isFalse);
+    expect(focus(), 'magnet-delete-after-playback');
+    await key(tester, LogicalKeyboardKey.select);
+    expect(magnet.deleteAfterPlayback, isTrue);
     await key(tester, LogicalKeyboardKey.arrowDown);
     expect(focus(), 'magnet-cache-clear');
     expect(tester.takeException(), isNull);

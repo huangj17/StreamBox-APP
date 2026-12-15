@@ -37,6 +37,7 @@ import '../player/player_buffering.dart';
 import '../player/player_open_ring.dart';
 import '../player/player_seek_bar.dart';
 import 'magnet_play_request.dart';
+import 'magnet_playback_window.dart';
 import 'magnet_format.dart';
 import '../cast/cast_control_screen.dart';
 import 'magnet_cast_queue.dart';
@@ -74,12 +75,13 @@ class MagnetPlayerTimeouts {
     this.downloadStall = 60,
     this.firstFrame = 90,
     this.stallHint = 30,
+    this.gapFallback = 35,
   });
 
   /// 取到元数据后这么久一个节点都没连上：这条资源没人做种
   final int noPeers;
 
-  /// 起播前这么久没有下载到新数据
+  /// 起播前没有下载到新数据，或播放中没有可自动切换的备选且一直缺同一片。
   final int downloadStall;
 
   /// 取到流后还没有确认播放时钟推进。下载增长、下载完成都不能延长它。
@@ -87,6 +89,9 @@ class MagnetPlayerTimeouts {
 
   /// 播放中连续缓冲这么久：提示可以换资源
   final int stallHint;
+
+  /// 自动选源时，重排后仍卡在同一个未校验字节，才从当前位置换资源。
+  final int gapFallback;
 }
 
 /// 这一次尝试（一条资源、一集）
@@ -96,17 +101,20 @@ class _Session extends PlaybackTimeline {
     this.season,
     this.episode, {
     required this.fastFallback,
+    this.continueAt,
   });
 
   final MagnetSource source;
   final int? season;
   final int? episode;
   final bool fastFallback;
+  final Duration? continueAt;
   final cancel = CancelToken();
   final listeners = <StreamSubscription<dynamic>>[];
   final mediaReady = Completer<void>();
   final primingDone = Completer<void>();
   bool fastStart = false;
+  MagnetPlaybackWindow? window;
 
   void stopPriming() {
     if (!primingDone.isCompleted) primingDone.complete();
@@ -114,8 +122,9 @@ class _Session extends PlaybackTimeline {
 
   Stream<List<int>> mapBody(int offset, Stream<List<int>> source) {
     // 文件头与尾部索引是探测，不是续播落点。一旦播放器自己定位到正文，
-    // 让 rqbit 的流式优先队列只跟随真正的读取位置。
+    // 撤下按时长估算的起播窗口，改为跟踪实际读取位置。
     if (stream?.isPayloadOffset(offset) == true) stopPriming();
+    source = window?.observe(offset, source) ?? source;
     if (kDebugMode && !started) {
       // 只记录本次打开的相对时间和字节位置，不记录地址、片名或认证信息。
       final requested = clock.elapsedMilliseconds;
@@ -160,6 +169,7 @@ class _Session extends PlaybackTimeline {
   int stalledFor = 0;
 
   bool started = false, paused = false, userPaused = false;
+  bool completed = false;
   Future<void> commands = Future.value();
 
   // 文件自带的字幕、音轨
@@ -201,7 +211,10 @@ class _Session extends PlaybackTimeline {
     buffered: bounded(bufferedEnd),
   );
 
-  Future<void> finish(MagnetStreamService service) async {
+  Future<void> finish(
+    MagnetStreamService service, {
+    required bool stopped,
+  }) async {
     if (finished) return;
     finished = true;
     stopPriming();
@@ -214,7 +227,16 @@ class _Session extends PlaybackTimeline {
       if (relay case final r?) _bestEffort(r.close),
       if (engine case final e?) _bestEffort(e.dispose),
     ]);
-    if (stream case final st?) await _bestEffort(() => service.release(st));
+    if (stream case final st?) {
+      final reason = !started
+          ? MagnetRelease.other
+          : completed
+          ? MagnetRelease.completed
+          : stopped
+          ? MagnetRelease.stopped
+          : MagnetRelease.other;
+      await _bestEffort(() => service.release(st, reason: reason));
+    }
   }
 }
 
@@ -372,7 +394,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     });
   }
 
-  Future<void> _retire() {
+  Future<void> _retire({bool stopped = false}) {
     _seekBar.cancel();
     ++_generation;
     _tick?.cancel();
@@ -383,13 +405,14 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     final s = _session;
     _session = null;
     if (s != null) {
+      s.window?.reset();
       // 先记下进度再收尾：换资源时新的那条从这里接着播
       _finished = (s.started ? _saveProgress(s) : Future<void>.value()).then((
         _,
       ) {
         // 继续观看、详情页的进度跟着更新
         if (s.started && _revision.mounted) _revision.state++;
-        return s.finish(_service);
+        return s.finish(_service, stopped: stopped);
       });
     }
     return _finished;
@@ -431,9 +454,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
 
   /// 打开（重新打开）正在选中的这一集、这一条资源。[fallback]：上一条不行，
   /// 自动换到这一条
-  Future<void> _open({bool fallback = false, bool manual = false}) async {
+  Future<void> _open({
+    bool fallback = false,
+    bool manual = false,
+    Duration? continueAt,
+  }) async {
     _tries = fallback ? _tries + 1 : 1;
-    final previous = _retire();
+    final previous = _retire(stopped: !fallback);
     final generation = _generation;
     // 查询和取元数据不依赖窗口可见性。只有启动解码器时才要求在前台。
     bool current() => mounted && !_exiting && generation == _generation;
@@ -476,6 +503,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       source,
       _request.season,
       episode,
+      continueAt: continueAt,
       fastFallback:
           !manual &&
           _tries < _maxTries &&
@@ -513,6 +541,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }
       s.stream = stream;
       if (!current()) return;
+      s.window = MagnetPlaybackWindow(_service, stream);
       _setStage(_MagnetStage.download);
 
       // ── 本机中转 + 播放器 ──
@@ -581,7 +610,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       _listen(s, engine, startup, _generation);
       setState(() {});
       final record = _replayFromStart ? null : _recordOf(s.episode);
-      final start = s.bounded(record?.resumePosition() ?? Duration.zero);
+      final start = s.bounded(
+        s.continueAt ?? record?.resumePosition() ?? Duration.zero,
+      );
       s.position = start;
       s.fastStart = start == Duration.zero && s.stream!.matroska;
       unawaited(_primeStartup(s, start, record?.duration ?? Duration.zero));
@@ -670,11 +701,15 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           _onStarted(s, generation);
         }
         final redraw = s.position.inSeconds != p.inSeconds;
+        final previous = s.position;
         if (!s.updatePosition(p)) return;
+        if (s.position != previous) s.window?.playbackAdvanced();
         if (_controls && redraw) setState(() {});
       }),
       engine.bufferingStream.listen((b) {
-        if (current() && _buffering != b) setState(() => _buffering = b);
+        if (!current() || _buffering == b) return;
+        if (!b) s.window?.playbackAdvanced();
+        setState(() => _buffering = b);
       }),
       engine.completedStream.listen((completed) {
         if (completed && _session == s) _complete(s);
@@ -715,12 +750,14 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   /// 位图独立于超时检查。旧引擎或种子缺少分片信息时只显示已知的缓存量。
   Future<void> _refreshPieces(_Session s) async {
     final stream = s.stream;
+    final visible = !s.started || _controls || _buffering;
     if (stream == null ||
         s.readingPieces ||
         s.complete ||
         s.stats?.initializing == true ||
         !_foreground ||
-        (s.started && !_controls && !_buffering)) {
+        // 控件收起时也要维护连续窗口，但不必每秒都取整种位图。
+        (!visible && (s.window?.reading != true || s.sincePrepared % 3 != 0))) {
       return;
     }
     final stats = s.stats;
@@ -735,7 +772,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       if (s != _session || !mounted || pieces == null || s.complete) return;
       if (pieces.bytes != s.pieces?.bytes ||
           !listEquals(pieces.ranges, s.pieces?.ranges)) {
-        setState(() => s.pieces = pieces);
+        s.pieces = pieces;
+        if (!s.started || _controls || _buffering) setState(() {});
       }
     } catch (_) {
       // 校验中或引擎暂时不可用，不影响播放、换源和返回。
@@ -781,6 +819,22 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }
     }
     if (s != _session || !mounted || !_foreground) return;
+    final pieces = s.pieces;
+    if (pieces == null ||
+        s.complete ||
+        s.seeking ||
+        s.paused ||
+        s.stats?.initializing == true) {
+      s.window?.reset();
+    } else {
+      s.window?.tick(
+        pieces: pieces,
+        duration: s.duration,
+        speed: _speed,
+        waiting: !s.started || _buffering,
+        bufferAhead: s.progress.bufferAhead,
+      );
+    }
     if (!s.started && s.fastFallback && _layers == 0) {
       // 不把提前放弃当作确定失败回传。下载有进展不代表播放器拿到了起播分片。
       if (stream == null &&
@@ -832,12 +886,30 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
       }
     }
     if (s.started) {
-      // 播放中卡住：只提示，不自动换（换了要从头等元数据）
+      // 普通缓冲只提示。必须是正在等的同一字节一直未校验，才允许换源；
+      // 其他位置下载再快也不能重置这个时限。
+      final blocked = s.window?.blockedFor ?? 0;
+      final limit = s.fastFallback
+          ? widget.timeouts.gapFallback
+          : widget.timeouts.downloadStall;
+      if (blocked >= limit && _layers == 0 && !_seekBar.active && !_casting) {
+        _fail(
+          '当前播放位置的分片等了 $blocked 秒仍未下载到，${_sources.length > 1 ? '请重试或换资源' : '请重试'}。',
+          short: '缺少当前分片',
+          outcome: MagnetOutcome.stalled,
+          switchOnGap: s.fastFallback,
+        );
+        return;
+      }
       s.stalledFor = _buffering && !s.paused ? s.stalledFor + 1 : 0;
       if (s.stalledFor == widget.timeouts.stallHint) {
         _report(s, MagnetOutcome.stalled);
         SbToast.show(
-          _sources.length > 1 ? '下载太慢，卡住了：可以按菜单键换资源' : '下载太慢，卡住了',
+          blocked > 0 && s.fastFallback
+              ? '当前分片迟迟未到，即将换资源续播'
+              : _sources.length > 1
+              ? '下载太慢，卡住了：可以按菜单键换资源'
+              : '下载太慢，卡住了',
           icon: Icons.hourglass_bottom_rounded,
           tone: SbTone.warn,
         );
@@ -858,6 +930,9 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   }
 
   void _complete(_Session s) {
+    // 只认解码器的 EOF，不能用下载完成或历史记录的 95% 阈值代替。
+    // 连播会通过 _open 收尾，切集之前先标记本集。
+    s.completed = true;
     final next = s.finishAtEnd(
       next: _neighbour(1),
       foreground: _foreground,
@@ -929,6 +1004,12 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     _casting = false;
     if (result != null) _episode = episodes[result.index];
     _replayFromStart = false;
+    // 在电视上已经播完，不要刚清掉缓存又自动从头下载。
+    if (result != null && queue.completedIndex == result.index) {
+      setState(() => _ended = true);
+      if (_foreground) _focusAfter(_play, _generation);
+      return;
+    }
     _ended = false;
     if (!_foreground) {
       _reopenOnResume = true;
@@ -1009,14 +1090,22 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
   /// 这次尝试不行。资源本身的问题（[short] 不为空：没元数据、没节点、
   /// 停住、解码失败……）起播前自动换一条没试过的，一轮最多试 [_maxTries] 条；
   /// 引擎、索引、中转出错直接停在错误页。
-  void _fail(String message, {String? short, MagnetOutcome? outcome}) {
+  void _fail(
+    String message, {
+    String? short,
+    MagnetOutcome? outcome,
+    bool switchOnGap = false,
+  }) {
     final s = _session;
     if (s != null) {
       if (outcome != null) _report(s, outcome);
       if (short != null) _failed[s.source.infoHash] = short;
     }
     _closeLayers();
-    if (short != null && s != null && !s.started && _tries < _maxTries) {
+    if (short != null &&
+        s != null &&
+        (!s.started || switchOnGap) &&
+        _tries < _maxTries) {
       final next = _nextUntried();
       if (next != null) {
         SbToast.show(
@@ -1025,7 +1114,13 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
           tone: SbTone.neutral,
         );
         _current = next;
-        unawaited(_open(fallback: true));
+        // 即使已看过 95%（历史记录通常视为已播完），此处仍要原位续播。
+        unawaited(
+          _open(
+            fallback: true,
+            continueAt: s.started ? s.position : s.continueAt,
+          ),
+        );
         return;
       }
     }
@@ -1090,6 +1185,8 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     if (s == null || !s.started || s.seeking || !_foreground) return;
     final target = s.bounded(to);
     if (target == s.position) return;
+    s.window?.reset();
+    s.stalledFor = 0;
     s.seeking = true;
     try {
       await s.engine!.seek(target);
@@ -1158,6 +1255,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     final paused = s.userPaused || !_foreground;
     if (s.paused == paused) return;
     setState(() => s.paused = paused);
+    if (paused) s.window?.reset();
     if (paused && s.started) {
       unawaited(_saveProgress(s));
       _showControls();
@@ -1240,7 +1338,7 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
     if (_exiting) return;
     _exiting = true;
     _showing.remove(this);
-    final done = _retire();
+    final done = _retire(stopped: true);
     setState(() {});
     await done;
     if (mounted && ModalRoute.of(context)?.isCurrent == true) {

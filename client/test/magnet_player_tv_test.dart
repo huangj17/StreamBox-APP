@@ -161,8 +161,11 @@ class _Service extends MagnetStreamService {
   /// 每条资源准备时拿到的索引种子文件（没给取种子文件的办法时不记）
   final torrents = <String, Uint8List?>{};
   final released = <String>[];
+  final releaseReasons = <MagnetRelease>[];
   final priming = <String>[];
   final hints = <(Duration, Duration, MagnetPieces?)>[];
+  final probes = <(int, CancelToken)>[];
+  final requeues = <int>[];
   Completer<void>? gate;
   bool checking = false;
   final failures = <String, MagnetPrepareException>{};
@@ -222,6 +225,25 @@ class _Service extends MagnetStreamService {
   }
 
   @override
+  Future<void> prioritizeGap(
+    MagnetStream stream,
+    int offset, {
+    required CancelToken cancel,
+  }) async {
+    probes.add((offset, cancel));
+    await cancel.whenCancel;
+  }
+
+  @override
+  Future<void> requeueGap(
+    MagnetStream stream,
+    int offset, {
+    required bool Function() stillBlocked,
+  }) async {
+    if (stillBlocked()) requeues.add(offset);
+  }
+
+  @override
   Future<RqbitStats> stats(MagnetStream stream) async => now;
 
   @override
@@ -233,8 +255,13 @@ class _Service extends MagnetStreamService {
   }
 
   @override
-  Future<void> release(MagnetStream stream) async =>
-      released.add(stream.infoHash);
+  Future<void> release(
+    MagnetStream stream, {
+    MagnetRelease reason = MagnetRelease.other,
+  }) async {
+    released.add(stream.infoHash);
+    releaseReasons.add(reason);
+  }
 }
 
 class _Settings extends FakeLiveSettings {
@@ -758,6 +785,7 @@ void main() {
     expect(h.index.asked, [2, 3]);
     expect(h.service.prepared.last, (_c, 3));
     expect(h.service.released, [_a]);
+    expect(h.service.releaseReasons.single, MagnetRelease.stopped);
     // 进度记在片源的本机播放记录里：继续观看卡片要的封面、剧名、季和集都有
     final saved = h.store.get('m1:1:2')!;
     expect(saved.source, _a);
@@ -780,6 +808,7 @@ void main() {
     h.engines.last.completed.add(true);
     await t.pumpAndSettle();
     expect(h.service.prepared.last, (_a, 2));
+    expect(h.service.releaseReasons.last, MagnetRelease.completed);
     await h.advance(t);
     h.engines.last.completed.add(true);
     await t.pumpAndSettle();
@@ -790,7 +819,28 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('播放完毕'), findsOneWidget);
     expect(find.text('从头重看'), findsOneWidget);
+    expect(h.service.releaseReasons.last, MagnetRelease.completed);
     expect(tester(t), isNull);
+  });
+
+  testWidgets('接近片尾退出不当作看完，正常 EOF 只触发一次清理并保留历史', (t) async {
+    final h = _Harness();
+    await h.open(t, media: _movie);
+    h.engines.last.positions.add(const Duration(minutes: 39));
+    await t.pump();
+    await _key(t, LogicalKeyboardKey.escape);
+    expect(h.service.releaseReasons, [MagnetRelease.stopped]);
+    expect(h.store.get('m2')?.position, const Duration(minutes: 39));
+    await h.open(t, media: _movie);
+    h.engines.last.completed
+      ..add(true)
+      ..add(true);
+    await t.pumpAndSettle();
+    expect(h.service.releaseReasons, [
+      MagnetRelease.stopped,
+      MagnetRelease.completed,
+    ]);
+    expect(h.store.get('m2')?.position, const Duration(minutes: 40));
   });
 
   testWidgets('开启连播时后台 EOF 只收尾一次，前台按确认才播下一集', (t) async {
@@ -946,6 +996,157 @@ void main() {
     expect(h.service.released, [_a]);
     expect(h.engines.single.disposed, isTrue);
     expect(h.store.get('m2')?.kind, MediaKind.movie);
+  });
+
+  group('连续读取窗口', () {
+    _Harness fragmented() => _Harness()
+      ..timeouts = const MagnetPlayerTimeouts()
+      ..service.now = const RqbitStats(
+        state: 'live',
+        livePeers: 2,
+        downloadSpeed: 2.9 * 1024 * 1024,
+      )
+      ..service.pieces = (bytes: 49 << 20, ranges: [(0.0, .06), (.07, .50)]);
+
+    StreamController<List<int>> read(_Harness h, int offset) {
+      final source = StreamController<List<int>>();
+      final sub = h.mapBody(offset, source.stream).listen(null);
+      addTearDown(() => unawaited(sub.cancel()));
+      return source;
+    }
+
+    testWidgets('控制栏隐藏时每次只补一个远端缺口；跳转、片尾探测和退出撤销旧窗口', (t) async {
+      final h = fragmented();
+      await h.open(t);
+      final first = read(h, 10 << 20);
+      await _seconds(t, 4);
+      expect(h.service.probes.single.$1, 50 << 20);
+      h.service.pieces = (bytes: 59 << 20, ranges: [(0.0, .06), (.07, .60)]);
+      await _seconds(t, 4);
+      expect(h.service.probes.first.$2.isCancelled, isTrue);
+      expect(h.service.probes.last.$1, 60 << 20);
+      final tail = read(h, _Service.length - 512);
+      expect(h.service.probes.last.$2.isCancelled, isTrue);
+      unawaited(tail.close());
+      await t.pump();
+      await _seconds(t, 1);
+      expect(h.service.probes.last.$2.isCancelled, isFalse);
+      await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await t.pump(const Duration(milliseconds: 700));
+      expect(h.engines.single.seeks, [_s(12)]);
+      expect(h.service.probes.last.$2.isCancelled, isTrue);
+      read(h, 6 << 20);
+      first.add([1, 2, 3]);
+      await _seconds(t, 3);
+      expect(h.service.probes, hasLength(3), reason: '近处交给正文流，旧流数据不可抢回优先级');
+      read(h, 9 << 20);
+      await _seconds(t, 1);
+      expect(h.service.probes.last.$2.isCancelled, isFalse);
+      await _key(t, LogicalKeyboardKey.escape);
+      if (h.service.released.isEmpty) await _key(t, LogicalKeyboardKey.escape);
+      expect(h.service.probes.last.$2.isCancelled, isTrue);
+      expect(h.service.released, [_a]);
+    });
+
+    testWidgets('分散缓存继续增长时，在连续缓冲耗尽前重排；播放时钟推进不能触发切源', (t) async {
+      final h = fragmented();
+      await h.open(t);
+      final engine = h.engines.single;
+      final body = read(h, (6 << 20) - 3)..add([1, 2, 3]);
+      engine.buffered.add(_s(32));
+      await t.pump();
+      for (var second = 3; second <= 18; second++) {
+        engine.positions.add(_s(second));
+        if (second == 7) {
+          h.service.pieces = (
+            bytes: 54 << 20,
+            ranges: [(0.0, .06), (.07, .55)],
+          );
+        }
+        await _seconds(t, 1);
+        if (second < 17) expect(h.service.requeues, isEmpty);
+      }
+      expect(h.service.requeues, [6 << 20]);
+      engine.buffers.add(true);
+      await _seconds(t, 10);
+      body.add([4]);
+      engine.buffers.add(false);
+      engine.positions.add(_s(19));
+      h.service.pieces = (bytes: 55 << 20, ranges: [(0.0, .55)]);
+      await _seconds(t, 40);
+      expect(h.service.requeues, [6 << 20]);
+      expect(h.service.prepared, [(_a, 2)]);
+      expect(h.index.outcomes, [(_a, 'started')]);
+    });
+
+    testWidgets('同一缺片不因其他片增长而续期；重排无效时按实际进度切源，片尾也不归零', (t) async {
+      final h = fragmented();
+      await h.open(t);
+      final engine = h.engines.single;
+      engine.positions.add(_s(2300));
+      engine.buffers.add(true);
+      read(h, (6 << 20) - 1).add([0]);
+      await t.pump();
+      await _seconds(t, 6);
+      expect(_textHas('等待当前分片 6 秒'), findsOneWidget);
+      h.service.pieces = (bytes: 74 << 20, ranges: [(0.0, .06), (.07, .75)]);
+      await _seconds(t, 6);
+      expect(h.service.requeues, [6 << 20]);
+      await _seconds(t, 22);
+      expect(h.service.prepared, [(_a, 2)]);
+      h.service.pieces = (bytes: 99 << 20, ranges: [(0.0, .06), (.07, 1.0)]);
+      await _seconds(t, 1);
+      expect(h.service.requeues, [6 << 20]);
+      expect(h.service.released, [_a]);
+      expect(h.service.releaseReasons, [MagnetRelease.other]);
+      expect(h.service.prepared.last, (_b, 2));
+      expect(h.engines.last.starts.single, _s(2300));
+      expect(h.index.outcomes, [(_a, 'started'), (_a, 'stalled')]);
+      SbToast.current.value = null;
+    });
+
+    testWidgets('手选资源不抢切；遥控器暂停、恢复和收到新字节重新计时', (t) async {
+      final h = fragmented();
+      await h.open(t, preferred: _src(_a));
+      final engine = h.engines.single;
+      final body = read(h, 6 << 20);
+      engine.buffers.add(true);
+      await _seconds(t, 8);
+      await t.sendKeyEvent(LogicalKeyboardKey.mediaPause);
+      await _seconds(t, 65);
+      expect(h.service.requeues, isEmpty);
+      await t.sendKeyEvent(LogicalKeyboardKey.mediaPlay);
+      await _seconds(t, 36);
+      expect(h.service.requeues, [6 << 20]);
+      expect(h.service.released, isEmpty);
+      body.add([42]);
+      await _seconds(t, 26);
+      expect(h.service.released, isEmpty);
+      expect(h.service.requeues, hasLength(1));
+      engine.buffers.add(false);
+      await t.pump();
+      await _key(t, LogicalKeyboardKey.escape);
+      expect(find.text('打开磁力'), findsOneWidget);
+      SbToast.current.value = null;
+    });
+
+    testWidgets('只剩一条资源且缺片始终取不到，给出明确原因，确认键可原位重试', (t) async {
+      final h = fragmented();
+      await h.open(t, episode: 3);
+      read(h, 6 << 20);
+      h.engines.single.buffers.add(true);
+      await _seconds(t, 60);
+      await t.pumpAndSettle();
+      expect(_textHas('当前播放位置的分片等了 60 秒'), findsOneWidget);
+      expect(
+        FocusManager.instance.primaryFocus?.debugLabel,
+        'magnetPlayer:retry',
+      );
+      await _key(t, LogicalKeyboardKey.select);
+      expect(h.service.prepared, [(_c, 3), (_c, 3)]);
+      expect(h.engines.last.starts.single, _s(2));
+      SbToast.current.value = null;
+    });
   });
 
   testWidgets('进度条：遥控器按住预览、松手才跳；鼠标悬停看时间、点哪跳哪、拖动松手才跳', (t) async {

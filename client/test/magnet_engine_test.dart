@@ -94,9 +94,13 @@ class _FakeRqbit {
   int resolveStatus = 200;
   _Gate? statsGate;
   _Gate? streamGate;
+  _Gate? peersGate;
+  bool outboundPeer = true;
+  bool failStartOnce = false;
   final ranges = <String?>[];
   _Gate? pauseGate;
   _Gate? forgetGate;
+  bool forgetFails = false;
 
   /// 用种子文件（不是磁力）添加时回的 infoHash（模拟种子文件对不上）
   String? torrentHash;
@@ -186,6 +190,7 @@ class _FakeRqbit {
       switch (s[2]) {
         case 'forget':
           await forgetGate?.wait();
+          if (forgetFails) return error('busy', 500);
           return json({});
         case 'update_only_files':
           if (state == 'initializing' || conflictOnce) {
@@ -199,7 +204,26 @@ class _FakeRqbit {
           return json({});
         case 'delete':
           return json({});
+        case 'peer_stats':
+          await peersGate?.wait();
+          return json({
+            'peers': {
+              if (outboundPeer)
+                '192.0.2.1:6881': {
+                  'counters': {'connections': 1},
+                },
+              '192.0.2.2:55678': {
+                'counters': {'connections': 0, 'incoming_connections': 1},
+              },
+            },
+          });
+        case 'add_peers':
+          return json({'added': 1});
         case 'start':
+          if (failStartOnce) {
+            failStartOnce = false;
+            return error('busy', 503);
+          }
           if (state == 'live') return error('torrent is already live', 400);
           state = 'live';
           return json({});
@@ -955,6 +979,7 @@ void main() {
     late int limit;
 
     MagnetStreamService make({
+      bool Function()? deleteAfterPlayback,
       Duration metadataTimeout = const Duration(seconds: 5),
       Duration initializationTimeout = const Duration(seconds: 5),
       Duration idleShutdown = const Duration(minutes: 10),
@@ -963,6 +988,7 @@ void main() {
         engine: engine,
         cache: cache,
         cacheLimit: () => limit,
+        deleteAfterPlayback: deleteAfterPlayback,
         metadataTimeout: metadataTimeout,
         initializationTimeout: initializationTimeout,
         idleShutdown: idleShutdown,
@@ -990,6 +1016,153 @@ void main() {
       limit = 10 * _gib;
     });
     tearDown(() => rq.close());
+
+    Future<File> writeEpisode(int index) async {
+      final folder = await cache.folderFor(_hash);
+      final path = (rq.files[index]['components'] as List).join('/');
+      final file = File('${folder.path}/$path');
+      await file.create(recursive: true);
+      await file.writeAsBytes(List.filled(index == 0 ? 900 : 250, 1));
+      return file;
+    }
+
+    test('默认看完就删：只删本集、保留同种其他集和种子，更新占用', () async {
+      final service = make();
+      final first = await writeEpisode(0);
+      final second = await writeEpisode(1);
+      final stream = await service.prepare(source(), episode: 1);
+      await cache.saved.future;
+      await service.release(stream, reason: MagnetRelease.completed);
+      expect(await first.exists(), isFalse);
+      expect(await second.length(), 250);
+      expect(await cache.torrentFile(_hash), rq.metadata);
+      expect(await service.cacheSize(), 250);
+      expect(rq.named('forget'), hasLength(1));
+      expect(rq.named('delete'), isEmpty);
+    });
+
+    test('关闭开关或中途退出保留缓存，下次播完按最新开关删除', () async {
+      var enabled = false;
+      final service = make(deleteAfterPlayback: () => enabled);
+      final file = await writeEpisode(0);
+      final first = await service.prepare(source(), episode: 1);
+      await service.release(first, reason: MagnetRelease.completed);
+      expect(await file.exists(), isTrue);
+      enabled = true;
+      final again = await service.prepare(source(), episode: 1);
+      await service.release(again, reason: MagnetRelease.stopped);
+      expect(await file.exists(), isTrue);
+      expect(rq.named('forget'), isEmpty);
+      final last = await service.prepare(source(), episode: 1);
+      await service.release(last, reason: MagnetRelease.completed);
+      expect(await file.exists(), isFalse);
+    });
+
+    test('同一合集另一集仍被使用时延迟删除，不影响另一个播放会话', () async {
+      final service = make();
+      final file = await writeEpisode(0);
+      final a = await service.prepare(source(), episode: 1);
+      final b = await service.prepare(source(), episode: 2);
+      await service.release(a, reason: MagnetRelease.completed);
+      expect(await file.exists(), isTrue);
+      expect(rq.named('forget'), isEmpty);
+      await service.release(b);
+      expect(await file.exists(), isFalse);
+    });
+
+    test('准备重播接管旧流时取消删除；引擎未释放文件也不能删', () async {
+      final service = make();
+      final file = await writeEpisode(0);
+      final first = await service.prepare(source(), episode: 1);
+      final gate = rq.statsGate = _Gate();
+      final releasing = service.release(first, reason: MagnetRelease.completed);
+      await gate.entered.future;
+      rq.statsGate = null;
+      final second = await service.prepare(source(), episode: 1);
+      gate.resume.complete();
+      await releasing;
+      await service.release(second);
+      expect(await file.exists(), isTrue);
+      expect(rq.named('forget'), isEmpty);
+      final third = await service.prepare(source(), episode: 1);
+      rq.forgetFails = true;
+      await service.release(third, reason: MagnetRelease.completed);
+      expect(rq.named('forget'), hasLength(1));
+      expect(await file.exists(), isTrue);
+    });
+
+    test('按视频清理不越过缓存目录，不跟随符号链接', () async {
+      final folder = await cache.folderFor(_hash);
+      final outside = File('${tmp.path}/outside.mkv');
+      await outside.writeAsString('keep');
+      expect(await cache.removeVideo(_hash, '../../outside.mkv'), isFalse);
+      expect(await cache.removeVideo(_hash, outside.path), isFalse);
+      if (!Platform.isWindows) {
+        await Link('${folder.path}/link').create(tmp.path);
+        expect(await cache.removeVideo(_hash, 'link/outside.mkv'), isFalse);
+      }
+      expect(await outside.readAsString(), 'keep');
+    });
+
+    test('补片只请求一个字节；共享、入站节点、缺片已到或 seek 时不打断下载', () async {
+      final service = make();
+      rq.metadata = Uint8List.fromList(
+        ascii.encode('d4:infod12:piece lengthi200eee'),
+      );
+      final a = await service.prepare(source(), episode: 1);
+      await service.prioritizeGap(a, 200, cancel: CancelToken());
+      expect(rq.ranges, ['bytes=200-200']);
+      var waiting = true;
+      Future<void> recover() =>
+          service.requeueGap(a, 200, stillBlocked: () => waiting);
+      final cast = await service.prepare(source(), episode: 1);
+      await recover();
+      expect(rq.named('peer_stats'), isEmpty);
+      await service.release(cast);
+      rq.outboundPeer = false;
+      await recover();
+      expect(rq.named('haves'), isEmpty);
+      rq.outboundPeer = true;
+      rq.bits = [0xc0, 0]; // 片 1 已在轮询和执行重排之间通过校验。
+      await recover();
+      expect(rq.named('haves'), hasLength(1));
+      rq.bits = [0xa0, 0];
+      final gate = rq.peersGate = _Gate();
+      final pending = recover();
+      await gate.entered.future;
+      waiting = false;
+      gate.resume.complete();
+      await pending;
+      expect(rq.named('pause'), isEmpty);
+      await service.release(a);
+    });
+
+    test('恢复下载暂时失败时下一轮只重试 start；仅交还主动连接，退出后不能复活', () async {
+      final service = make();
+      rq.metadata = Uint8List.fromList(
+        ascii.encode('d4:infod12:piece lengthi200eee'),
+      );
+      final stream = await service.prepare(source(), episode: 1);
+      rq.failStartOnce = true;
+      await service.requeueGap(stream, 200, stillBlocked: () => true);
+      expect(rq.state, 'paused');
+      await service.stats(stream);
+      // prepare 会等同一哈希尚未完成的写队列。
+      final next = await service.prepare(source(), episode: 1);
+      expect(rq.state, 'live');
+      expect(rq.named('pause'), hasLength(1));
+      expect(rq.named('start'), hasLength(2));
+      expect(utf8.decode(rq.named('add_peers').single.body), '192.0.2.1:6881');
+      await service.release(next);
+      final gate = rq.pauseGate = _Gate();
+      final work = service.requeueGap(stream, 200, stillBlocked: () => true);
+      await gate.entered.future;
+      final releasing = service.release(stream);
+      gate.resume.complete();
+      await Future.wait([work, releasing]);
+      expect(rq.state, 'paused');
+      expect(rq.named('start'), hasLength(2));
+    });
 
     test('位图按高位优先，跳过上集和填充，截断跨文件分片并保留中间空洞', () async {
       rq.files.insert(1, {
@@ -1335,6 +1508,7 @@ void main() {
       // 之前暂停了：要继续下载
       expect(rq.state, 'live');
       expect(rq.named('metadata'), isEmpty);
+      await service.release(again);
     });
 
     test('旧引擎没有 resolve_magnet 时复用列文件拿到的节点', () async {
@@ -1541,9 +1715,10 @@ void main() {
       expect(rq.named('start'), isEmpty);
       pause.resume.complete();
       await releasing;
-      await preparing;
+      final next = await preparing;
       expect(rq.named('start'), hasLength(1));
       expect(rq.state, 'live');
+      await service.release(next);
     });
 
     test('接手下载的请求在 add 之前取消，最后一个持有者仍然负责暂停', () async {
@@ -1580,10 +1755,11 @@ void main() {
       expect(cache.removed.isCompleted, isFalse);
       expect(await service.clearCache(), isFalse);
       start.resume.complete();
-      await preparing;
+      final stream = await preparing;
       await service.evict();
       expect(cache.removed.isCompleted, isFalse);
       expect(rq.named('forget'), isEmpty);
+      await service.release(stream); // 等缓存标记写完后再删除测试目录。
     });
 
     test('清理等待 forget 时同种子重新准备：不删目录，等 forget 完再添加', () async {
@@ -1598,9 +1774,10 @@ void main() {
       expect(rq.named('start'), isEmpty);
       gate.resume.complete();
       expect(await clear, isFalse);
-      await preparing;
+      final next = await preparing;
       expect(cache.removed.isCompleted, isFalse);
       expect(rq.state, 'live');
+      await service.release(next);
     });
 
     test('删除已开始时，新流等删除结束再使用目录', () async {

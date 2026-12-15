@@ -5,18 +5,29 @@ class CastMedia {
     required this.mime,
     this.duration,
     Future<void> Function()? release,
-  }) : _release = release;
+    Future<void> Function()? releaseCompleted,
+  }) : _release = release,
+       _releaseCompleted = releaseCompleted;
 
   /// 电视拉流的地址（公网原地址，或者本机的局域网中转 / 请求头代理）
   final Uri url;
   final String mime;
   final Duration? duration;
   Future<void> Function()? _release;
+  Future<void> Function()? _releaseCompleted;
+
+  /// 只有需要在片尾立即清理的片源才提前释放，其他片源仍在切集或退出时释放。
+  Future<void> releaseIfCompleted() async {
+    if (_releaseCompleted == null) return;
+    _release = _releaseCompleted;
+    await release();
+  }
 
   /// 关掉这一集的中转、释放引擎引用（只调一次）
   Future<void> release() async {
     final r = _release;
     _release = null;
+    _releaseCompleted = null;
     if (r == null) return;
     try {
       await r();

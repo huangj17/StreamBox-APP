@@ -12,7 +12,7 @@ abstract final class MagnetSupport {
           defaultTargetPlatform == TargetPlatform.windows);
 }
 
-/// 磁力设置（设置 › 播放 › 磁力）：缓存上限。索引站是配置源里的「磁力索引」
+/// 磁力设置（设置 › 播放 › 磁力）：缓存上限和看完自动清理。索引站是配置源里的「磁力索引」
 /// 片源，不在这里填。
 ///
 /// 默认是内存实现（测试和没初始化 Hive 时用），main.dart 用
@@ -52,6 +52,10 @@ class MagnetSettings extends ChangeNotifier {
 
   set cacheLimitGiB(int v) => _put('cache_gib', v);
   int get cacheLimitBytes => cacheLimitGiB << 30;
+
+  /// 新安装和升级后没有保存过此项的用户都默认开启。
+  bool get deleteAfterPlayback => _get<bool>('delete_after_playback', true);
+  set deleteAfterPlayback(bool value) => _put('delete_after_playback', value);
 
   static String cacheLimitLabel(int gib) => '$gib GB';
 }

@@ -20,6 +20,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   /// libmpv 等网络数据的上限。磁力的流在等数据块时连接一直开着、不回数据，
   /// 要放宽很多。
   final Duration networkTimeout;
+  final bool magnetStream;
+  late final Future<void> _cacheReady;
 
   late final Player _player;
   late final VideoController _controller;
@@ -75,6 +77,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     required this.hardwareDecode,
     this.target = const PlaybackTarget.public(),
     this.networkTimeout = const Duration(seconds: 10),
+    this.magnetStream = false,
   }) {
     _player = Player(
       // bufferSize 对应 libmpv 的 demuxer-max-bytes/back-bytes，必须构造时传入
@@ -86,7 +89,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     );
     _controller = VideoController(_player);
     _applyHwdec();
-    _applyCacheTuning();
+    _cacheReady = _applyCacheTuning();
     _wireStreams();
   }
 
@@ -110,8 +113,14 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     final native = _player.platform;
     if (native is! NativePlayer) return;
     final props = {
-      // 显式设防止未来升级变 yes（yes 会等缓存填满才起播，拖慢首帧）
-      'cache-pause-initial': 'no',
+      // 磁力只用解封装后的连续播放时间作为起播、断流后恢复的水位。
+      // 不因拿到一两帧就立刻开播，也不必等整个预读窗口填满。
+      'cache-pause-initial': magnetStream ? 'yes' : 'no',
+      if (magnetStream) ...{
+        'cache': 'yes',
+        'cache-pause': 'yes',
+        'cache-pause-wait': '5',
+      },
       // media_kit 默认 5s，HLS master 握手慢时易误判
       'network-timeout': '${networkTimeout.inSeconds}',
       // 软解时多线程加速（默认 1）；hwdec=auto-safe 时影响小
@@ -130,10 +139,13 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   Future<void> _applyDynamicCacheTuning({bool force = false}) async {
     final native = _player.platform;
     if (native is! NativePlayer) return;
-    final tuning = PlaybackBufferTuning.forPlayback(
-      playbackRate: _playbackRate,
-      bitrate: _selectedBitrate,
-    );
+    // 磁力尽早把下一段拉进解码器，仍由 demuxer-max-bytes 限制在 64 MiB。
+    final tuning = magnetStream
+        ? const PlaybackBufferTuning(readaheadSeconds: 90, cacheSeconds: 90)
+        : PlaybackBufferTuning.forPlayback(
+            playbackRate: _playbackRate,
+            bitrate: _selectedBitrate,
+          );
     if (!force && tuning == _appliedTuning) return;
 
     final props = {
@@ -324,8 +336,9 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     String url, {
     Map<String, String>? headers,
     Duration start = Duration.zero,
-  }) {
+  }) async {
     final validated = target.require(url, headers: headers);
+    if (magnetStream) await _cacheReady;
     return _player.open(
       Media(
         validated.toString(),

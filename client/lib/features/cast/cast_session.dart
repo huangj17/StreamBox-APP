@@ -303,7 +303,11 @@ class CastSession extends ChangeNotifier {
   Future<void> _finished(int generation) async {
     _poll?.cancel();
     _finishedIndex = true;
-    await queue.finish(_index, _duration, _duration);
+    // 播完和中途停止都会写进度，只有这里是投屏确认的片尾。
+    await Future.wait([
+      queue.finish(_index, _duration, _duration),
+      if (_media case final media?) media.releaseIfCompleted(),
+    ]);
     if (!_current(generation)) return;
     if (autoNext && hasNext) {
       await load(_index + 1);

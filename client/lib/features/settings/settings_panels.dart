@@ -154,7 +154,7 @@ extension on _PlayerPanelState {
     ];
   }
 
-  /// 磁力（只在电脑上）：缓存上限和清空缓存。索引站在配置源里新增。
+  /// 磁力（只在电脑上）：缓存上限、播放后清理和手动清空。
   List<Widget> _magnetGroup(BuildContext context) {
     final magnet = ref.watch(magnetSettingsProvider);
     return [
@@ -164,7 +164,7 @@ extension on _PlayerPanelState {
           SbSettingRow(
             debugLabel: 'magnet-cache-limit',
             title: '缓存上限',
-            subtitle: '看过的磁力片子留在本机，超过上限时先删最久没看的',
+            subtitle: '超过上限时先删最久没看的，正在播放的不会被删',
             trailing: SbValueTrailing(
               MagnetSettings.cacheLimitLabel(magnet.cacheLimitGiB),
             ),
@@ -181,6 +181,14 @@ extension on _PlayerPanelState {
                 unawaited(_evictMagnetCache());
               },
             ),
+          ),
+          SbSettingRow(
+            debugLabel: 'magnet-delete-after-playback',
+            title: '看完自动删除缓存',
+            subtitle: '播完只删当前视频的缓存，中途退出保留，观看记录不受影响',
+            trailing: SbSwitch(value: magnet.deleteAfterPlayback),
+            onPressed: () =>
+                magnet.deleteAfterPlayback = !magnet.deleteAfterPlayback,
           ),
           _magnetCacheRow(context),
         ],

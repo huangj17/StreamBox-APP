@@ -45,6 +45,7 @@ class MagnetCastQueue extends CastQueue {
   final MagnetSource? startSource;
 
   final _hashes = <int, String>{};
+  int? completedIndex;
 
   @override
   String? get cover => null;
@@ -60,6 +61,7 @@ class MagnetCastQueue extends CastQueue {
 
   @override
   Future<CastMedia> resolve(int i, {required String host}) async {
+    completedIndex = null;
     final episode = episodes[i];
     final candidates = <MagnetSource>[];
     final preferred = startSource;
@@ -87,12 +89,21 @@ class MagnetCastQueue extends CastQueue {
         );
         _hashes[i] = stream.infoHash;
         final s = stream;
+        Future<void> release(MagnetRelease reason) async {
+          try {
+            await relay.close();
+          } finally {
+            await service.release(s, reason: reason);
+          }
+        }
+
         return CastMedia(
           url: relay.uri,
           mime: guessVideoMimeFromName(stream.filePath),
-          release: () async {
-            await relay.close();
-            await service.release(s);
+          release: () => release(MagnetRelease.other),
+          releaseCompleted: () {
+            completedIndex = i;
+            return release(MagnetRelease.completed);
           },
         );
       } catch (e) {

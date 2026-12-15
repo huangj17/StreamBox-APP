@@ -53,6 +53,7 @@ VideoEngine createMagnetVideoEngine({
   return MediaKitEngine(
     hardwareDecode: hardwareDecode,
     target: PlaybackTarget.privateSession(sessionUri),
+    magnetStream: true,
     networkTimeout: const Duration(seconds: 120),
   );
 }

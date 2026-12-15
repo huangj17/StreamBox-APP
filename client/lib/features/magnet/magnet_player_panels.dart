@@ -62,7 +62,9 @@ extension _MagnetPanels on _MagnetPlayerScreenState {
   String _downloadNote(_Session s) {
     final stats = s.stats;
     final ahead = s.progress.bufferAhead.inSeconds;
+    final blocked = s.window?.blockedFor ?? 0;
     return [
+      if (s.started && _buffering && blocked >= 2) '等待当前分片 $blocked 秒',
       ?_cacheNote(s),
       if (s.started && ahead > 0) '已缓冲 $ahead 秒',
       if (stats != null && !s.complete) ...[

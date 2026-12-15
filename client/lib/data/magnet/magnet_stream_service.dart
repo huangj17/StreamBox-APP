@@ -90,12 +90,17 @@ class MagnetStream {
       offset >= _headerBytes && offset < fileLength - _indexBytes;
 }
 
+/// 只有正常播完才自动清理。主动退出和切换、失败、取消、投屏交接都要保留。
+enum MagnetRelease { other, stopped, completed }
+
 /// 同一下载可能同时被本机播放、投屏和下一集的准备流程持有。
 class _TorrentUse {
   final streams = Set<MagnetStream>.identity();
+  final pendingRemoval = <int, String>{};
   int preparing = 0;
   int generation = 0;
   RqbitClient? client;
+  List<String>? resumePeers;
 
   bool get busy => preparing != 0 || streams.isNotEmpty;
 }
@@ -107,6 +112,7 @@ class MagnetStreamService {
     required this.engine,
     required this.cache,
     required this.cacheLimit,
+    this.deleteAfterPlayback,
     RqbitClient Function(RqbitEndpoint endpoint)? client,
     this.metadataTimeout = const Duration(seconds: 90),
     this.initializationTimeout = const Duration(minutes: 2),
@@ -118,6 +124,7 @@ class MagnetStreamService {
 
   /// 缓存上限（字节），淘汰时读（设置里随时会改）
   final int Function() cacheLimit;
+  final bool Function()? deleteAfterPlayback;
   final Duration metadataTimeout;
   final Duration initializationTimeout;
   final Duration idleShutdown;
@@ -330,6 +337,8 @@ class MagnetStreamService {
         media: client.streamUri(hash, pick),
         pieceLayout: layout,
       );
+      // 新会话重新使用了同一个文件，旧会话的删除请求失效。
+      use.pendingRemoval.remove(pick);
       use.streams.add(stream);
       unawaited(_write(hash, () => cache.touch(hash)));
       if (local == null || !identical(local, cached)) {
@@ -613,8 +622,19 @@ class MagnetStreamService {
   }
 
   /// 正在播的这条流的下载情况
-  Future<RqbitStats> stats(MagnetStream stream) =>
-      _clientFor(stream.endpoint).stats(stream.infoHash);
+  Future<RqbitStats> stats(MagnetStream stream) async {
+    final hash = stream.infoHash;
+    final stats = await _clientFor(stream.endpoint).stats(hash);
+    // 若重排时 start 的响应丢失，借用下一次在播轮询重试，只恢复、不再暂停。
+    final use = _uses[hash];
+    if (use != null &&
+        use.resumePeers != null &&
+        use.streams.contains(stream) &&
+        !_writes.containsKey(hash)) {
+      unawaited(_write(hash, () => _resumeGap(hash, use)));
+    }
+    return stats;
+  }
 
   Future<MagnetPieces?> cachedPieces(
     MagnetStream stream, {
@@ -628,11 +648,90 @@ class MagnetStreamService {
     return bits == null ? null : layout.map(bits);
   }
 
-  /// 放手只等这个种子的暂停和标记，目录扫描与淘汰交给后台合并处理。
-  Future<void> release(MagnetStream stream) async {
+  /// 一个字节就能让 rqbit 在缺口处保持流式窗口，校验通过便结束。
+  /// 不把之后几十 MiB 已经缓存的正文再搬进 Dart。
+  Future<void> prioritizeGap(
+    MagnetStream stream,
+    int offset, {
+    required CancelToken cancel,
+  }) => _clientFor(stream.endpoint).primeRange(
+    stream.infoHash,
+    stream.fileIndex,
+    start: offset,
+    end: offset,
+    cancel: cancel,
+  );
+
+  /// rqbit 9.1 跳过已分配给节点的分片，重复发 Range 不能抢回它们。pause
+  /// 将在途片重新排队，保留已校验数据和等待中的 FileStream；start 重建节点池。
+  /// 这是整种操作，只能对独占、仍然卡在同一未校验字节的流执行。
+  Future<void> requeueGap(
+    MagnetStream stream,
+    int offset, {
+    required bool Function() stillBlocked,
+  }) async {
+    final hash = stream.infoHash;
+    final use = _uses[hash];
+    final client = use?.client;
+    if (use == null || client == null) return;
+    bool eligible() =>
+        !_disposed &&
+        engine.running &&
+        identical(_uses[hash], use) &&
+        use.preparing == 0 &&
+        use.streams.length == 1 &&
+        use.streams.contains(stream) &&
+        stillBlocked();
+    if (!eligible()) return;
+    final peers = await client.connectedPeers(hash);
+    // 只有入站连接时，断开后可能再也找不到它。保留原连接。
+    if (peers.isEmpty || !eligible()) return;
+    final fresh = await cachedPieces(stream);
+    if (fresh?.firstMissing(stream.fileLength, offset, offset + 1) != offset) {
+      return;
+    }
+    await _write(hash, () async {
+      if (!eligible()) return;
+      use.resumePeers = peers;
+      await _quietly(
+        () => client.pause(hash, timeout: const Duration(seconds: 2)),
+      );
+      // 即使 pause 的响应丢失，或等待期间发生 seek，也必须尝试恢复。
+      await _resumeGap(hash, use);
+    });
+  }
+
+  Future<void> _resumeGap(String hash, _TorrentUse use) async {
+    final peers = use.resumePeers;
+    final client = use.client;
+    if (peers == null ||
+        client == null ||
+        !use.busy ||
+        !engine.running ||
+        _disposed ||
+        _uses[hash] != use) {
+      return;
+    }
+    await _quietly(() async {
+      await client.start(hash, timeout: const Duration(seconds: 2));
+      use.resumePeers = null;
+      if (use.busy) await client.addPeers(hash, peers);
+    });
+  }
+
+  /// 播放后按文件清理，整库的容量淘汰仍由后台合并处理。
+  Future<void> release(
+    MagnetStream stream, {
+    MagnetRelease reason = MagnetRelease.other,
+  }) async {
     final hash = stream.infoHash;
     final use = _uses[hash];
     if (use == null || !use.streams.remove(stream)) return;
+    if (!_disposed &&
+        reason == MagnetRelease.completed &&
+        (deleteAfterPlayback?.call() ?? true)) {
+      use.pendingRemoval[stream.fileIndex] = stream.filePath;
+    }
     if (use.streams.isEmpty) {
       _lastReleased = hash;
       if (!use.busy) await _finish(hash, use);
@@ -654,11 +753,13 @@ class MagnetStreamService {
     try {
       if (client == null) return;
       int? downloaded;
-      if (!failed && engine.running) {
+      List<int> progress = const [];
+      if ((!failed || use.pendingRemoval.isNotEmpty) && engine.running) {
         try {
           // progress_bytes 可能只覆盖当前所选集；整季要累加各文件已校验的部分。
           final st = await client.stats(hash);
           if (!st.initializing) {
+            progress = st.fileProgress;
             final files = st.fileProgress.fold<int>(
               0,
               (sum, bytes) => sum + bytes,
@@ -671,8 +772,35 @@ class MagnetStreamService {
       await _write(hash, () async {
         if (!current()) return;
         if (engine.running) await _quietly(() => client.pause(hash));
-        if (!failed && current()) {
-          await cache.touch(hash, downloaded: downloaded);
+        var removed = false;
+        if (current() && !_disposed && use.pendingRemoval.isNotEmpty) {
+          // 只有最后一位使用者退出后才能 forget。下次添加会重新校验分片；
+          // 不用 rqbit.delete，它连同一目录里其他集也会删除。
+          if (engine.running) {
+            try {
+              await client.forget(hash);
+            } on RqbitException {
+              // 引擎可能仍持有文件，宁可保留也不要强删。
+              if (!failed && current()) {
+                await cache.touch(hash, downloaded: downloaded);
+              }
+              return;
+            }
+          }
+          for (final entry in use.pendingRemoval.entries.toList()) {
+            if (!current() || _disposed) return;
+            if (await cache.removeVideo(hash, entry.value)) {
+              removed = true;
+              final index = entry.key;
+              final total = downloaded;
+              downloaded = total != null && index < progress.length
+                  ? (total - progress[index]).clamp(0, total)
+                  : null;
+            }
+          }
+        }
+        if ((!failed || removed) && current()) {
+          await cache.touch(hash, downloaded: downloaded, resetSize: removed);
         }
       });
       if (failed && current() && !_disposed) _pauseLater(client, hash);
