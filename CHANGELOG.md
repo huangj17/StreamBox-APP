@@ -3,7 +3,7 @@
 本文件记录 StreamBox 各版本的主要变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，
 完整发布产物见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
-## [v0.11.0] — 2026-12-15
+## [v1.0.0] — 2026-12-15
 
 ### 投屏
 
@@ -353,7 +353,7 @@
 - 技术栈：Flutter + Riverpod + media_kit / Kotlin + Ktor + Gradle
 - 许可：MIT，仅供技术研究学习，使用者自行确保片源合法合规
 
-[v0.11.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.11.0
+[v1.0.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v1.0.0
 [v0.9.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.9.1
 [v0.9.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.9.0
 [v0.8.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.8.0

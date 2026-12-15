@@ -4,13 +4,13 @@
 
 ## 下载
 
-当前版本 **v0.11.0**（[更新内容](CHANGELOG.md#v0110--2026-12-15)）：
+当前版本 **v1.0.0**（[更新内容](CHANGELOG.md#v100--2026-12-15)）：
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| Android TV / Android 手机 | [StreamBox-v0.11.0-android.apk](https://github.com/huangj17/StreamBox-APP/releases/download/v0.11.0/StreamBox-v0.11.0-android.apk) | 安装后可在「设置 → 关于 → 软件更新」在线升级 |
-| Windows | [StreamBox-v0.11.0-windows.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.11.0/StreamBox-v0.11.0-windows.zip) | 解压后运行 `streambox.exe`；「软件更新」检查到新版本时会打开下载页面 |
-| macOS | [StreamBox-v0.11.0-macos.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v0.11.0/StreamBox-v0.11.0-macos.zip) | 未经 Apple 公证，首次打开被拦截时，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
+| Android TV / Android 手机 | [StreamBox-v1.0.0-android.apk](https://github.com/huangj17/StreamBox-APP/releases/download/v1.0.0/StreamBox-v1.0.0-android.apk) | 安装后可在「设置 → 关于 → 软件更新」在线升级 |
+| Windows | [StreamBox-v1.0.0-windows.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v1.0.0/StreamBox-v1.0.0-windows.zip) | 解压后运行 `streambox.exe`；「软件更新」检查到新版本时会打开下载页面 |
+| macOS | [StreamBox-v1.0.0-macos.zip](https://github.com/huangj17/StreamBox-APP/releases/download/v1.0.0/StreamBox-v1.0.0-macos.zip) | 未经 Apple 公证，首次打开被拦截时，在「系统设置 → 隐私与安全性」中选择「仍要打开」 |
 
 历史版本见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
