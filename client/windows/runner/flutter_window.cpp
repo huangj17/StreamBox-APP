@@ -83,10 +83,10 @@ bool FlutterWindow::OnCreate() {
           return;
         }
         int64_t pid = 0;
-        if (const auto* small = std::get_if<int32_t>(call.arguments())) {
-          pid = *small;
-        } else if (const auto* big = std::get_if<int64_t>(call.arguments())) {
-          pid = *big;
+        if (const auto* pid32 = std::get_if<int32_t>(call.arguments())) {
+          pid = *pid32;
+        } else if (const auto* pid64 = std::get_if<int64_t>(call.arguments())) {
+          pid = *pid64;
         }
         if (pid <= 0 || pid > MAXDWORD) {
           result->Error("bad_args", "bindChild needs a process id");
