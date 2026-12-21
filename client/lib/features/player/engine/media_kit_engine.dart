@@ -6,6 +6,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 
 import '../player_buffering.dart';
 import 'media_kit_subtitles.dart';
+import 'mpv_error_watch.dart';
 import 'playback_target.dart';
 import 'video_engine.dart';
 
@@ -32,7 +33,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   StreamSubscription<bool>? _bufSub;
   StreamSubscription<Duration>? _bufferedSub;
   StreamSubscription<bool>? _playSub;
-  StreamSubscription<String>? _errSub;
+  StreamSubscription<dynamic>? _errSub;
+  StreamSubscription<bool>? _completedSub;
   StreamSubscription<Tracks>? _tracksSub;
   StreamSubscription<Track>? _trackSub;
   Timer? _positionThrottleTimer;
@@ -46,6 +48,15 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   double _playbackRate = 1.0;
   int? _selectedBitrate;
   PlaybackBufferTuning? _appliedTuning;
+
+  /// 私人服务器和磁力：能自己恢复的错误不报给播放器，免得放得好好的被停掉。
+  /// 等待时间比 [networkTimeout] 长一点，断流先由 libmpv 自己超时。
+  late final _errorWatch = MpvErrorWatch(
+    patience: networkTimeout + const Duration(seconds: 5),
+    isPlaying: () => _player.state.playing,
+    onFailed: (message) => _errorCtrl.add(target.errorMessage(message)),
+    onSilentAudio: () => _audioPresenceCtrl.add(false),
+  );
 
   // 转发流
   final _positionCtrl = StreamController<Duration>.broadcast();
@@ -168,9 +179,19 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     _bufSub = _player.stream.buffering.distinct().listen(_bufferingCtrl.add);
     _bufferedSub = _player.stream.buffer.listen(_onBuffer);
     _playSub = _player.stream.playing.distinct().listen(_playingCtrl.add);
-    _errSub = _player.stream.error.listen((e) {
-      if (e.isNotEmpty) _errorCtrl.add(target.errorMessage(e));
-    });
+    if (target.isPrivate) {
+      _errSub = _player.stream.log.listen(
+        (e) => _errorWatch.log(prefix: e.prefix, level: e.level, text: e.text),
+      );
+      _completedSub = _player.stream.completed.listen((completed) {
+        if (completed) _errorWatch.cancel();
+      });
+    } else {
+      // 公共片源的播放页自己等恢复、换线路
+      _errSub = _player.stream.error.listen((e) {
+        if (e.isNotEmpty) _errorCtrl.add(target.errorMessage(e));
+      });
+    }
 
     _tracksSub = _player.stream.tracks.listen((tracks) {
       // 缓存所有 track（包含 auto/no）以备后续 setVideoTrack 用
@@ -277,6 +298,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     _pendingPosition = null;
     if (value == null || value == _lastPosition) return;
     _lastPosition = value;
+    _errorWatch.observe(value);
     _positionCtrl.add(value);
   }
 
@@ -338,6 +360,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     Duration start = Duration.zero,
   }) async {
     final validated = target.require(url, headers: headers);
+    _errorWatch.cancel();
     if (magnetStream) await _cacheReady;
     return _player.open(
       Media(
@@ -432,6 +455,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     await _bufferedSub?.cancel();
     await _playSub?.cancel();
     await _errSub?.cancel();
+    await _completedSub?.cancel();
+    _errorWatch.cancel();
     await _tracksSub?.cancel();
     await _trackSub?.cancel();
     await _positionCtrl.close();

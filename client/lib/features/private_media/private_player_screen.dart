@@ -420,11 +420,21 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
       s.surface = engine.buildVideoView();
       final startup = PlaybackProgressEvidence();
       s.listeners.addAll([
+        // 引擎只报真正放不下去的错误，能自己恢复的已经滤掉（MpvErrorWatch）
         engine.errorStream.listen((_) {
           // A sleeping device can lose its decoder or the NAS socket. Keep
           // retry reachable on resume, without autoplaying a manually paused file.
           if (_session == s) _fail(_decodeError);
         }),
+        if (engine case final AudioPresence presence)
+          presence.audioPresenceStream.listen((has) {
+            if (has || !current()) return;
+            SbToast.show(
+              s.audios.length > 1 ? '这条音轨放不出声音，可以换一条音轨' : '这个文件没有能播放的声音',
+              icon: Icons.volume_off_rounded,
+              tone: SbTone.warn,
+            );
+          }),
         engine.durationStream.listen((d) {
           if (!current() || d <= Duration.zero) return;
           if (!s.mediaReady.isCompleted) s.mediaReady.complete();

@@ -96,7 +96,9 @@ PrivateItem _ep(int n) => PrivateItem(
   duration: const Duration(minutes: 8),
 );
 
-class _Engine extends FakeLiveEngine implements AudioTrackControl {
+class _Engine extends FakeLiveEngine
+    implements AudioTrackControl, AudioPresence {
+  final hasAudio = StreamController<bool>.broadcast();
   final subtitleList = StreamController<List<SubtitleChoice>>.broadcast();
   final audioList = StreamController<List<AudioChoice>>.broadcast();
   final currentAudio = StreamController<AudioChoice?>.broadcast();
@@ -106,6 +108,8 @@ class _Engine extends FakeLiveEngine implements AudioTrackControl {
   final audioPicks = <AudioChoice>[];
   @override
   Stream<List<SubtitleChoice>> get subtitlesStream => subtitleList.stream;
+  @override
+  Stream<bool> get audioPresenceStream => hasAudio.stream;
   @override
   Stream<List<AudioChoice>> get audioTracksStream => audioList.stream;
   @override
@@ -153,6 +157,7 @@ class _Engine extends FakeLiveEngine implements AudioTrackControl {
     await super.dispose();
     await subtitleList.close();
     await audioList.close();
+    await hasAudio.close();
     await currentAudio.close();
     await durations.close();
     await playing.close();
@@ -1232,6 +1237,23 @@ void main() {
     ]);
     await _key(t, LogicalKeyboardKey.escape);
     expect(h.closedRelays, 2);
+  });
+
+  testWidgets('音轨解不出来时画面照放，只提示没有声音', (t) async {
+    final h = _Harness();
+    await h.open(t);
+    final e = h.engines.single;
+    e.hasAudio.add(true);
+    await t.pump();
+    expect(find.textContaining('声音'), findsNothing);
+    e.hasAudio.add(false);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.text('这个文件没有能播放的声音'), findsOneWidget);
+    expect(find.textContaining('不会请求服务器转码'), findsNothing);
+    expect(e.disposed, isFalse);
+    await t.pump(_s(10));
+    await _key(t, LogicalKeyboardKey.escape);
   });
 
   testWidgets('从续播点打开返回前退场，只回收资源，不上报 start 或覆盖旧进度', (t) async {

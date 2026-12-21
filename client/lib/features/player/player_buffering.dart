@@ -59,7 +59,8 @@ class PlaybackProgressEvidence {
   /// 提示。卡死检测和线路结果仍要等 [observe] 返回 true 才算确认。
   bool get hasMoved => _moved;
 
-  void arm(Duration expectedPosition) {
+  /// [expectedPosition] 为 null 时，从收到的第一个位置算起。
+  void arm(Duration? expectedPosition) {
     _armed = true;
     _expectedPosition = expectedPosition;
     _baseline = null;
