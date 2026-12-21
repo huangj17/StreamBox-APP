@@ -32,6 +32,10 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
   /// false：系统安装器没有放行（原生端报 UPDATE_PERMISSION）
   bool permission = true;
   bool installResult = false;
+
+  /// false：设备没有单独的授权页
+  bool permissionPage = true;
+  final lateResults = StreamController<LateInstallResult>.broadcast();
   int checkCount = 0;
   int downloadCount = 0;
   int installCount = 0;
@@ -71,9 +75,13 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
   }
 
   @override
-  Future<void> openPermissionSettings() async {
+  Future<bool> openPermissionSettings() async {
     settingsCount++;
+    return permissionPage;
   }
+
+  @override
+  Stream<LateInstallResult> get lateInstallResults => lateResults.stream;
 
   @override
   Future<bool> install(AppRelease release, String path) async {

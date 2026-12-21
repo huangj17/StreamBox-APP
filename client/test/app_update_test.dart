@@ -125,6 +125,55 @@ void main() {
       },
     );
 
+    test(
+      'without a settings page authorization asks to install again',
+      () async {
+        repository.permissionPage = false;
+        await controller.check();
+        await controller.download();
+        repository.permission = false;
+        await controller.install();
+        expect(controller.state.phase, UpdatePhase.permissionRequired);
+        // 没有授权页：不离开应用，直接再请求一次
+        await controller.openPermissionSettings();
+        expect(repository.installCount, 2);
+        expect(controller.state.phase, UpdatePhase.permissionRequired);
+        // 刚才没有真的离开，之后回到前台不能又自己装一次
+        await controller.resumed();
+        expect(repository.installCount, 2);
+        repository.permission = true;
+        await controller.install();
+        expect(repository.installCount, 3);
+        expect(controller.state.phase, UpdatePhase.ready);
+      },
+    );
+
+    test(
+      'a system result that arrives late replaces the no-answer message',
+      () async {
+        await controller.check();
+        repository.lateResults.add(const LateInstallResult());
+        await pumpEventQueue();
+        expect(controller.state.phase, UpdatePhase.available);
+        await controller.download();
+        repository.permission = false;
+        await controller.install();
+        repository.lateResults.add(
+          LateInstallResult(
+            PlatformException(code: 'UPDATE_STORAGE', message: '存储空间不足，请清理后重试'),
+          ),
+        );
+        await pumpEventQueue();
+        expect(controller.state.phase, UpdatePhase.error);
+        expect(controller.state.status, '存储空间不足，请清理后重试');
+        expect(controller.state.apkPath, isNotNull);
+        repository.lateResults.add(const LateInstallResult());
+        await pumpEventQueue();
+        expect(controller.state.phase, UpdatePhase.ready);
+        expect(controller.state.status, contains('安装完成'));
+      },
+    );
+
     test('check cancellation ignores stale results and allows retry', () async {
       final pending = repository.pendingCheck = Completer<UpdateCheckResult>();
       final first = controller.check();
@@ -272,6 +321,26 @@ void main() {
         }
       },
     );
+
+    test('late native results reach listeners as success or error', () async {
+      final results = <String?>[];
+      final listening = repository.lateInstallResults.listen(
+        (result) => results.add(result.error?.code),
+      );
+      for (final code in [null, 'UPDATE_STORAGE']) {
+        await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .handlePlatformMessage(
+              channel.name,
+              channel.codec.encodeMethodCall(
+                MethodCall('lateInstallResult', {'code': code}),
+              ),
+              null,
+            );
+      }
+      await pumpEventQueue();
+      expect(results, [null, 'UPDATE_STORAGE']);
+      await listening.cancel();
+    });
 
     test('cancel interrupts transfer and cleans the owned directory', () async {
       final release = (await repository.check(CancelToken())).release!;

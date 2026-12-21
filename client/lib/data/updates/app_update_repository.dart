@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -17,6 +18,13 @@ class UpdateCheckResult {
   const UpdateCheckResult(this.installedVersion, this.release);
 }
 
+/// [AppUpdateRepository.install] 已经按「没等到结果」返回，之后系统才给的结果。
+/// [error] 为 null 表示装上了。
+class LateInstallResult {
+  final PlatformException? error;
+  const LateInstallResult([this.error]);
+}
+
 abstract interface class AppUpdateRepository {
   bool get supported;
 
@@ -33,8 +41,11 @@ abstract interface class AppUpdateRepository {
     void Function(int bytes) onProgress,
   );
   Future<void> verify(AppRelease release, String path);
-  Future<void> openPermissionSettings();
+
+  /// 打开「安装未知应用」授权页。false：这台设备没有授权页，只在安装时询问。
+  Future<bool> openPermissionSettings();
   Future<bool> install(AppRelease release, String path);
+  Stream<LateInstallResult> get lateInstallResults;
   Future<void> remove(String path);
   void dispose();
 }
@@ -44,6 +55,9 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
   final Dio _dio;
   final String manifestUrl;
   String? _cacheDirectory;
+  late final _lateResults = StreamController<LateInstallResult>.broadcast(
+    onListen: () => _channel.setMethodCallHandler(_onNativeCall),
+  );
 
   AndroidAppUpdateRepository({
     Dio? dio,
@@ -164,8 +178,9 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
       .invokeMethod<void>('verifyApk', release.installationArguments(path));
 
   @override
-  Future<void> openPermissionSettings() =>
-      _channel.invokeMethod<void>('openInstallPermissionSettings');
+  Future<bool> openPermissionSettings() async =>
+      await _channel.invokeMethod<bool>('openInstallPermissionSettings') ??
+      false;
 
   @override
   Future<bool> install(AppRelease release, String path) async =>
@@ -174,6 +189,25 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
         release.installationArguments(path),
       ) ??
       false;
+
+  @override
+  Stream<LateInstallResult> get lateInstallResults => _lateResults.stream;
+
+  Future<void> _onNativeCall(MethodCall call) async {
+    if (call.method != 'lateInstallResult' || _lateResults.isClosed) return;
+    final arguments = call.arguments as Map;
+    final code = arguments['code'] as String?;
+    _lateResults.add(
+      LateInstallResult(
+        code == null
+            ? null
+            : PlatformException(
+                code: code,
+                message: arguments['message'] as String?,
+              ),
+      ),
+    );
+  }
 
   @override
   Future<void> remove(String path) async {
@@ -186,7 +220,10 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
       throw UnsupportedError('Android 在 App 内下载安装');
 
   @override
-  void dispose() => _dio.close(force: true);
+  void dispose() {
+    unawaited(_lateResults.close());
+    _dio.close(force: true);
+  }
 
   static void _checkCancelled(CancelToken token) {
     if (token.isCancelled) throw token.cancelError!;
@@ -252,7 +289,10 @@ class DesktopAppUpdateRepository implements AppUpdateRepository {
       throw UnsupportedError('电脑版在浏览器下载');
 
   @override
-  Future<void> openPermissionSettings() async {}
+  Future<bool> openPermissionSettings() async => false;
+
+  @override
+  Stream<LateInstallResult> get lateInstallResults => const Stream.empty();
 
   @override
   Future<bool> install(AppRelease release, String path) =>

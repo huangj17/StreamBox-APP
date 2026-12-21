@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
@@ -96,9 +97,12 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   int _operation = 0;
   bool _waitingForPermission = false;
   bool _openingSettings = false;
+  late final StreamSubscription<LateInstallResult> _lateResults;
 
   AppUpdateController(this._repository)
-    : super(AppUpdateState(supported: _repository.supported));
+    : super(AppUpdateState(supported: _repository.supported)) {
+    _lateResults = _repository.lateInstallResults.listen(_onLateResult);
+  }
 
   bool _active(int operation) => mounted && operation == _operation;
 
@@ -215,6 +219,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     final release = state.release;
     final path = state.apkPath;
     if (release == null || path == null || state.busy) return;
+    _waitingForPermission = false;
     final operation = ++_operation;
     state = state.copyWith(phase: UpdatePhase.installing);
     try {
@@ -224,7 +229,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
       if (!_active(operation)) return;
       state = state.copyWith(
         phase: UpdatePhase.ready,
-        message: installed ? '安装完成，请重新打开 StreamBox' : '已取消安装，可再次安装',
+        message: installed ? _installed : '已取消安装，可再次安装',
       );
     } catch (error) {
       if (_active(operation)) {
@@ -238,26 +243,40 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
             message: _message(error),
           );
         } else {
-          state = state.copyWith(
-            phase:
-                error is PlatformException && error.code == 'UPDATE_PERMISSION'
-                ? UpdatePhase.permissionRequired
-                : UpdatePhase.error,
-            message: _message(error),
-          );
+          _installFailed(error);
         }
       }
     }
   }
 
+  void _installFailed(Object error) => state = state.copyWith(
+    phase: error is PlatformException && error.code == 'UPDATE_PERMISSION'
+        ? UpdatePhase.permissionRequired
+        : UpdatePhase.error,
+    message: _message(error),
+  );
+
+  /// 已经提示过「没收到结果」，系统这时才说装成了还是没装成
+  void _onLateResult(LateInstallResult result) {
+    if (!mounted || state.apkPath == null || state.busy) return;
+    _waitingForPermission = false;
+    final error = result.error;
+    if (error != null) return _installFailed(error);
+    state = state.copyWith(phase: UpdatePhase.ready, message: _installed);
+  }
+
+  static const _installed = '安装完成，请重新打开 StreamBox';
+
+  /// 去系统的授权页；设备没有授权页时直接再请求一次安装，由系统安装界面询问。
   Future<void> openPermissionSettings() async {
     if (state.phase != UpdatePhase.permissionRequired || _openingSettings) {
       return;
     }
     _openingSettings = true;
     _waitingForPermission = true;
+    var opened = true;
     try {
-      await _repository.openPermissionSettings();
+      opened = await _repository.openPermissionSettings();
     } catch (error) {
       _waitingForPermission = false;
       if (mounted) {
@@ -269,6 +288,8 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     } finally {
       _openingSettings = false;
     }
+    // 等待期间关掉了更新窗口就不装
+    if (!opened && mounted && _waitingForPermission) await install();
   }
 
   Future<void> resumed() async {
@@ -295,6 +316,7 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
   void dispose() {
     ++_operation;
     _token?.cancel('更新服务关闭');
+    unawaited(_lateResults.cancel());
     super.dispose();
   }
 }

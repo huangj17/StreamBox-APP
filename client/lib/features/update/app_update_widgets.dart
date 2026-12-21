@@ -97,8 +97,8 @@ Future<void> showAppUpdateSheet(BuildContext context) => showSbSheet<void>(
 );
 
 /// 更新面板：版本、说明（可用方向键滚动）、下载进度，以及「下载 / 安装」和
-/// 「稍后」两个按钮。下载过程中按钮位置不变。电脑版不在 App 里下载，主按钮是
-/// 「前往下载」，用浏览器打开发布页面。
+/// 「稍后」两个按钮；系统没有放行安装时中间多一个「再次安装」。下载过程中按钮
+/// 位置不变。电脑版不在 App 里下载，主按钮是「前往下载」，用浏览器打开发布页面。
 class AppUpdateDialog extends ConsumerStatefulWidget {
   const AppUpdateDialog({super.key});
 
@@ -109,6 +109,7 @@ class AppUpdateDialog extends ConsumerStatefulWidget {
 class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
     with WidgetsBindingObserver {
   final _primary = FocusNode(debugLabel: 'app-update-primary');
+  final _retry = FocusNode(debugLabel: 'app-update-retry');
   final _close = FocusNode(debugLabel: 'app-update-close');
   final _notes = FocusNode(debugLabel: 'app-update-notes');
   final _notesScroll = ScrollController();
@@ -139,6 +140,7 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _primary.dispose();
+    _retry.dispose();
     _close.dispose();
     _notes.dispose();
     _notesScroll.dispose();
@@ -189,21 +191,29 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
       }
       return KeyEventResult.handled;
     }
-    final hasNotes =
-        ref.read(appUpdateProvider).release?.releaseNotes.isNotEmpty ?? false;
+    final state = ref.read(appUpdateProvider);
+    final hasNotes = state.release?.releaseNotes.isNotEmpty ?? false;
+    final buttons = [_primary, if (_canRetry(state)) _retry, _close];
+    final index = math.max(0, buttons.indexWhere((node) => node.hasFocus));
+    final previous = buttons[math.max(0, index - 1)];
+    final next = buttons[math.min(buttons.length - 1, index + 1)];
     if (key == LogicalKeyboardKey.arrowUp) {
-      if (_vertical && _close.hasFocus) {
-        _primary.requestFocus();
+      if (_vertical && index > 0) {
+        previous.requestFocus();
       } else if (hasNotes) {
         _notes.requestFocus();
       }
     } else if (key == LogicalKeyboardKey.arrowDown) {
-      if (_vertical) _close.requestFocus();
+      if (_vertical) next.requestFocus();
     } else if (!_vertical) {
-      (key == LogicalKeyboardKey.arrowLeft ? _primary : _close).requestFocus();
+      (key == LogicalKeyboardKey.arrowLeft ? previous : next).requestFocus();
     }
     return KeyEventResult.handled;
   }
+
+  /// 没有放行时除了去授权，也能直接再请求一次：有的设备只在系统安装界面里询问
+  bool _canRetry(AppUpdateState state) =>
+      state.phase == UpdatePhase.permissionRequired;
 
   bool get _installsInApp =>
       ref.read(appUpdateRepositoryProvider).installsInApp;
@@ -271,6 +281,16 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
       label: _label(state),
       onPressed: () => _activate(state),
     );
+    final retry = !_canRetry(state)
+        ? null
+        : SbButton(
+            focusNode: _retry,
+            expand: true,
+            over: GlassOver.content,
+            label: '再次安装',
+            onPressed: () =>
+                unawaited(ref.read(appUpdateProvider.notifier).install()),
+          );
     final close = SbButton(
       focusNode: _close,
       expand: true,
@@ -391,12 +411,21 @@ class _AppUpdateDialogState extends ConsumerState<AppUpdateDialog>
             if (_vertical)
               Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [primary, const SizedBox(height: 16), close],
+                children: [
+                  primary,
+                  if (retry != null) ...[const SizedBox(height: 16), retry],
+                  const SizedBox(height: 16),
+                  close,
+                ],
               )
             else
               Row(
                 children: [
                   Expanded(child: primary),
+                  if (retry != null) ...[
+                    const SizedBox(width: 20),
+                    Expanded(child: retry),
+                  ],
                   const SizedBox(width: 20),
                   Expanded(child: close),
                 ],

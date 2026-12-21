@@ -41,9 +41,9 @@ class MainActivity : FlutterActivity() {
         }
 
         updates?.close()
-        updates = AppUpdateInstaller(this)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.streambox/updates")
-            .setMethodCallHandler { call, result -> updates?.handle(call, result) ?: result.notImplemented() }
+        val updateChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.streambox/updates")
+        updates = AppUpdateInstaller(this, updateChannel)
+        updateChannel.setMethodCallHandler { call, result -> updates?.handle(call, result) ?: result.notImplemented() }
 
         // 语音搜索：调起系统语音识别（RecognizerIntent），返回识别出的第一句话；
         // 用户取消或没听清时返回 null。录音由识别 App 自己负责，本应用不需要录音权限。

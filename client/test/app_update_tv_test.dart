@@ -213,6 +213,32 @@ void main() {
     },
   );
 
+  testWidgets('a refused installation can be retried without system settings', (
+    tester,
+  ) async {
+    repository.permission = false;
+    await open(tester);
+    await key(tester, LogicalKeyboardKey.enter);
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(focused(), 'app-update-primary');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focused(), 'app-update-retry');
+    await key(tester, LogicalKeyboardKey.arrowRight);
+    expect(focused(), 'app-update-close');
+    await key(tester, LogicalKeyboardKey.arrowLeft);
+    expect(focused(), 'app-update-retry');
+    repository.permission = true;
+    await key(tester, LogicalKeyboardKey.enter);
+    expect(repository.installCount, 2);
+    expect(repository.settingsCount, 0);
+    expect(find.text('再次安装'), findsNothing);
+    expect(find.text('安装更新'), findsOneWidget);
+    expect(focused(), 'app-update-primary');
+    await key(tester, LogicalKeyboardKey.escape);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   for (final width in [320.0, 390.0]) {
     testWidgets(
       'compact touch and remote actions remain visible at width $width with large text',

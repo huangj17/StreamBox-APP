@@ -13,7 +13,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.widget.Toast
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -22,24 +21,35 @@ import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 /** Installs only a verified replacement of this app, through Android's own UI. */
-class AppUpdateInstaller(private val activity: Activity) {
+class AppUpdateInstaller(private val activity: Activity, private val channel: MethodChannel) {
     private val worker = Executors.newSingleThreadExecutor()
     private val root get() = File(activity.cacheDir, "updates")
     private var installResult: MethodChannel.Result? = null
     @Volatile private var sessionId: Int? = null
+
+    /** 等应用回到前台再打开的系统安装界面 */
     private var confirmation: Intent? = null
+
+    /** 上次打开的系统安装界面，要重新询问时再用 */
+    private var lastConfirmation: Intent? = null
+
+    /** 上次打开系统安装界面时有没有「安装未知应用」权限 */
+    private var couldInstall = false
     private var resumed = false
 
     /** 系统安装界面已经打开，还没收到结果 */
     private var confirming = false
 
-    /** 没等到结果的会话。系统可能还在装，下次安装前才作废。 */
+    /** 没等到结果的会话。系统可能晚些才给回执，下次安装前才作废。 */
     private var unresolvedSession: Int? = null
     private val main = Handler(Looper.getMainLooper())
-    private val checkUnanswered = Runnable { reportUnanswered() }
+    private val checkUnanswered = Runnable { handleUnanswered() }
     @Volatile private var closed = false
 
-    init { active = WeakReference(this) }
+    init {
+        active = WeakReference(this)
+        worker.execute { abandonOldSessions() }
+    }
 
     fun handle(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
@@ -56,10 +66,7 @@ class AppUpdateInstaller(private val activity: Activity) {
                     ))
                 } catch (error: Exception) { result.error("UPDATE_INFO", "无法读取应用版本", null) }
             }
-            "openInstallPermissionSettings" -> {
-                if (openPermissionSettings()) result.success(null)
-                else result.error("UPDATE_PERMISSION", "请在系统设置中允许 StreamBox 安装应用", null)
-            }
+            "openInstallPermissionSettings" -> result.success(openPermissionSettings())
             "verifyApk" -> worker.execute {
                 try {
                     verify(call)
@@ -74,12 +81,10 @@ class AppUpdateInstaller(private val activity: Activity) {
                     return
                 }
                 installResult = result
-                unresolvedSession?.let { id ->
-                    try { activity.packageManager.packageInstaller.abandonSession(id) } catch (_: Exception) {}
-                }
                 unresolvedSession = null
                 worker.execute {
                     try {
+                        abandonOldSessions()
                         val file = try { verify(call) } catch (error: Exception) {
                             activity.runOnUiThread { finishError("UPDATE_INVALID_APK", validationMessage(error)) }
                             return@execute
@@ -134,7 +139,10 @@ class AppUpdateInstaller(private val activity: Activity) {
         }
     }
 
-    /** 先找本应用的授权页，再找授权列表，都没有才打开系统设置。 */
+    /**
+     * 先找本应用的授权页，再找授权列表。都没有就返回 false，由调用方重新请求安装：
+     * 这样的设备只在系统安装界面里询问，打开系统设置也找不到开关。
+     */
     private fun openPermissionSettings(): Boolean {
         val pages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             listOf(
@@ -144,10 +152,7 @@ class AppUpdateInstaller(private val activity: Activity) {
         } else {
             listOf(Intent(Settings.ACTION_SECURITY_SETTINGS))
         }
-        if (pages.any(::open)) return true
-        if (!open(Intent(Settings.ACTION_SETTINGS))) return false
-        Toast.makeText(activity, "这台设备没有单独的授权页，返回后会再次请求系统安装", Toast.LENGTH_LONG).show()
-        return true
+        return pages.any(::open)
     }
 
     private fun open(page: Intent): Boolean =
@@ -218,7 +223,7 @@ class AppUpdateInstaller(private val activity: Activity) {
 
     fun onResume() {
         resumed = true
-        if (confirming) main.postDelayed(checkUnanswered, UNANSWERED_DELAY_MS)
+        if (confirming) scheduleCheck()
         launchConfirmation()
     }
 
@@ -227,84 +232,160 @@ class AppUpdateInstaller(private val activity: Activity) {
         main.removeCallbacks(checkUnanswered)
     }
 
+    private fun scheduleCheck() {
+        main.removeCallbacks(checkUnanswered)
+        main.postDelayed(checkUnanswered, UNANSWERED_DELAY_MS)
+    }
+
     /**
-     * 没有权限时，原版系统弹出「不允许安装」，用户在那里取消是没有回执的，一直等
-     * 会卡在「等待系统安装」。有权限时系统一定会给结果，继续等。
-     * 定制系统可能没有权限也已经在装，所以这里不作废会话。
+     * 应用在前台、系统安装界面已经不在，却一直没有结果。系统安装器有几条路会直接关掉、
+     * 不给回执，一直等会卡在「等待系统安装」。
      */
-    private fun reportUnanswered() {
-        if (closed || !resumed || !confirming || installResult == null || canInstall()) return
+    private fun handleUnanswered() {
+        if (closed || !resumed || !confirming || installResult == null) return
+        val id = sessionId ?: return
+        when (UnansweredInstall.next(stageOf(id), couldInstall, canInstall())) {
+            UnansweredStep.KEEP_WAITING -> scheduleCheck()
+            UnansweredStep.ASK_AGAIN -> {
+                confirmation = lastConfirmation
+                launchConfirmation()
+            }
+            UnansweredStep.NEEDS_PERMISSION -> {
+                keepUnresolved()
+                finishError(
+                    "UPDATE_PERMISSION",
+                    "还没收到系统的安装结果。可以前往授权，或再次安装并在系统弹窗里允许",
+                )
+            }
+            UnansweredStep.LEFT -> {
+                keepUnresolved()
+                finishSuccess(false)
+            }
+            UnansweredStep.LOST -> {
+                keepUnresolved()
+                finishError("UPDATE_INSTALL", "没有收到系统的安装结果，请重试")
+            }
+        }
+    }
+
+    /** 先告诉用户现状，但不作废会话：定制系统可能晚些才给回执，见 [receiveLate]。 */
+    private fun keepUnresolved() {
         unresolvedSession = sessionId
         sessionId = null
-        finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
     }
 
     private fun launchConfirmation() {
         if (!resumed || closed) return
         val intent = confirmation ?: return
         confirmation = null
+        lastConfirmation = intent
+        couldInstall = canInstall()
         try {
             activity.startActivity(intent)
             confirming = true
+            // 安装界面一出现就会 onPause，取消这次检查；一直没出现才会走到
+            scheduleCheck()
         } catch (_: Exception) { finishError("UPDATE_INSTALL_UI", "无法打开系统安装界面，请重试") }
     }
 
     @Suppress("DEPRECATION")
     fun receive(intent: Intent) {
-        if (closed || installResult == null ||
-            intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1) != sessionId) return
-        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+        if (closed) return
+        val id = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+        if (id == unresolvedSession) {
+            receiveLate(status)
+            return
+        }
+        if (installResult == null || id != sessionId) return
+        when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                 confirmation = intent.getParcelableExtra(Intent.EXTRA_INTENT)
                 if (confirmation == null) finishError("UPDATE_INSTALL_UI", "系统安装界面不可用")
                 else launchConfirmation()
             }
-            PackageInstaller.STATUS_SUCCESS -> {
-                finishSuccess(true)
-            }
+            PackageInstaller.STATUS_SUCCESS -> finishSuccess(true)
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
                 // 有的系统不给权限就直接拒绝，这时只说「已取消」用户不知道该怎么办
                 if (canInstall()) finishSuccess(false) else finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
             }
-            PackageInstaller.STATUS_FAILURE_STORAGE -> finishError("UPDATE_STORAGE", "存储空间不足，请清理后重试")
-            PackageInstaller.STATUS_FAILURE_BLOCKED ->
-                if (canInstall()) finishError("UPDATE_BLOCKED", "系统阻止了安装，请检查安装权限")
-                else finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
-            PackageInstaller.STATUS_FAILURE_CONFLICT -> finishError("UPDATE_CONFLICT", "安装包与当前应用冲突，请检查发布签名")
-            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> finishError("UPDATE_INCOMPATIBLE", "安装包不支持当前设备")
-            else -> finishError("UPDATE_INSTALL", "系统安装失败，请重试")
+            else -> failureOf(status).let { (code, message) -> finishError(code, message) }
         }
     }
 
+    /** 已经告诉用户没等到结果，之后才来的回执：真正的结果补报给界面。 */
+    private fun receiveLate(status: Int) {
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) return
+        unresolvedSession = null
+        // 没装成，界面上已经是「可以再次安装」
+        if (status == PackageInstaller.STATUS_FAILURE_ABORTED) return
+        val failure = if (status == PackageInstaller.STATUS_SUCCESS) null else failureOf(status)
+        channel.invokeMethod("lateInstallResult", mapOf("code" to failure?.first, "message" to failure?.second))
+    }
+
+    private fun failureOf(status: Int): Pair<String, String> = when (status) {
+        PackageInstaller.STATUS_FAILURE_STORAGE -> "UPDATE_STORAGE" to "存储空间不足，请清理后重试"
+        PackageInstaller.STATUS_FAILURE_BLOCKED ->
+            if (canInstall()) "UPDATE_BLOCKED" to "系统阻止了安装，请检查安装权限"
+            else "UPDATE_PERMISSION" to NEEDS_PERMISSION
+        PackageInstaller.STATUS_FAILURE_CONFLICT -> "UPDATE_CONFLICT" to "安装包与当前应用冲突，请检查发布签名"
+        PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> "UPDATE_INCOMPATIBLE" to "安装包不支持当前设备"
+        else -> "UPDATE_INSTALL" to "系统安装失败，请重试"
+    }
+
+    private fun stageOf(id: Int): InstallStage =
+        UnansweredInstall.stage(activity.packageManager.packageInstaller.getSessionInfo(id)?.progress)
+
+    /** 系统已经在装的不动，其余作废，释放会话里的那份安装包。 */
+    private fun abandon(id: Int) {
+        try {
+            if (stageOf(id) == InstallStage.PENDING) activity.packageManager.packageInstaller.abandonSession(id)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * 作废本应用以前留下的会话。没装完就退出或被系统杀掉时，会话里的安装包会一直
+     * 占着空间，系统要 3 天后才清理。
+     */
+    private fun abandonOldSessions() {
+        val sessions = try { activity.packageManager.packageInstaller.mySessions } catch (_: Exception) { return }
+        sessions.forEach { abandon(it.sessionId) }
+    }
+
     private fun finishSuccess(installed: Boolean) {
+        endWaiting()
         sessionId = null
-        confirming = false
         installResult?.success(installed)
         installResult = null
     }
 
     private fun finishError(code: String, message: String) {
-        sessionId?.let { id ->
-            try { activity.packageManager.packageInstaller.abandonSession(id) } catch (_: Exception) {}
-        }
+        endWaiting()
+        sessionId?.let(::abandon)
         sessionId = null
-        confirmation = null
-        confirming = false
         installResult?.error(code, message, null)
         installResult = null
     }
 
+    private fun endWaiting() {
+        main.removeCallbacks(checkUnanswered)
+        confirmation = null
+        lastConfirmation = null
+        confirming = false
+    }
+
     fun close() {
         closed = true
-        main.removeCallbacks(checkUnanswered)
         finishError("UPDATE_CLOSED", "安装页面已关闭，请重试")
+        unresolvedSession?.let(::abandon)
+        unresolvedSession = null
         if (active?.get() === this) active = null
         worker.shutdown()
     }
 
     companion object {
         internal var active: WeakReference<AppUpdateInstaller>? = null
-        private const val NEEDS_PERMISSION = "系统没有放行安装。请允许 StreamBox 安装应用，返回后会再次请求安装"
+        private const val NEEDS_PERMISSION = "系统没有放行安装。可以前往授权，或再次安装并在系统弹窗里允许"
 
         /** 回到前台后，留给系统回执的时间 */
         private const val UNANSWERED_DELAY_MS = 3000L
