@@ -3,6 +3,26 @@
 本文件记录 StreamBox 各版本的主要变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，
 完整发布产物见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
+## [v1.0.2] — 2026-12-21
+
+### 修复
+
+- Android TV 在线更新：
+  - 在系统弹窗里打开权限后返回，会重新弹出安装界面。以前在部分 Android 9 电视上会一直停在「等待系统安装」，只能重启应用。
+  - 系统没有放行时多了「再次安装」，可以直接重试。没有单独授权页的设备不再跳到系统设置。
+  - 系统正在后台安装时继续等结果，不再过几秒就提示没有权限；系统晚些才给的结果也会显示出来。
+  - 更新没完成就退出应用时，下次启动会清掉留在系统里的安装包，不再占用存储空间。
+- 私人服务器和电脑版磁力播放：
+  - 文件放到一半断开时提示失败并保留进度，不再当成看完、自动播下一集。
+  - 出错后暂停，再继续播放时会重新等待恢复，不再马上提示无法解码。
+  - 换到另一条放不出声音的音轨时会再次提示；系统的声音输出打不开时也会提示。
+- 电脑版磁力播放：资源有声音、只是本机放不出来时，不再告诉索引站「这条资源没有声音」，有别的音轨时提示换音轨。
+
+### 已知问题
+
+- 以上修复还没有在 Android 9 电视、坚果投影仪和 Windows 电脑上实机验证，如果仍有问题请提 issue。
+- 升级到这一版时走的还是旧版本的安装流程，更新部分的修复从下一次更新开始生效。如果升级时卡住，请手动下载安装一次。
+
 ## [v1.0.1] — 2026-12-21
 
 ### 修复
@@ -365,6 +385,7 @@
 - 技术栈：Flutter + Riverpod + media_kit / Kotlin + Ktor + Gradle
 - 许可：MIT，仅供技术研究学习，使用者自行确保片源合法合规
 
+[v1.0.2]: https://github.com/huangj17/StreamBox-APP/releases/tag/v1.0.2
 [v1.0.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v1.0.1
 [v1.0.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v1.0.0
 [v0.9.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.9.1
