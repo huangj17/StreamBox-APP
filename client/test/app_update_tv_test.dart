@@ -197,7 +197,7 @@ void main() {
       repository.permission = true;
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pumpAndSettle();
-      expect(repository.installCount, 1);
+      expect(repository.installCount, 2);
       expect(
         find.descendant(
           of: find.byType(AppUpdateDialog),

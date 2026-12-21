@@ -33,7 +33,6 @@ abstract interface class AppUpdateRepository {
     void Function(int bytes) onProgress,
   );
   Future<void> verify(AppRelease release, String path);
-  Future<bool> canInstall();
   Future<void> openPermissionSettings();
   Future<bool> install(AppRelease release, String path);
   Future<void> remove(String path);
@@ -165,10 +164,6 @@ class AndroidAppUpdateRepository implements AppUpdateRepository {
       .invokeMethod<void>('verifyApk', release.installationArguments(path));
 
   @override
-  Future<bool> canInstall() async =>
-      await _channel.invokeMethod<bool>('canInstallPackages') ?? false;
-
-  @override
   Future<void> openPermissionSettings() =>
       _channel.invokeMethod<void>('openInstallPermissionSettings');
 
@@ -255,9 +250,6 @@ class DesktopAppUpdateRepository implements AppUpdateRepository {
   @override
   Future<void> verify(AppRelease release, String path) =>
       throw UnsupportedError('电脑版在浏览器下载');
-
-  @override
-  Future<bool> canInstall() async => false;
 
   @override
   Future<void> openPermissionSettings() async {}

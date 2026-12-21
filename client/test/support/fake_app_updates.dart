@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
 import 'package:streambox/data/models/app_release.dart';
 import 'package:streambox/data/updates/app_update_repository.dart';
 
@@ -27,6 +28,8 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
   Object? checkError;
   Object? verifyError;
   Object? installError;
+
+  /// false：系统安装器没有放行（原生端报 UPDATE_PERMISSION）
   bool permission = true;
   bool installResult = false;
   int checkCount = 0;
@@ -68,9 +71,6 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
   }
 
   @override
-  Future<bool> canInstall() async => permission;
-
-  @override
   Future<void> openPermissionSettings() async {
     settingsCount++;
   }
@@ -79,6 +79,9 @@ class FakeAppUpdateRepository implements AppUpdateRepository {
   Future<bool> install(AppRelease release, String path) async {
     installCount++;
     if (installError != null) throw installError!;
+    if (!permission) {
+      throw PlatformException(code: 'UPDATE_PERMISSION', message: '系统没有放行安装');
+    }
     return installResult;
   }
 

@@ -10,7 +10,10 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.widget.Toast
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -26,6 +29,14 @@ class AppUpdateInstaller(private val activity: Activity) {
     @Volatile private var sessionId: Int? = null
     private var confirmation: Intent? = null
     private var resumed = false
+
+    /** 系统安装界面已经打开，还没收到结果 */
+    private var confirming = false
+
+    /** 没等到结果的会话。系统可能还在装，下次安装前才作废。 */
+    private var unresolvedSession: Int? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val checkUnanswered = Runnable { reportUnanswered() }
     @Volatile private var closed = false
 
     init { active = WeakReference(this) }
@@ -45,23 +56,9 @@ class AppUpdateInstaller(private val activity: Activity) {
                     ))
                 } catch (error: Exception) { result.error("UPDATE_INFO", "无法读取应用版本", null) }
             }
-            "canInstallPackages" -> result.success(canInstall())
             "openInstallPermissionSettings" -> {
-                try {
-                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
-                    } else {
-                        Intent(Settings.ACTION_SECURITY_SETTINGS)
-                    }
-                    try { activity.startActivity(intent) }
-                    catch (_: android.content.ActivityNotFoundException) {
-                        // Some TV ROMs omit the per-app settings activity.
-                        activity.startActivity(Intent(Settings.ACTION_SETTINGS))
-                    }
-                    result.success(null)
-                } catch (_: Exception) {
-                    result.error("UPDATE_PERMISSION", "请在系统设置中允许 StreamBox 安装应用", null)
-                }
+                if (openPermissionSettings()) result.success(null)
+                else result.error("UPDATE_PERMISSION", "请在系统设置中允许 StreamBox 安装应用", null)
             }
             "verifyApk" -> worker.execute {
                 try {
@@ -77,17 +74,19 @@ class AppUpdateInstaller(private val activity: Activity) {
                     return
                 }
                 installResult = result
+                unresolvedSession?.let { id ->
+                    try { activity.packageManager.packageInstaller.abandonSession(id) } catch (_: Exception) {}
+                }
+                unresolvedSession = null
                 worker.execute {
                     try {
                         val file = try { verify(call) } catch (error: Exception) {
                             activity.runOnUiThread { finishError("UPDATE_INVALID_APK", validationMessage(error)) }
                             return@execute
                         }
-                        if (!canInstall()) {
-                            activity.runOnUiThread { finishError("UPDATE_PERMISSION", "请先允许 StreamBox 安装应用") }
-                            return@execute
-                        }
                         if (closed) return@execute
+                        // 没有「安装未知应用」权限也照样提交，由系统安装器自己询问：
+                        // 有的电视和投影仪没有单独的授权页，只在安装时弹窗放行。
                         val installer = activity.packageManager.packageInstaller
                         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                             setAppPackageName(activity.packageName)
@@ -117,6 +116,10 @@ class AppUpdateInstaller(private val activity: Activity) {
                         }
                     } catch (error: Exception) {
                         activity.runOnUiThread {
+                            if (error is SecurityException && !canInstall()) {
+                                finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
+                                return@runOnUiThread
+                            }
                             val message = when (error) {
                                 is java.io.IOException -> "无法准备安装包，请检查可用存储空间"
                                 is SecurityException -> "系统阻止了安装，请检查安装权限"
@@ -130,6 +133,31 @@ class AppUpdateInstaller(private val activity: Activity) {
             else -> result.notImplemented()
         }
     }
+
+    /** 先找本应用的授权页，再找授权列表，都没有才打开系统设置。 */
+    private fun openPermissionSettings(): Boolean {
+        val pages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            listOf(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")),
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES),
+            )
+        } else {
+            listOf(Intent(Settings.ACTION_SECURITY_SETTINGS))
+        }
+        if (pages.any(::open)) return true
+        if (!open(Intent(Settings.ACTION_SETTINGS))) return false
+        Toast.makeText(activity, "这台设备没有单独的授权页，返回后会再次请求系统安装", Toast.LENGTH_LONG).show()
+        return true
+    }
+
+    private fun open(page: Intent): Boolean =
+        try {
+            activity.startActivity(page)
+            true
+        } catch (_: Exception) {
+            // Some TV ROMs omit these pages or keep them private.
+            false
+        }
 
     private fun validationMessage(error: Exception): String =
         if (error is IllegalArgumentException) error.message ?: "安装包校验失败，请重新下载"
@@ -190,17 +218,35 @@ class AppUpdateInstaller(private val activity: Activity) {
 
     fun onResume() {
         resumed = true
+        if (confirming) main.postDelayed(checkUnanswered, UNANSWERED_DELAY_MS)
         launchConfirmation()
     }
 
-    fun onPause() { resumed = false }
+    fun onPause() {
+        resumed = false
+        main.removeCallbacks(checkUnanswered)
+    }
+
+    /**
+     * 没有权限时，原版系统弹出「不允许安装」，用户在那里取消是没有回执的，一直等
+     * 会卡在「等待系统安装」。有权限时系统一定会给结果，继续等。
+     * 定制系统可能没有权限也已经在装，所以这里不作废会话。
+     */
+    private fun reportUnanswered() {
+        if (closed || !resumed || !confirming || installResult == null || canInstall()) return
+        unresolvedSession = sessionId
+        sessionId = null
+        finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
+    }
 
     private fun launchConfirmation() {
         if (!resumed || closed) return
         val intent = confirmation ?: return
         confirmation = null
-        try { activity.startActivity(intent) }
-        catch (_: Exception) { finishError("UPDATE_INSTALL_UI", "无法打开系统安装界面，请重试") }
+        try {
+            activity.startActivity(intent)
+            confirming = true
+        } catch (_: Exception) { finishError("UPDATE_INSTALL_UI", "无法打开系统安装界面，请重试") }
     }
 
     @Suppress("DEPRECATION")
@@ -214,21 +260,27 @@ class AppUpdateInstaller(private val activity: Activity) {
                 else launchConfirmation()
             }
             PackageInstaller.STATUS_SUCCESS -> {
-                installResult?.success(true)
-                installResult = null
-                sessionId = null
+                finishSuccess(true)
             }
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
-                installResult?.success(false)
-                installResult = null
-                sessionId = null
+                // 有的系统不给权限就直接拒绝，这时只说「已取消」用户不知道该怎么办
+                if (canInstall()) finishSuccess(false) else finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
             }
             PackageInstaller.STATUS_FAILURE_STORAGE -> finishError("UPDATE_STORAGE", "存储空间不足，请清理后重试")
-            PackageInstaller.STATUS_FAILURE_BLOCKED -> finishError("UPDATE_BLOCKED", "系统阻止了安装，请检查安装权限")
+            PackageInstaller.STATUS_FAILURE_BLOCKED ->
+                if (canInstall()) finishError("UPDATE_BLOCKED", "系统阻止了安装，请检查安装权限")
+                else finishError("UPDATE_PERMISSION", NEEDS_PERMISSION)
             PackageInstaller.STATUS_FAILURE_CONFLICT -> finishError("UPDATE_CONFLICT", "安装包与当前应用冲突，请检查发布签名")
             PackageInstaller.STATUS_FAILURE_INCOMPATIBLE -> finishError("UPDATE_INCOMPATIBLE", "安装包不支持当前设备")
             else -> finishError("UPDATE_INSTALL", "系统安装失败，请重试")
         }
+    }
+
+    private fun finishSuccess(installed: Boolean) {
+        sessionId = null
+        confirming = false
+        installResult?.success(installed)
+        installResult = null
     }
 
     private fun finishError(code: String, message: String) {
@@ -237,12 +289,14 @@ class AppUpdateInstaller(private val activity: Activity) {
         }
         sessionId = null
         confirmation = null
+        confirming = false
         installResult?.error(code, message, null)
         installResult = null
     }
 
     fun close() {
         closed = true
+        main.removeCallbacks(checkUnanswered)
         finishError("UPDATE_CLOSED", "安装页面已关闭，请重试")
         if (active?.get() === this) active = null
         worker.shutdown()
@@ -250,6 +304,10 @@ class AppUpdateInstaller(private val activity: Activity) {
 
     companion object {
         internal var active: WeakReference<AppUpdateInstaller>? = null
+        private const val NEEDS_PERMISSION = "系统没有放行安装。请允许 StreamBox 安装应用，返回后会再次请求安装"
+
+        /** 回到前台后，留给系统回执的时间 */
+        private const val UNANSWERED_DELAY_MS = 3000L
     }
 }
 

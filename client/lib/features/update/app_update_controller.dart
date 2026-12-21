@@ -218,12 +218,8 @@ class AppUpdateController extends StateNotifier<AppUpdateState> {
     final operation = ++_operation;
     state = state.copyWith(phase: UpdatePhase.installing);
     try {
-      if (!await _repository.canInstall()) {
-        if (_active(operation)) {
-          state = state.copyWith(phase: UpdatePhase.permissionRequired);
-        }
-        return;
-      }
+      // 不先查「安装未知应用」权限：有的电视没有授权页，只有系统安装器会询问。
+      // 系统没放行时原生端报 UPDATE_PERMISSION，再引导去设置。
       final installed = await _repository.install(release, path);
       if (!_active(operation)) return;
       state = state.copyWith(

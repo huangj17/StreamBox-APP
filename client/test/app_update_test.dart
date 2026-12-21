@@ -107,16 +107,19 @@ void main() {
         await controller.download();
         repository.permission = false;
         await controller.install();
+        // 没有权限也先交给系统安装器：有的电视只在那里询问
+        expect(repository.installCount, 1);
         expect(controller.state.phase, UpdatePhase.permissionRequired);
+        expect(controller.state.apkPath, isNotNull);
         await controller.openPermissionSettings();
         await controller.resumed();
         expect(controller.state.phase, UpdatePhase.permissionRequired);
-        expect(repository.installCount, 0);
+        expect(repository.installCount, 2);
         await controller.openPermissionSettings();
         repository.permission = true;
         await controller.resumed();
         await controller.resumed();
-        expect(repository.installCount, 1);
+        expect(repository.installCount, 3);
         expect(controller.state.phase, UpdatePhase.ready);
         expect(controller.state.status, contains('取消安装'));
       },
@@ -165,7 +168,7 @@ void main() {
         controller.leaveDialog();
         repository.permission = true;
         await controller.resumed();
-        expect(repository.installCount, 0);
+        expect(repository.installCount, 1);
       },
     );
 
