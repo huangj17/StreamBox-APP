@@ -3,7 +3,7 @@
 本文件记录 StreamBox 各版本的主要变更。版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)，
 完整发布产物见 [Releases](https://github.com/huangj17/StreamBox-APP/releases)。
 
-## [未发布]
+## [v1.0.1] — 2026-12-21
 
 ### 修复
 
@@ -12,7 +12,8 @@
 
 ### 已知问题
 
-- 以上两项还没有在 Windows 和坚果投影仪实机上验证。
+- 以上两项修复还没有在 Windows 电脑和坚果投影仪上实机验证，如果仍有问题请提 issue。
+- 之前卡在「前往授权」的电视，这一版仍需要手动下载安装一次；新的安装流程从下一次更新开始生效。
 
 ## [v1.0.0] — 2026-12-15
 
@@ -364,6 +365,7 @@
 - 技术栈：Flutter + Riverpod + media_kit / Kotlin + Ktor + Gradle
 - 许可：MIT，仅供技术研究学习，使用者自行确保片源合法合规
 
+[v1.0.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v1.0.1
 [v1.0.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v1.0.0
 [v0.9.1]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.9.1
 [v0.9.0]: https://github.com/huangj17/StreamBox-APP/releases/tag/v0.9.0
