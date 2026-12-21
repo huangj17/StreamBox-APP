@@ -77,11 +77,26 @@ abstract interface class SuspendableEngine {
   bool get suspended;
 }
 
-/// 能报告片源有没有声音的引擎（磁力资源偶尔只有画面）
+/// 片源有没有声音。除了 [available]，画面都照放。
+enum AudioStatus {
+  /// 文件里有音轨
+  available,
+
+  /// 文件里没有音轨（磁力资源偶尔只有画面）
+  missing,
+
+  /// 有音轨，但这台设备放不了正在用的这条，换一条可能就有声音
+  undecodable,
+
+  /// 系统的声音输出打不开，和片源无关
+  deviceFailed,
+}
+
+/// 能报告片源有没有声音的引擎
 abstract interface class AudioPresence {
-  /// 文件打开、知道有哪些轨道后发出：true = 有音轨。
-  /// false = 没有音轨，或者正在用的音轨没有对应的解码器（画面照放）。
-  Stream<bool> get audioPresenceStream;
+  /// 文件打开、知道有哪些轨道后发出 [AudioStatus.available] 或
+  /// [AudioStatus.missing]。之后每出一次问题发一次，换音轨后又放不了会再发。
+  Stream<AudioStatus> get audioStatusStream;
 }
 
 /// 能切音轨的引擎。不是每个引擎都支持，播放器用 `is` 判断后再显示入口。

@@ -427,10 +427,15 @@ class _PrivatePlayerScreenState extends ConsumerState<PrivatePlayerScreen>
           if (_session == s) _fail(_decodeError);
         }),
         if (engine case final AudioPresence presence)
-          presence.audioPresenceStream.listen((has) {
-            if (has || !current()) return;
+          presence.audioStatusStream.listen((status) {
+            if (status == AudioStatus.available || !current()) return;
             SbToast.show(
-              s.audios.length > 1 ? '这条音轨放不出声音，可以换一条音轨' : '这个文件没有能播放的声音',
+              switch (status) {
+                AudioStatus.deviceFailed => '系统的声音输出打不开，请检查音频设备',
+                AudioStatus.undecodable when s.audios.length > 1 =>
+                  '这条音轨放不出声音，可以换一条音轨',
+                _ => '这个文件没有能播放的声音',
+              },
               icon: Icons.volume_off_rounded,
               tone: SbTone.warn,
             );

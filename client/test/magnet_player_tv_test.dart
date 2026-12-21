@@ -277,9 +277,9 @@ class _WakeLock extends WakelockPlusMacOSPlugin {
 
 class _Engine extends FakeLiveEngine
     implements AudioTrackControl, AudioPresence {
-  final presence = StreamController<bool>.broadcast();
+  final audioStatus = StreamController<AudioStatus>.broadcast();
   @override
-  Stream<bool> get audioPresenceStream => presence.stream;
+  Stream<AudioStatus> get audioStatusStream => audioStatus.stream;
 
   final subtitleList = StreamController<List<SubtitleChoice>>.broadcast();
   final audioList = StreamController<List<AudioChoice>>.broadcast();
@@ -353,7 +353,7 @@ class _Engine extends FakeLiveEngine
     await durations.close();
     await buffered.close();
     await completed.close();
-    await presence.close();
+    await audioStatus.close();
   }
 }
 
@@ -1407,12 +1407,35 @@ void main() {
       SbToast.current.value = null;
     });
 
+    testWidgets('有音轨但本机放不出来：只提示，不告诉索引没有声音', (t) async {
+      final h = _Harness();
+      await h.open(t);
+      final e = h.engines.single;
+      e.audioStatus.add(AudioStatus.undecodable);
+      await t.pump();
+      expect(SbToast.current.value?.message, '本机放不出这条资源的声音，可以按菜单键换资源');
+      e.audioList.add(const [
+        AudioChoice(id: 'a1', label: 'TrueHD'),
+        AudioChoice(id: 'a2', label: 'AC3'),
+      ]);
+      await t.pump();
+      e.audioStatus.add(AudioStatus.undecodable);
+      await t.pump();
+      expect(SbToast.current.value?.message, '这条音轨放不出声音，可以按菜单键换音轨');
+      e.audioStatus.add(AudioStatus.deviceFailed);
+      await t.pump();
+      expect(SbToast.current.value?.message, '系统的声音输出打不开，请检查音频设备');
+      expect(h.index.outcomes, [(_a, 'started')]);
+      SbToast.current.value = null;
+      await _key(t, LogicalKeyboardKey.escape);
+    });
+
     testWidgets('播放中换资源：从当前位置接着播；卡住、没声音只提示', (t) async {
       final h = _Harness();
       await h.open(t);
       final e = h.engines.single;
       // 没有音轨
-      e.presence.add(false);
+      e.audioStatus.add(AudioStatus.missing);
       await t.pump();
       expect(SbToast.current.value?.message, '这条资源没有声音，可以按菜单键换资源');
       // 卡住 3 秒

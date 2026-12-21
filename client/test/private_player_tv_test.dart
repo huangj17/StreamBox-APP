@@ -19,6 +19,7 @@ import 'package:go_router/go_router.dart';
 import 'package:streambox/features/private_media/private_player_screen.dart';
 import 'package:streambox/features/private_media/private_section.dart';
 import 'package:streambox/ui/controls.dart';
+import 'package:streambox/ui/overlays.dart';
 
 import 'support/fake_cast.dart';
 import 'support/fake_live.dart';
@@ -98,7 +99,7 @@ PrivateItem _ep(int n) => PrivateItem(
 
 class _Engine extends FakeLiveEngine
     implements AudioTrackControl, AudioPresence {
-  final hasAudio = StreamController<bool>.broadcast();
+  final audioStatus = StreamController<AudioStatus>.broadcast();
   final subtitleList = StreamController<List<SubtitleChoice>>.broadcast();
   final audioList = StreamController<List<AudioChoice>>.broadcast();
   final currentAudio = StreamController<AudioChoice?>.broadcast();
@@ -109,7 +110,7 @@ class _Engine extends FakeLiveEngine
   @override
   Stream<List<SubtitleChoice>> get subtitlesStream => subtitleList.stream;
   @override
-  Stream<bool> get audioPresenceStream => hasAudio.stream;
+  Stream<AudioStatus> get audioStatusStream => audioStatus.stream;
   @override
   Stream<List<AudioChoice>> get audioTracksStream => audioList.stream;
   @override
@@ -157,7 +158,7 @@ class _Engine extends FakeLiveEngine
     await super.dispose();
     await subtitleList.close();
     await audioList.close();
-    await hasAudio.close();
+    await audioStatus.close();
     await currentAudio.close();
     await durations.close();
     await playing.close();
@@ -1243,13 +1244,28 @@ void main() {
     final h = _Harness();
     await h.open(t);
     final e = h.engines.single;
-    e.hasAudio.add(true);
+    e.audioStatus.add(AudioStatus.available);
     await t.pump();
     expect(find.textContaining('声音'), findsNothing);
-    e.hasAudio.add(false);
+    e.audioStatus.add(AudioStatus.undecodable);
     await t.pump();
     await t.pump(const Duration(milliseconds: 300));
     expect(find.text('这个文件没有能播放的声音'), findsOneWidget);
+    // 有别的音轨可换；换了还是放不出来要再说一次
+    e.audioList.add(const [
+      AudioChoice(id: 'a1', label: '国语'),
+      AudioChoice(id: 'a2', label: '英语'),
+    ]);
+    await t.pump();
+    for (var i = 0; i < 2; i++) {
+      SbToast.current.value = null;
+      e.audioStatus.add(AudioStatus.undecodable);
+      await t.pump();
+      expect(SbToast.current.value?.message, '这条音轨放不出声音，可以换一条音轨');
+    }
+    e.audioStatus.add(AudioStatus.deviceFailed);
+    await t.pump();
+    expect(SbToast.current.value?.message, '系统的声音输出打不开，请检查音频设备');
     expect(find.textContaining('不会请求服务器转码'), findsNothing);
     expect(e.disposed, isFalse);
     await t.pump(_s(10));

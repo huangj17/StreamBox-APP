@@ -53,9 +53,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   /// 等待时间比 [networkTimeout] 长一点，断流先由 libmpv 自己超时。
   late final _errorWatch = MpvErrorWatch(
     patience: networkTimeout + const Duration(seconds: 5),
-    isPlaying: () => _player.state.playing,
     onFailed: (message) => _errorCtrl.add(target.errorMessage(message)),
-    onSilentAudio: () => _audioPresenceCtrl.add(false),
+    onSilentAudio: _audioStatusCtrl.add,
   );
 
   // 转发流
@@ -65,6 +64,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   final _bufferedCtrl = StreamController<Duration>.broadcast();
   final _playingCtrl = StreamController<bool>.broadcast();
   final _errorCtrl = StreamController<String>.broadcast();
+  final _completedCtrl = StreamController<bool>.broadcast();
   final _qualitiesCtrl = StreamController<List<VideoQuality>>.broadcast();
   final _currentQualityCtrl = StreamController<VideoQuality>.broadcast();
   final _subtitlesCtrl = StreamController<List<SubtitleChoice>>.broadcast();
@@ -75,7 +75,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
 
   final _audioTracksCtrl = StreamController<List<AudioChoice>>.broadcast();
   final _currentAudioCtrl = StreamController<AudioChoice?>.broadcast();
-  final _audioPresenceCtrl = StreamController<bool>.broadcast();
+  final _audioStatusCtrl = StreamController<AudioStatus>.broadcast();
+  bool? _hasAudio;
   // 音轨 id → 原始 AudioTrack（setAudioTrack 需要原始对象）
   Map<String, AudioTrack> _audioById = const {};
   List<AudioChoice> _audioChoices = const [];
@@ -178,13 +179,20 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     _durSub = _player.stream.duration.distinct().listen(_durationCtrl.add);
     _bufSub = _player.stream.buffering.distinct().listen(_bufferingCtrl.add);
     _bufferedSub = _player.stream.buffer.listen(_onBuffer);
-    _playSub = _player.stream.playing.distinct().listen(_playingCtrl.add);
+    _playSub = _player.stream.playing.distinct().listen((playing) {
+      _errorWatch.setPlaying(playing);
+      _playingCtrl.add(playing);
+    });
     if (target.isPrivate) {
       _errSub = _player.stream.log.listen(
         (e) => _errorWatch.log(prefix: e.prefix, level: e.level, text: e.text),
       );
       _completedSub = _player.stream.completed.listen((completed) {
-        if (completed) _errorWatch.cancel();
+        final state = _player.state;
+        // 出错断掉的已经走 errorStream，不能再当成放完
+        if (!completed || _errorWatch.ended(state.position, state.duration)) {
+          _completedCtrl.add(completed);
+        }
       });
     } else {
       // 公共片源的播放页自己等恢复、换线路
@@ -225,7 +233,13 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
       ]);
       // 文件打开后（有了真正的视频轨）才能判断有没有音轨
       if (tracks.video.any((t) => t.id != 'auto' && t.id != 'no')) {
-        _audioPresenceCtrl.add(audio.isNotEmpty);
+        // 轨道列表会重复发，只在变了的时候说一次
+        if (_hasAudio != audio.isNotEmpty) {
+          _hasAudio = audio.isNotEmpty;
+          _audioStatusCtrl.add(
+            audio.isNotEmpty ? AudioStatus.available : AudioStatus.missing,
+          );
+        }
       }
       // 只有一条音轨时没得选，播放器隐藏入口
       _audioTracksCtrl.add(_audioChoices.length > 1 ? _audioChoices : const []);
@@ -342,7 +356,8 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   Stream<bool> get playingStream => _playingCtrl.stream;
 
   @override
-  Stream<bool> get completedStream => _player.stream.completed;
+  Stream<bool> get completedStream =>
+      target.isPrivate ? _completedCtrl.stream : _player.stream.completed;
 
   @override
   Stream<String> get errorStream => _errorCtrl.stream;
@@ -361,6 +376,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   }) async {
     final validated = target.require(url, headers: headers);
     _errorWatch.cancel();
+    _hasAudio = null;
     if (magnetStream) await _cacheReady;
     return _player.open(
       Media(
@@ -410,7 +426,7 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
   }
 
   @override
-  Stream<bool> get audioPresenceStream => _audioPresenceCtrl.stream.distinct();
+  Stream<AudioStatus> get audioStatusStream => _audioStatusCtrl.stream;
 
   @override
   Stream<List<AudioChoice>> get audioTracksStream => _audioTracksCtrl.stream;
@@ -465,13 +481,14 @@ class MediaKitEngine implements VideoEngine, AudioTrackControl, AudioPresence {
     await _bufferedCtrl.close();
     await _playingCtrl.close();
     await _errorCtrl.close();
+    await _completedCtrl.close();
     await _qualitiesCtrl.close();
     await _currentQualityCtrl.close();
     await _subtitlesCtrl.close();
     await _currentSubtitleCtrl.close();
     await _audioTracksCtrl.close();
     await _currentAudioCtrl.close();
-    await _audioPresenceCtrl.close();
+    await _audioStatusCtrl.close();
     await _player.dispose();
   }
 }

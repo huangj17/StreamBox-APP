@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:streambox/features/player/engine/mpv_error_watch.dart';
+import 'package:streambox/features/player/engine/video_engine.dart';
 
 void main() {
   MpvErrorKind kind(String prefix, String text, {String level = 'error'}) =>
@@ -11,7 +12,8 @@ void main() {
       ('vd', 'Failed to allocate hw frames.'),
       ('vd', 'Could not copy back hardware decoded frame.'),
       ('ad', 'Error decoding audio.'),
-      ('cplayer', 'Could not open/initialize audio device -> no sound.'),
+      // 之后会退回普通 PCM 输出
+      ('cplayer', 'Passthrough format unsupported.'),
       ('cplayer', 'Cannot seek in this stream.'),
       ('stream', 'Cannot seek backward in linear streams!'),
     ]) {
@@ -26,10 +28,25 @@ void main() {
     ]) {
       expect(kind(prefix, text), MpvErrorKind.fatal, reason: text);
     }
-    expect(
-      kind('ad', "Failed to initialize a decoder for codec 'truehd'."),
-      MpvErrorKind.silentAudio,
-    );
+    for (final (prefix, text, silent) in [
+      (
+        'ad',
+        "Failed to initialize a decoder for codec 'truehd'.",
+        MpvErrorKind.undecodableAudio,
+      ),
+      (
+        'cplayer',
+        'Audio filter initialized failed!',
+        MpvErrorKind.undecodableAudio,
+      ),
+      (
+        'cplayer',
+        'Could not open/initialize audio device -> no sound.',
+        MpvErrorKind.audioDevice,
+      ),
+    ]) {
+      expect(kind(prefix, text), silent, reason: text);
+    }
     expect(kind('ffmpeg/video', 'hevc: error'), MpvErrorKind.ignored);
     expect(kind('ffmpeg', 'https: HTTP error 404'), MpvErrorKind.ignored);
     expect(
@@ -47,19 +64,16 @@ void main() {
 
   group('等待恢复', () {
     late List<String> failures;
-    late int silent;
-    late bool playing;
+    late List<AudioStatus> silent;
     late MpvErrorWatch watch;
     setUp(() {
       failures = [];
-      silent = 0;
-      playing = true;
+      silent = [];
       watch = MpvErrorWatch(
         patience: const Duration(seconds: 15),
-        isPlaying: () => playing,
         onFailed: failures.add,
-        onSilentAudio: () => silent++,
-      );
+        onSilentAudio: silent.add,
+      )..setPlaying(true);
     });
 
     void hwdecFailed() => watch.log(
@@ -106,14 +120,74 @@ void main() {
       expect(failures, hasLength(1));
     });
 
-    testWidgets('暂停期间不报失败，继续播放后再等', (t) async {
+    testWidgets('暂停期间不报失败，继续播放后重新等满', (t) async {
       hwdecFailed();
-      playing = false;
+      await t.pump(const Duration(seconds: 14));
+      watch.setPlaying(false);
       await t.pump(const Duration(minutes: 5));
+      watch.setPlaying(true);
+      await t.pump(const Duration(seconds: 14));
       expect(failures, isEmpty);
-      playing = true;
-      await t.pump(const Duration(seconds: 16));
+      await t.pump(const Duration(seconds: 2));
       expect(failures, hasLength(1));
+    });
+
+    testWidgets('暂停时跳转报的错，继续播放后能接着放就不算失败', (t) async {
+      watch.setPlaying(false);
+      hwdecFailed();
+      await t.pump(const Duration(milliseconds: 14800));
+      watch.setPlaying(true);
+      await advance(t, 60000);
+      await t.pump(const Duration(minutes: 1));
+      expect(failures, isEmpty);
+    });
+
+    group('放到头时', () {
+      const film = Duration(hours: 2);
+      const middle = Duration(minutes: 40);
+      void badAudio() => watch.log(
+        prefix: 'ad',
+        level: 'error',
+        text: 'Error decoding audio.',
+      );
+
+      testWidgets('刚出过错又离片尾很远：是中途断了，报失败', (t) async {
+        watch.observe(middle);
+        badAudio();
+        expect(watch.ended(middle, film), isFalse);
+        expect(failures, ['Error decoding audio.']);
+        await t.pump(const Duration(minutes: 1));
+        expect(failures, hasLength(1));
+      });
+
+      testWidgets('断掉前把已经解好的放完了，也算中途断了', (t) async {
+        watch.observe(middle);
+        badAudio();
+        await advance(t, middle.inMilliseconds);
+        final end = middle + const Duration(seconds: 2);
+        watch.observe(end);
+        expect(watch.ended(end, film), isFalse);
+        expect(failures, hasLength(1));
+      });
+
+      testWidgets('接近片尾、或者错误早就过去了，照常算放完', (t) async {
+        final credits = film - const Duration(seconds: 20);
+        watch.observe(credits);
+        badAudio();
+        expect(watch.ended(credits, film), isTrue);
+
+        watch.observe(middle);
+        badAudio();
+        await advance(t, middle.inMilliseconds);
+        expect(watch.ended(middle + const Duration(minutes: 5), film), isTrue);
+        expect(failures, isEmpty);
+      });
+
+      testWidgets('时长都没读到就结束：有错误没恢复才算失败', (t) async {
+        expect(watch.ended(Duration.zero, Duration.zero), isTrue);
+        badAudio();
+        expect(watch.ended(Duration.zero, Duration.zero), isFalse);
+      });
     });
 
     testWidgets('致命错误马上报；没有音频解码器只提示没声音', (t) async {
@@ -122,8 +196,13 @@ void main() {
         level: 'error',
         text: "Failed to initialize a decoder for codec 'truehd'.",
       );
+      watch.log(
+        prefix: 'cplayer',
+        level: 'error',
+        text: 'Could not open/initialize audio device -> no sound.',
+      );
       await t.pump(const Duration(minutes: 1));
-      expect(silent, 1);
+      expect(silent, [AudioStatus.undecodable, AudioStatus.deviceFailed]);
       expect(failures, isEmpty);
       hwdecFailed();
       watch.log(

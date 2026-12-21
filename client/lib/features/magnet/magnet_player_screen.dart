@@ -672,11 +672,22 @@ class _MagnetPlayerScreenState extends ConsumerState<MagnetPlayerScreen>
         }
       }),
       if (engine case final AudioPresence presence)
-        presence.audioPresenceStream.listen((has) {
-          if (has || !_foreground || !current()) return;
-          _report(s, MagnetOutcome.noAudio);
+        presence.audioStatusStream.listen((status) {
+          if (status == AudioStatus.available || !_foreground || !current()) {
+            return;
+          }
+          // 只有文件真的没有音轨才告诉索引；本机放不了不是资源的问题
+          if (status == AudioStatus.missing) _report(s, MagnetOutcome.noAudio);
+          final others = _sources.length > 1;
           SbToast.show(
-            _sources.length > 1 ? '这条资源没有声音，可以按菜单键换资源' : '这条资源没有声音',
+            switch (status) {
+              AudioStatus.deviceFailed => '系统的声音输出打不开，请检查音频设备',
+              AudioStatus.undecodable when s.audios.length > 1 =>
+                '这条音轨放不出声音，可以按菜单键换音轨',
+              AudioStatus.undecodable =>
+                others ? '本机放不出这条资源的声音，可以按菜单键换资源' : '本机放不出这条资源的声音',
+              _ => others ? '这条资源没有声音，可以按菜单键换资源' : '这条资源没有声音',
+            },
             icon: Icons.volume_off_rounded,
             tone: SbTone.warn,
           );
